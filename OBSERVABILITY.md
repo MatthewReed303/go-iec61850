@@ -151,7 +151,7 @@ when an association is established, rejected or ends. Embed
 | Snapshot | Counts |
 |----------|--------|
 | `Server.Stats()` | `Connections` served by `ListenAndServe` now, `ConnectionsRefused` beyond `MaxConnections`, `CallbacksRecovered` (server hooks, providers, handlers and metrics that did not return normally) |
-| `ReportSubscription.Stats()` | `ReportsDropped` (queue full), `PartialReportsDropped` (segmented reports given up: `MaxSegmentBytes`, `SegmentTimeout`, 65536 segments, interrupted), `CallbacksRecovered` (`OnOverflow`) |
+| `ReportSubscription.Stats()` | `ReportsDropped` (queue full), `PartialReportsDropped` (segmented reports given up: `MaxSegmentBytes`, `SegmentTimeout`, 65536 segments, interrupted, more than 64 partial reports, segments that do not form one report), `CallbacksRecovered` (`OnOverflow`) |
 | `goose.Subscription.Counters()`, `sv.Subscription.Counters()` | `StreamsRefused` (beyond `MaxStreams`), `CallbacksRecovered` (`Handler`, `OnASDU`) |
 | `goose.Subscriber.CallbacksRecovered()`, `sv.Subscriber.CallbacksRecovered()` | `OnDecodeError` and `Metrics` calls that did not return normally |
 | `rsession.Transport.Stats()` | `NotAllowed` (sender outside `AllowedSenders`) and `CallbacksRecovered` (`OnReject`, `KeyProvider`), with the other refusals |

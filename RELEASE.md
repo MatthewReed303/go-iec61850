@@ -1,5 +1,39 @@
 # go-iec61850 Releases
 
+## v1.24.0
+
+**Date:** 2026-11-29
+**Previous release:** v1.23.1
+
+Control reports keep their order against the write response with go-mms's report queue, and segmented reports of several report control blocks reassemble side by side.
+
+### Breaking
+
+No exported identifier changes; two behaviours do.
+
+- **Segments that do not form one report are dropped.** When the segments of a report disagree on RptID, DatSet, ConfRev, OptFlds or the width of the inclusion bit string, or a member is in two segments, the report is dropped and counted in `Stats().PartialReportsDropped`. Before, the first segment was delivered on its own, as if it were the report.
+- **`MaxSegmentBytes` is the budget of the subscription.** It bounds the buffered segments of all partial reports of a subscription together, not those of one report. A subscription with `RptMatchExact` buffers one report at a time and is not affected.
+
+### Fixed
+
+- **Control reports with `DialOptions.MMS.ReportQueue`.** The LastApplError and the CommandTermination are taken on go-mms's reader, before its report queue (go-mms `Client.SetInformationReportInterceptor`). With a queue they used to go through it: the negative write response of a refused control could reach the caller before the LastApplError sent ahead of it (IEC 61850-8-1 20.11), so the `ControlError` lost its `AddCause`, and a full queue could drop a LastApplError or a CommandTermination, so `OperateWait` waited until its context ended.
+- **Interleaved segmented reports.** A subscription keeps one partial report per RptID (at most 64; a 65th drops the oldest). With `RptMatchGlob`, the segments of one report control block used to end the partial report of another, and both reports were dropped.
+
+### Changed
+
+- Built on go-mms v1.12.0 (was v1.11.1) (go-mms RELEASE.md, v1.12.0).
+
+### Documentation
+
+- API.md, SECURITY.md, OBSERVABILITY.md: reassembly per RptID and the shared budget.
+
+### Testing
+
+- A refused and a negatively terminated control with a full go-mms report queue; interleaved segments of two RptIDs; the cap on partial reports; the shared budget; a time limit per RptID; dropped mismatched segments.
+- Segments whose values, data references or reason codes do not match their inclusion bit string are dropped; dropping an RptID without a partial report counts nothing.
+
+---
+
 ## v1.23.1
 
 **Date:** 2026-11-16

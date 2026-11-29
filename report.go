@@ -1322,21 +1322,17 @@ type ReportSubscription struct {
 	lifecycleID string // RCB MMS item ID
 
 	// Segmented report reassembly state. Protected by mu.
-	// Keyed by (RptID, SeqNum) to avoid collisions when a
-	// subscription pattern matches multiple report sources
-	// sharing the same sequence space.
-	segBuf    []*ReportIndication
-	segRptID  string
-	segSeqNum uint32
-	segActive bool
-	// segBytes is the estimated size of segBuf (segmentSize); segGen
-	// counts the partial reports, so that the timer of a partial report
-	// that has ended does nothing; segTimer gives the partial report up
-	// after segTimeout.
+	// partials holds one partial report per RptID: a subscription whose
+	// pattern matches several report control blocks may receive their
+	// segments interleaved (each RCB has its own SqNum and SubSeqNum,
+	// IEC 61850-7-2 clause 17.2.3.2.2.5), and the segments of one must
+	// not end the partial report of another. segBytes is the estimated
+	// size of all of them (segmentSize); segGen numbers the partial
+	// reports, so that the timer of one that has ended does nothing.
+	partials    map[string]*partialReport
 	segBytes    int
 	segGen      uint64
-	segTimer    *time.Timer
-	segMaxBytes int           // budget of segBuf; 0 = DefaultMaxSegmentBytes
+	segMaxBytes int           // budget of all partial reports; 0 = DefaultMaxSegmentBytes
 	segTimeout  time.Duration // reassembly time limit; 0 = DefaultSegmentTimeout
 
 	// Counters of Stats.
@@ -1349,14 +1345,27 @@ type ReportSubscription struct {
 // ([SubscribeReportOptions.MaxSegmentBytes],
 // [SubscribeReportOptions.SegmentTimeout]).
 const (
-	// DefaultMaxSegmentBytes is the default budget of the segments of one
-	// partial report a subscription buffers: 64 MiB.
+	// DefaultMaxSegmentBytes is the default budget of the segments of
+	// the partial reports a subscription buffers: 64 MiB.
 	DefaultMaxSegmentBytes = 64 << 20
 
 	// DefaultSegmentTimeout is the default time from the first segment of
 	// a report to its last: 60 seconds.
 	DefaultSegmentTimeout = 60 * time.Second
 )
+
+// maxPartialReports bounds the partial reports, one per RptID, that a
+// subscription buffers at a time; starting one more drops the oldest.
+const maxPartialReports = 64
+
+// partialReport is the segments received so far of one segmented report.
+type partialReport struct {
+	segs   []*ReportIndication
+	seqNum uint32
+	bytes  int // estimated size of segs (segmentSize)
+	gen    uint64
+	timer  *time.Timer // gives the partial report up after its time limit
+}
 
 // ReportSubscriptionStats counts what a [ReportSubscription] did not
 // deliver. The counters only grow.
@@ -1444,7 +1453,7 @@ func (s *ReportSubscription) closeLocal() bool {
 	}
 	s.closed = true
 	close(s.done)
-	s.resetSegmentsLocked()
+	s.resetAllSegmentsLocked()
 	s.mu.Unlock()
 
 	// Unregister from the client dispatch table first (under client
@@ -1573,12 +1582,14 @@ type SubscribeReportOptions struct {
 	// Required when any lifecycle option is set.
 	RCBItemID string
 
-	// MaxSegmentBytes is the budget of the segments of one segmented
-	// report (IEC 61850-8-1 17.2.2, SubSeqNum and MoreSegmentsFollow)
-	// the subscription buffers until the last arrives, in bytes of the
-	// decoded segments as estimated by the client; zero or less means
-	// [DefaultMaxSegmentBytes]. A partial report that grows beyond it is
-	// dropped and counted in [ReportSubscriptionStats.PartialReportsDropped].
+	// MaxSegmentBytes is the budget of the segments of the segmented
+	// reports (IEC 61850-8-1 17.2.2, SubSeqNum and MoreSegmentsFollow)
+	// the subscription buffers until their last arrives, in bytes of the
+	// decoded segments as estimated by the client, over all its partial
+	// reports (one per RptID); zero or less means
+	// [DefaultMaxSegmentBytes]. A partial report that would take the
+	// total beyond it is dropped and counted in
+	// [ReportSubscriptionStats.PartialReportsDropped].
 	MaxSegmentBytes int
 
 	// SegmentTimeout is the time from the first segment of a segmented
@@ -1748,6 +1759,13 @@ func (c *Client) initReportDispatch() {
 		}
 		c.reportMu.Unlock()
 		if c.mmsClient != nil {
+			// The reports of the control model are taken on the reader,
+			// before go-mms's report queue (DialOptions.MMS.ReportQueue):
+			// a LastApplError comes before the negative response to its
+			// control write (IEC 61850-8-1 20.11) and must be seen before
+			// that response returns, and a full queue must not drop it or
+			// a CommandTermination.
+			c.mmsClient.SetInformationReportInterceptor(c.interceptControlReport)
 			c.mmsClient.OnInformationReport(c.handleInformationReport)
 		}
 	})
@@ -1805,10 +1823,6 @@ func (c *Client) handleInformationReport(report *mms.InformationReportIndication
 		c.logger.Debug("iec61850: received empty information report")
 		return
 	}
-	if c.handleControlReport(report) {
-		return
-	}
-
 	ri, err := decodeReportIndication(report.Values, c.logger)
 	if err != nil {
 		c.logger.Warn("iec61850: failed to decode report", "error", err)
@@ -1838,6 +1852,17 @@ func (c *Client) handleInformationReport(report *mms.InformationReportIndication
 		}
 		sub.deliver(delivered, c.logger)
 	}
+}
+
+// interceptControlReport is the InformationReportInterceptor of the MMS
+// client: it consumes the reports of the control model
+// (handleControlReport) and lets the others go on to
+// handleInformationReport.
+func (c *Client) interceptControlReport(report *mms.InformationReportIndication) bool {
+	if report == nil {
+		return false
+	}
+	return c.handleControlReport(report)
 }
 
 // findSubscriptions returns all subscriptions matching the given rptID.
@@ -1957,12 +1982,14 @@ func (s *ReportSubscription) callOnOverflow(onOverflow func(*ReportIndication), 
 // assembled report when all segments have arrived. Returns nil
 // while segments are still pending.
 //
-// The buffered segments of one partial report are bounded by the byte
-// budget (MaxSegmentBytes), by the time limit from the first segment
-// (SegmentTimeout) and by 65536 segments; a partial report beyond one of
-// them is dropped and counted, as is one that another report's segment
-// interrupts. Sequence mismatches and buffer resets are logged as
-// warnings.
+// Each RptID has its own partial report, so segments of different report
+// control blocks may arrive interleaved. The buffered segments are
+// bounded by the byte budget of the subscription (MaxSegmentBytes, over
+// all its partial reports), by the time limit from the first segment
+// (SegmentTimeout), by 65536 segments per report and by 64 partial
+// reports; a partial report beyond one of them is dropped and counted,
+// as is one that a later report of the same RptID interrupts. Sequence
+// mismatches and buffer resets are logged as warnings.
 func (s *ReportSubscription) handleSegment(ri *ReportIndication) *ReportIndication {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1970,22 +1997,27 @@ func (s *ReportSubscription) handleSegment(ri *ReportIndication) *ReportIndicati
 		return nil
 	}
 
+	p := s.partials[ri.RptID]
 	if ri.SubSeqNum == 0 {
-		if s.segActive {
+		if p != nil {
 			s.client.logger.Warn("iec61850: segment buffer reset (new sequence started)",
-				"rptID", ri.RptID, "prevSeq", s.segSeqNum, "newSeq", ri.SeqNum,
-				"buffered", len(s.segBuf))
-			s.partialDropped.Add(1)
+				"rptID", ri.RptID, "prevSeq", p.seqNum, "newSeq", ri.SeqNum,
+				"buffered", len(p.segs))
+			s.dropPartialLocked(ri.RptID)
 		}
 		return s.startSegmentsLocked(ri)
 	}
 
-	if !s.segActive || ri.SeqNum != s.segSeqNum || ri.RptID != s.segRptID {
+	if p == nil || ri.SeqNum != p.seqNum {
+		var expected uint32
+		if p != nil {
+			expected = p.seqNum
+		}
 		s.client.logger.Warn("iec61850: segment sequence mismatch (resetting buffer)",
-			"rptID", ri.RptID, "expected", s.segSeqNum, "got", ri.SeqNum,
-			"active", s.segActive, "buffered", len(s.segBuf))
-		if s.segActive {
-			s.partialDropped.Add(1)
+			"rptID", ri.RptID, "expected", expected, "got", ri.SeqNum,
+			"active", p != nil, "buffered", s.bufferedLocked(ri.RptID))
+		if p != nil {
+			s.dropPartialLocked(ri.RptID)
 		}
 		return s.startSegmentsLocked(ri)
 	}
@@ -1994,11 +2026,11 @@ func (s *ReportSubscription) handleSegment(ri *ReportIndication) *ReportIndicati
 	// report has at most 65536 segments. A peer that keeps sending
 	// MoreSegments beyond that cannot grow the buffer without bound:
 	// the partial report is dropped.
-	n := len(s.segBuf)
+	n := len(p.segs)
 	if n > math.MaxUint16 {
 		s.client.logger.Warn("iec61850: segmented report exceeds 65536 segments (dropped)",
 			"rptID", ri.RptID, "seqNum", ri.SeqNum)
-		s.dropPartialLocked()
+		s.dropPartialLocked(ri.RptID)
 		return nil
 	}
 	maxBytes, _ := s.segmentLimits()
@@ -2006,7 +2038,7 @@ func (s *ReportSubscription) handleSegment(ri *ReportIndication) *ReportIndicati
 	if size > maxBytes-s.segBytes {
 		s.client.logger.Warn("iec61850: segmented report exceeds MaxSegmentBytes (dropped)",
 			"rptID", ri.RptID, "seqNum", ri.SeqNum, "segments", n+1, "maxBytes", maxBytes)
-		s.dropPartialLocked()
+		s.dropPartialLocked(ri.RptID)
 		return nil
 	}
 	expectedSubSeq := uint32(n)
@@ -2015,16 +2047,29 @@ func (s *ReportSubscription) handleSegment(ri *ReportIndication) *ReportIndicati
 			"rptID", ri.RptID, "expected", expectedSubSeq, "got", ri.SubSeqNum)
 	}
 
-	s.segBuf = append(s.segBuf, ri)
+	p.segs = append(p.segs, ri)
+	p.bytes += size
 	s.segBytes += size
 
 	if ri.MoreSegments {
 		return nil
 	}
 
-	assembled := s.assembleSegments()
-	s.resetSegmentsLocked()
+	assembled := s.assembleSegments(p.segs)
+	s.releasePartialLocked(ri.RptID)
+	if assembled == nil {
+		s.partialDropped.Add(1)
+	}
 	return assembled
+}
+
+// bufferedLocked returns the segments buffered for rptID. Must be called
+// with s.mu held.
+func (s *ReportSubscription) bufferedLocked(rptID string) int {
+	if p := s.partials[rptID]; p != nil {
+		return len(p.segs)
+	}
+	return 0
 }
 
 // segmentLimits returns the byte budget and the time limit of the
@@ -2041,65 +2086,101 @@ func (s *ReportSubscription) segmentLimits() (int, time.Duration) {
 }
 
 // startSegmentsLocked starts a partial report with ri, its first segment
-// (or the segment that interrupted another report); ri itself is returned
-// when it has no more segments. Must be called with s.mu held.
+// (or the segment that interrupted another report of its RptID); ri
+// itself is returned when it has no more segments. The caller has ended
+// any partial report of ri.RptID. Must be called with s.mu held.
 func (s *ReportSubscription) startSegmentsLocked(ri *ReportIndication) *ReportIndication {
-	s.resetSegmentsLocked()
 	if !ri.MoreSegments {
 		return ri
 	}
 	maxBytes, timeout := s.segmentLimits()
 	size := segmentSize(ri)
-	if size > maxBytes {
+	if size > maxBytes-s.segBytes {
 		s.client.logger.Warn("iec61850: segmented report exceeds MaxSegmentBytes (dropped)",
 			"rptID", ri.RptID, "seqNum", ri.SeqNum, "segments", 1, "maxBytes", maxBytes)
 		s.partialDropped.Add(1)
 		return nil
 	}
-	s.segBuf = []*ReportIndication{ri}
-	s.segBytes = size
-	s.segRptID = ri.RptID
-	s.segSeqNum = ri.SeqNum
-	s.segActive = true
+	if len(s.partials) >= maxPartialReports {
+		s.dropOldestPartialLocked()
+	}
+	if s.partials == nil {
+		s.partials = make(map[string]*partialReport)
+	}
+	s.segGen++
 	gen := s.segGen
-	s.segTimer = time.AfterFunc(timeout, func() { s.expireSegments(gen) })
+	rptID := ri.RptID
+	s.partials[rptID] = &partialReport{
+		segs:   []*ReportIndication{ri},
+		seqNum: ri.SeqNum,
+		bytes:  size,
+		gen:    gen,
+		timer:  time.AfterFunc(timeout, func() { s.expireSegments(rptID, gen) }),
+	}
+	s.segBytes += size
 	return nil
 }
 
-// expireSegments drops the partial report of generation gen when it is
-// still incomplete at its time limit.
-func (s *ReportSubscription) expireSegments(gen uint64) {
+// dropOldestPartialLocked drops the partial report started first. Must
+// be called with s.mu held.
+func (s *ReportSubscription) dropOldestPartialLocked() {
+	oldest, oldestGen := "", uint64(0)
+	for id, p := range s.partials {
+		if oldest == "" || p.gen < oldestGen {
+			oldest, oldestGen = id, p.gen
+		}
+	}
+	s.client.logger.Warn("iec61850: too many partial segmented reports (oldest dropped)",
+		"rptID", oldest, "max", maxPartialReports)
+	s.dropPartialLocked(oldest)
+}
+
+// expireSegments drops the partial report of rptID started as generation
+// gen when it is still incomplete at its time limit.
+func (s *ReportSubscription) expireSegments(rptID string, gen uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.segGen != gen || !s.segActive {
+	p := s.partials[rptID]
+	if p == nil || p.gen != gen {
 		return
 	}
 	_, timeout := s.segmentLimits()
 	s.client.logger.Warn("iec61850: segmented report incomplete after SegmentTimeout (dropped)",
-		"rptID", s.segRptID, "seqNum", s.segSeqNum, "segments", len(s.segBuf), "timeout", timeout)
-	s.dropPartialLocked()
+		"rptID", rptID, "seqNum", p.seqNum, "segments", len(p.segs), "timeout", timeout)
+	s.dropPartialLocked(rptID)
 }
 
-// dropPartialLocked gives up the partial report and counts it. Must be
-// called with s.mu held.
-func (s *ReportSubscription) dropPartialLocked() {
-	if s.segActive {
+// dropPartialLocked gives up the partial report of rptID and counts it.
+// Must be called with s.mu held.
+func (s *ReportSubscription) dropPartialLocked(rptID string) {
+	if s.partials[rptID] != nil {
 		s.partialDropped.Add(1)
 	}
-	s.resetSegmentsLocked()
+	s.releasePartialLocked(rptID)
 }
 
-// resetSegmentsLocked releases the buffered segments and stops the time
-// limit. Must be called with s.mu held.
-func (s *ReportSubscription) resetSegmentsLocked() {
-	s.segBuf = nil
-	s.segBytes = 0
-	s.segActive = false
-	s.segGen++
-	if s.segTimer != nil {
-		s.segTimer.Stop()
-		s.segTimer = nil
+// releasePartialLocked releases the segments of rptID's partial report
+// and stops its time limit. Must be called with s.mu held.
+func (s *ReportSubscription) releasePartialLocked(rptID string) {
+	p := s.partials[rptID]
+	if p == nil {
+		return
 	}
+	p.timer.Stop()
+	s.segBytes -= p.bytes
+	delete(s.partials, rptID)
+	if len(s.partials) == 0 {
+		s.partials = nil
+	}
+}
+
+// resetAllSegmentsLocked releases every partial report without counting
+// it. Must be called with s.mu held.
+func (s *ReportSubscription) resetAllSegmentsLocked() {
+	for id := range s.partials {
+		s.releasePartialLocked(id)
+	}
+	s.segBytes = 0
 }
 
 // segmentOverhead is the estimated size of a decoded segment without its
@@ -2177,30 +2258,30 @@ func valueFootprint(v *mms.Value, depth int) int {
 
 // assembleSegments combines buffered segment reports into a single
 // logical report. Validates that metadata (RptID, DatSet, ConfRev,
-// OptFlds) is consistent across all segments; inconsistent segments
-// are dropped with a warning and reassembly falls back to the first
-// segment only.
-func (s *ReportSubscription) assembleSegments() *ReportIndication {
-	if len(s.segBuf) == 0 {
+// OptFlds) is consistent across all segments. It returns nil, and logs a
+// warning, when the segments do not form one report: then the partial
+// report is dropped rather than delivered as if it were complete.
+func (s *ReportSubscription) assembleSegments(segs []*ReportIndication) *ReportIndication {
+	if len(segs) == 0 {
 		return nil
 	}
 
-	first := s.segBuf[0]
+	first := segs[0]
 
-	for i := 1; i < len(s.segBuf); i++ {
-		seg := s.segBuf[i]
+	for i := 1; i < len(segs); i++ {
+		seg := segs[i]
 		if seg.RptID != first.RptID ||
 			seg.DatSet != first.DatSet ||
 			seg.ConfRev != first.ConfRev ||
 			seg.OptFlds != first.OptFlds {
-			s.client.logger.Warn("iec61850: segment metadata mismatch, dropping buffer",
+			s.client.logger.Warn("iec61850: segment metadata mismatch, report dropped",
 				"rptID", first.RptID,
 				"segment", i,
 				"mismatchRptID", seg.RptID != first.RptID,
 				"mismatchDatSet", seg.DatSet != first.DatSet,
 				"mismatchConfRev", seg.ConfRev != first.ConfRev,
 				"mismatchOptFlds", seg.OptFlds != first.OptFlds)
-			return first
+			return nil
 		}
 	}
 
@@ -2231,11 +2312,11 @@ func (s *ReportSubscription) assembleSegments() *ReportIndication {
 	}
 	members := make([]*member, width)
 
-	for _, seg := range s.segBuf {
+	for _, seg := range segs {
 		if len(seg.Inclusion) != width {
-			s.client.logger.Warn("iec61850: segment inclusion width mismatch, dropping buffer",
+			s.client.logger.Warn("iec61850: segment inclusion width mismatch, report dropped",
 				"rptID", first.RptID, "expected", width, "got", len(seg.Inclusion))
-			return first
+			return nil
 		}
 		segIncCount := 0
 		for _, inc := range seg.Inclusion {
@@ -2245,19 +2326,19 @@ func (s *ReportSubscription) assembleSegments() *ReportIndication {
 		}
 
 		if len(seg.Values) != segIncCount {
-			s.client.logger.Warn("iec61850: segment cardinality mismatch (values vs inclusion), dropping buffer",
+			s.client.logger.Warn("iec61850: segment cardinality mismatch (values vs inclusion), report dropped",
 				"rptID", first.RptID, "expected", segIncCount, "gotValues", len(seg.Values))
-			return first
+			return nil
 		}
 		if hasDataRefs && len(seg.DataReferences) != segIncCount {
-			s.client.logger.Warn("iec61850: segment cardinality mismatch (data refs vs inclusion), dropping buffer",
+			s.client.logger.Warn("iec61850: segment cardinality mismatch (data refs vs inclusion), report dropped",
 				"rptID", first.RptID, "expected", segIncCount, "gotRefs", len(seg.DataReferences))
-			return first
+			return nil
 		}
 		if hasReasonCodes && len(seg.ReasonCodes) != segIncCount {
-			s.client.logger.Warn("iec61850: segment cardinality mismatch (reason codes vs inclusion), dropping buffer",
+			s.client.logger.Warn("iec61850: segment cardinality mismatch (reason codes vs inclusion), report dropped",
 				"rptID", first.RptID, "expected", segIncCount, "gotReasons", len(seg.ReasonCodes))
-			return first
+			return nil
 		}
 
 		k := 0
@@ -2266,9 +2347,9 @@ func (s *ReportSubscription) assembleSegments() *ReportIndication {
 				continue
 			}
 			if members[i] != nil {
-				s.client.logger.Warn("iec61850: member reported in two segments, dropping buffer",
+				s.client.logger.Warn("iec61850: member reported in two segments, report dropped",
 					"rptID", first.RptID, "member", i)
-				return first
+				return nil
 			}
 			m := &member{value: seg.Values[k]}
 			if hasDataRefs {

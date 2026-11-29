@@ -545,18 +545,23 @@ type SubscribeReportOptions struct {
     ReserveURCB    bool
     LD             string
     RCBItemID      string
-    MaxSegmentBytes int           // buffered segments of one report; 0: DefaultMaxSegmentBytes (64 MiB)
+    MaxSegmentBytes int           // buffered segments of all partial reports; 0: DefaultMaxSegmentBytes (64 MiB)
     SegmentTimeout  time.Duration // first to last segment; 0: DefaultSegmentTimeout (60 s)
 }
 ```
 
 A segmented report (SubSeqNum, MoreSegmentsFollow) is buffered until its
-last segment. A partial report whose segments grow beyond
-`MaxSegmentBytes` (as estimated from the decoded values), whose last
-segment has not arrived `SegmentTimeout` after its first, that has more
-than 65536 segments, or that a segment of another report interrupts is
+last segment, one partial report per RptID: a subscription whose pattern
+matches several report control blocks reassembles their interleaved
+segments separately. A partial report that would take the buffered
+segments of the subscription beyond `MaxSegmentBytes` (as estimated from
+the decoded values), whose last segment has not arrived `SegmentTimeout`
+after its first, that has more than 65536 segments, that a later report
+of the same RptID interrupts, or that is the oldest when a 65th starts is
 dropped, its segments released, and counted in
-`Stats().PartialReportsDropped`.
+`Stats().PartialReportsDropped`. So is a report whose segments do not
+form one report (RptID, DatSet, ConfRev, OptFlds or inclusion width
+differ, or a member is in two segments): it is not delivered.
 
 `OnOverflow` is called under a recover: a call that does not return
 normally is logged with its stack at error level and counted in

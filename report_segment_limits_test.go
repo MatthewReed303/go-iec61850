@@ -28,7 +28,11 @@ func segmentOf(seq, sub uint32, more bool, width, payload int) *ReportIndication
 func buffered(s *ReportSubscription) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.segBuf)
+	n := 0
+	for _, p := range s.partials {
+		n += len(p.segs)
+	}
+	return n
 }
 
 func segmentSubscription(maxBytes int, timeout time.Duration) *ReportSubscription {
@@ -78,9 +82,8 @@ func TestReportSegments_ByteBudget(t *testing.T) {
 				if assembled != nil {
 					t.Error("a dropped partial report was delivered")
 				}
-				if s.segBuf != nil || s.segActive || s.segBytes != 0 || s.segTimer != nil {
-					t.Errorf("after the drop: %d segments, %d bytes buffered, active %v, timer %v; want released",
-						len(s.segBuf), s.segBytes, s.segActive, s.segTimer != nil)
+				if n := buffered(s); n != 0 || s.partials != nil || s.segBytes != 0 {
+					t.Errorf("after the drop: %d segments, %d bytes buffered; want released", n, s.segBytes)
 				}
 			} else if assembled == nil || len(assembled.Values) != tc.segments {
 				t.Fatalf("assembled %+v, want %d members", assembled, tc.segments)
@@ -122,8 +125,8 @@ func TestReportSegments_DefaultsAndEstimate(t *testing.T) {
 	for i := range uint32(4) {
 		s.handleSegment(segmentOf(3, i, true, 8, 1000))
 	}
-	if len(s.segBuf) != 4 || s.Stats().PartialReportsDropped != 0 {
-		t.Fatalf("%d segments buffered, %d dropped; want 4, 0", len(s.segBuf), s.Stats().PartialReportsDropped)
+	if n := buffered(s); n != 4 || s.Stats().PartialReportsDropped != 0 {
+		t.Fatalf("%d segments buffered, %d dropped; want 4, 0", n, s.Stats().PartialReportsDropped)
 	}
 	if got := s.handleSegment(segmentOf(3, 4, false, 8, 1000)); got == nil || len(got.Values) != 5 {
 		t.Fatalf("assembled %+v, want 5 members", got)
@@ -167,11 +170,12 @@ func TestReportSegments_ReassemblyTimeLimit(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond) // fake time: the limit
 				synctest.Wait()
+				n := buffered(s)
 				s.mu.Lock()
-				buffered, active, bytes := len(s.segBuf), s.segActive, s.segBytes
+				active, bytes := s.partials != nil, s.segBytes
 				s.mu.Unlock()
-				if buffered != 0 || active || bytes != 0 {
-					t.Errorf("at the limit: %d segments, %d bytes buffered, active %v; want released", buffered, bytes, active)
+				if n != 0 || active || bytes != 0 {
+					t.Errorf("at the limit: %d segments, %d bytes buffered, active %v; want released", n, bytes, active)
 				}
 				if got := s.Stats().PartialReportsDropped; got != 1 {
 					t.Errorf("PartialReportsDropped = %d at the limit, want 1", got)
@@ -199,7 +203,7 @@ func TestReportSegments_OtherDropsAndClose(t *testing.T) {
 		if err := sub.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if sub.segBuf != nil || sub.segTimer != nil {
+		if sub.partials != nil || sub.segBytes != 0 {
 			t.Error("Close kept the buffered segments or their timer")
 		}
 		if got := sub.handleSegment(segmentOf(4, 0, false, 4, 10)); got != nil {

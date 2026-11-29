@@ -1532,18 +1532,19 @@ func TestSegmentedReport_InconsistentMetadata(t *testing.T) {
 		},
 	})
 
-	// assembleSegments should detect the DatSet mismatch and fall
-	// back to just the first segment
+	// assembleSegments detects the DatSet mismatch: the report is
+	// dropped and counted, not delivered as the first segment alone.
+	deadline := time.Now().Add(30 * time.Second)
+	for sub.Stats().PartialReportsDropped == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timeout waiting for the mismatched report to be dropped")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	select {
 	case ri := <-sub.Reports():
-		if ri.DatSet != "ds1" {
-			t.Errorf("DatSet = %q, want ds1 (first segment on mismatch)", ri.DatSet)
-		}
-		if len(ri.Values) != 1 {
-			t.Errorf("values = %d, want 1 (fallback to first segment only)", len(ri.Values))
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("timeout waiting for report after metadata mismatch")
+		t.Fatalf("mismatched segments delivered as %+v", ri)
+	default:
 	}
 }
 

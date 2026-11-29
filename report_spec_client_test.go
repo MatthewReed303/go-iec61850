@@ -156,13 +156,17 @@ func TestSegmentedReport_OverlapOrWidthMismatchNotMerged(t *testing.T) {
 			r := encodeReasonCode(ReasonGI)
 			_ = srv.Broadcast(ctx, segment(0, true, mms.NewBitStringWithLength([]byte{0x80}, 2), mms.NewInteger(1), r))
 			_ = srv.Broadcast(ctx, segment(1, false, second, mms.NewInteger(2), r))
+			deadline := time.Now().Add(5 * time.Second)
+			for sub.Stats().PartialReportsDropped == 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("segments that do not form one report were not dropped")
+				}
+				time.Sleep(time.Millisecond)
+			}
 			select {
 			case ri := <-sub.Reports():
-				if len(ri.Values) != 1 {
-					t.Errorf("values = %d, want 1 (first segment only)", len(ri.Values))
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("no report")
+				t.Fatalf("segments that do not form one report delivered as %+v", ri)
+			default:
 			}
 		})
 	}

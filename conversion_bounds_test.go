@@ -181,15 +181,15 @@ func TestHandleSegmentBound(t *testing.T) {
 			t.Fatalf("segment %d completed the report", i)
 		}
 	}
-	if len(s.segBuf) != math.MaxUint16+1 || !s.segActive {
-		t.Fatalf("buffer %d active %v after 65536 segments", len(s.segBuf), s.segActive)
+	if n := buffered(s); n != math.MaxUint16+1 {
+		t.Fatalf("buffer %d after 65536 segments", n)
 	}
 	// Segment 65537 overflows SubSeqNum: the partial report is dropped.
 	if got := s.handleSegment(seg(math.MaxUint16+1, true)); got != nil {
 		t.Fatal("overflowing segment completed the report")
 	}
-	if len(s.segBuf) != 0 || s.segActive {
-		t.Fatalf("buffer %d active %v after overflow, want reset", len(s.segBuf), s.segActive)
+	if n := buffered(s); n != 0 || s.partials != nil {
+		t.Fatalf("buffer %d after overflow, want reset", n)
 	}
 	// A fresh two-segment report still reassembles.
 	if s.handleSegment(seg(0, true)) != nil {
