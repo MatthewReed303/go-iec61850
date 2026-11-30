@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   release-package:
-    uses: otfabric/.github/.github/workflows/go-package-release.yml@v3.8.0
+    uses: otfabric/.github/.github/workflows/go-package-release.yml@v3.9.0
     with:
       bump: ${{ inputs.bump }}
       release-name-prefix: go-iec61850
@@ -29,7 +29,7 @@ jobs:
 
   release-sclgen-binary:
     needs: release-package
-    uses: otfabric/.github/.github/workflows/go-binary-release.yml@v3.8.0
+    uses: otfabric/.github/.github/workflows/go-binary-release.yml@v3.9.0
     with:
       bump: none
       binary-name: sclgen
@@ -41,7 +41,7 @@ jobs:
 
   release-sclparse-binary:
     needs: [release-package, release-sclgen-binary]
-    uses: otfabric/.github/.github/workflows/go-binary-release.yml@v3.8.0
+    uses: otfabric/.github/.github/workflows/go-binary-release.yml@v3.9.0
     with:
       bump: none
       binary-name: sclparse
