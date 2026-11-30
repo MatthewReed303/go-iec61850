@@ -541,3 +541,51 @@ func TestSecurityEvents_TerminationWriteFailed(t *testing.T) {
 		t.Errorf("termination event = %+v, want a WriteErr", e)
 	}
 }
+
+// An integrity loop of a configuration that was replaced ends at its
+// next tick.
+func TestReportEngine_IntegrityLoopReplaced(t *testing.T) {
+	srv, err := NewServer(specModel(), ServerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := srv.EnableReports()
+	rt := re.rcbs["LD1/LLN0$BR$brcb01"]
+	done := make(chan struct{})
+	re.wg.Add(1)
+	go func() {
+		defer close(done)
+		re.integrityLoop(rt, time.Millisecond, make(chan struct{}))
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop of a replaced configuration went on")
+	}
+	srv.Close()
+}
+
+// An immediate operate whose control a Cancel ended during the
+// operative tests is refused with abortion-by-cancel and leaves the
+// control as the Cancel left it.
+func TestOperate_EndedDuringTests(t *testing.T) {
+	var srv *Server
+	check := boolParams(1)
+	check.Check = CheckInterlockCheck
+	srv = secControlServer(t, ServerOptions{}, ControlHandler{
+		CheckInterlock: func(context.Context, ControlRequest) error {
+			srv.controlMu.RLock()
+			reg := srv.controls[ctlDPC]
+			srv.controlMu.RUnlock()
+			reg.mu.Lock()
+			reg.state = ctlUnselected // as a Cancel ends it
+			reg.mu.Unlock()
+			return nil
+		},
+	})
+	c, _ := secPair(t, srv)
+	refusal(t, "Operate", c.Operate(waitCtx(t), mustParseRef(t, ctlDPC), check), AddCauseAbortionByCancel, mms.DataAccessErrorObjectAccessDenied)
+	if st := ctlState(srv, ctlDPC); st != ctlUnselected {
+		t.Errorf("state = %v", st)
+	}
+}
