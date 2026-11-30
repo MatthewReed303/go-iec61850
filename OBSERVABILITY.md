@@ -154,7 +154,7 @@ when an association is established, rejected or ends. Embed
 | `ReportSubscription.Stats()` | `ReportsDropped` (queue full), `PartialReportsDropped` (segmented reports given up: `MaxSegmentBytes`, `SegmentTimeout`, 65536 segments, interrupted, more than 64 partial reports, segments that do not form one report), `CallbacksRecovered` (`OnOverflow`) |
 | `goose.Subscription.Counters()`, `sv.Subscription.Counters()` | `StreamsRefused` (beyond `MaxStreams`), `CallbacksRecovered` (`Handler`, `OnASDU`) |
 | `goose.Subscriber.CallbacksRecovered()`, `sv.Subscriber.CallbacksRecovered()` | `OnDecodeError` and `Metrics` calls that did not return normally |
-| `rsession.Transport.Stats()` | `NotAllowed` (sender outside `AllowedSenders`) and `CallbacksRecovered` (`OnReject`, `KeyProvider`), with the other refusals |
+| `rsession.Transport.Stats()` | `NotAllowed` (sender outside `AllowedSenders`) and `CallbacksRecovered` (`OnReject`, `KeyProvider`), with the other refusals. A frame is in `Received` before `Recv` can return it, an SPDU in `Sent` before a peer can receive it, a refusal before `OnReject` is called |
 
 ## Application code that does not return normally
 

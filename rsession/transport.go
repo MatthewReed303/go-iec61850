@@ -141,7 +141,10 @@ type Config struct {
 	Now func() time.Time
 }
 
-// Stats counts transport activity.
+// Stats counts transport activity. A frame is counted in Received
+// before [Transport.Recv] can return it, and an SPDU in Sent before a
+// peer can receive it, so Stats taken after either event counts it;
+// a refusal is counted before OnReject is called.
 type Stats struct {
 	Sent        uint64 // SPDUs sent
 	SendErrors  uint64 // SPDUs that could not be sent
@@ -206,6 +209,11 @@ type Transport struct {
 	// readID identifies the receive goroutine, which calls OnReject, so
 	// that a Close called from OnReject does not wait for itself.
 	readID atomic.Uint64
+
+	// queued, when non-nil, is called on the receive goroutine right
+	// after a frame was queued for Recv. Tests only: it lets a test act
+	// at the moment the frame becomes visible to Recv.
+	queued func()
 }
 
 // Open validates cfg, binds the socket, joins the multicast groups and
@@ -462,14 +470,18 @@ func (t *Transport) Send(frame []byte) error {
 		t.sendErrors.Add(1)
 		return err
 	}
+	// Sent counts the SPDU before it is written: a peer can receive it
+	// before the write returns, and the Stats of a goroutine that saw it
+	// arrive must count it. A write that fails uncounts it again.
+	t.sent.Add(1)
 	if _, err := t.conn.WriteToUDPAddrPort(b, t.remote); err != nil {
+		t.sent.Add(^uint64(0))
 		if errors.Is(err, net.ErrClosed) {
 			return ErrClosed // Close ran during the send
 		}
 		t.sendErrors.Add(1)
 		return fmt.Errorf("rsession: send to %v: %w", t.remote, err)
 	}
-	t.sent.Add(1)
 	return nil
 }
 
@@ -691,12 +703,25 @@ func (t *Transport) handle(b []byte, from netip.AddrPort) {
 			t.malformed.Add(1)
 			continue
 		}
-		select {
-		case t.queue <- received{frame: f, from: from}:
-			t.received.Add(1)
-		default:
-			t.dropped.Add(1)
+		t.enqueue(received{frame: f, from: from})
+	}
+}
+
+// enqueue queues r for Recv, or counts it as dropped when the queue is
+// full. Received counts r before r is queued: a Recv can return r as
+// soon as it is in the queue, and Stats taken after that Recv must count
+// it. A frame that does not fit is uncounted again before it is counted
+// in Dropped.
+func (t *Transport) enqueue(r received) {
+	t.received.Add(1)
+	select {
+	case t.queue <- r:
+		if t.queued != nil {
+			t.queued()
 		}
+	default:
+		t.received.Add(^uint64(0))
+		t.dropped.Add(1)
 	}
 }
 

@@ -651,7 +651,7 @@ type Stats struct {
 }
 ```
 
-Stats counts transport activity.
+Stats counts transport activity. A frame is counted in Received before [Transport.Recv](#func-transport-recv) can return it, and an SPDU in Sent before a peer can receive it, so Stats taken after either event counts it; a refusal is counted before OnReject is called.
 
 ### type Transport
 
@@ -668,6 +668,10 @@ type Transport struct {
 
 	// readID identifies the receive goroutine, which calls OnReject, so
 	// that a Close called from OnReject does not wait for itself.
+
+	// queued, when non-nil, is called on the receive goroutine right
+	// after a frame was queued for Recv. Tests only: it lets a test act
+	// at the moment the frame becomes visible to Recv.
 
 }
 ```

@@ -1,5 +1,30 @@
 # go-iec61850 Releases
 
+## v1.25.2
+
+**Date:** 2026-11-30
+**Previous release:** v1.25.1
+
+`rsession.Transport.Stats` counts a frame before `Recv` can return it, as `Stats.Received` ("frames delivered to Recv") says, and builds on go-mms v1.14.0.
+
+### Fixed
+
+- **`rsession.Transport.Stats().Received` could lag behind `Recv`.** The receive goroutine queued a frame for `Recv` and counted it afterwards, so `Stats` taken right after a `Recv` that returned the frame could miss it when that goroutine was preempted in between (seen as `TestOnReject_CallbackRecovered` failing under load: 51 of 120 000 runs, 24 processes at `GOMAXPROCS` 2 to 4 with `-race`; none of 120 000 after the fix). A frame is now counted before it is queued, and uncounted again before it is counted in `Dropped` when the queue is full. `Stats.Sent` likewise counts an SPDU before it is written, as a peer can receive it before the write returns, and uncounts it when the write fails. A refusal was already counted before `OnReject` is called. The counters' final values do not change.
+
+### Changed
+
+- Requires go-mms v1.14.0 (was v1.13.0). It adds `mms.ServerOptions.LegacyServiceUnknown`, reachable as `ServerOptions.MMS.LegacyServiceUnknown`, which restores the `Unknown` metrics label of InitializeJournal and GetDomainAttributes; its default keeps the v1.13.0 behaviour.
+
+### Documentation
+
+- `rsession.Stats` and OBSERVABILITY.md: when each counter counts relative to `Recv`, a peer's receipt and `OnReject`.
+
+### Testing
+
+- `rsession` `TestStats_ReceivedCountedBeforeRecv`: at the moment a frame is in the queue, a `Recv` that returns it is followed by `Stats` that count it (fails with the old order); a frame that does not fit counts in `Dropped`, not `Received`. `TestStats_SentUncountedOnFailedWrite`: a send on a closed socket counts in neither `Sent` nor `SendErrors`.
+
+---
+
 ## v1.25.1
 
 **Date:** 2026-11-30
