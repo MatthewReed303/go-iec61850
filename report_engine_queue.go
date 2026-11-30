@@ -24,16 +24,11 @@ func (re *ReportEngine) NotifyValueChanged(_ context.Context, storeKey string) {
 	// §17.2.3.2.2.9), not a timer: it comes from the server's Clock.
 	now := clockOrSystem(re.clock).Now()
 
-	re.mu.RLock()
-	defer re.mu.RUnlock()
-
-	for _, rt := range re.rcbs {
-		rt.mu.Lock()
+	re.eachRCB(func(rt *rcbRuntime) {
 		if rt.monitoringLocked() {
 			re.detectChangeLocked(rt, storeKey, now)
 		}
-		rt.mu.Unlock()
-	}
+	})
 }
 
 // detectChangeLocked evaluates the trigger options of rt for a change of
@@ -254,10 +249,7 @@ func (re *ReportEngine) appendEntryLocked(rt *rcbRuntime, e ReportEntry) uint64 
 		re.publishNewestEntryLocked(rt)
 	}
 	if rt.enabled && rt.sendStop != nil {
-		select {
-		case rt.wake <- struct{}{}:
-		default:
-		}
+		signal(rt.wake)
 	}
 	if !kept {
 		return 0
@@ -308,26 +300,66 @@ func (rt *rcbRuntime) stopIntegrityLocked() {
 }
 
 // integrityLoop runs the periodic integrity timer of one configuration.
+//
+// Application code it reaches (the ReportBuffer, the Clock) that calls
+// runtime.Goexit ends the goroutine: the lock is released by a deferred
+// call and a new loop takes over the configuration.
 func (re *ReportEngine) integrityLoop(rt *rcbRuntime, period time.Duration, stop chan struct{}) {
 	defer re.wg.Done()
+	returned := false
+	defer func() {
+		if !returned {
+			re.restart("integrity", rt, func() { re.integrityLoop(rt, period, stop) })
+		}
+	}()
+	re.integrityTicks(rt, period, stop)
+	returned = true
+}
+
+// integrityTicks runs the integrity timer until stop, the engine's stop
+// or another configuration of the timer.
+func (re *ReportEngine) integrityTicks(rt *rcbRuntime, period time.Duration, stop chan struct{}) {
 	t := time.NewTicker(period)
 	defer t.Stop()
 	for {
 		select {
 		case <-t.C:
-			rt.mu.Lock()
-			if rt.intgStop != stop {
-				rt.mu.Unlock()
+			current := true
+			rt.locked(func(rt *rcbRuntime) {
+				if current = rt.intgStop == stop; current {
+					re.integrityLocked(rt)
+				}
+			})
+			if !current {
 				return
 			}
-			re.integrityLocked(rt)
-			rt.mu.Unlock()
 		case <-stop:
 			return
 		case <-re.stopCh:
 			return
 		}
 	}
+}
+
+// signal wakes the sender of wake, unless a wake is already pending.
+func signal(wake chan struct{}) {
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+// restart starts loop again, in a new goroutine, after the goroutine of
+// rt's what loop ended through runtime.Goexit, unless the engine stopped.
+// It runs in a deferred function of the ending goroutine, which still
+// holds its place in re.wg.
+func (re *ReportEngine) restart(what string, rt *rcbRuntime, loop func()) {
+	re.cb.exited("ReportEngine "+what, "rcb", rt.rcbItemID)
+	if re.stopped() {
+		return
+	}
+	re.wg.Add(1)
+	go loop()
 }
 
 // integrityLocked handles the expiry of the integrity period: an entry
@@ -389,6 +421,25 @@ func (re *ReportEngine) awaitGate(g *respGate, stop <-chan struct{}) bool {
 // sent at once.
 func (re *ReportEngine) senderLoop(rt *rcbRuntime, conn *mms.ServerConn, gate *respGate, stop, wake chan struct{}) {
 	defer re.wg.Done()
+	// Application code it reaches (the ReportBuffer) that calls
+	// runtime.Goexit ends the goroutine: a new sender takes over the
+	// session and is woken to deliver what is buffered.
+	returned := false
+	defer func() {
+		if !returned {
+			re.restart("sender", rt, func() {
+				signal(wake)
+				re.senderLoop(rt, conn, gate, stop, wake)
+			})
+		}
+	}()
+	re.sendReports(rt, conn, gate, stop, wake)
+	returned = true
+}
+
+// sendReports sends the session's reports as wake signals them, until
+// stop, the engine's stop or the end of the association.
+func (re *ReportEngine) sendReports(rt *rcbRuntime, conn *mms.ServerConn, gate *respGate, stop, wake chan struct{}) {
 	for {
 		select {
 		case <-stop:

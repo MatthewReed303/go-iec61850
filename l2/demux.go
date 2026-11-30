@@ -84,21 +84,26 @@ func NewDemux(t Transport, queue int) *Demux {
 	return d
 }
 
+// errRecvExited is the error of the ports of a Demux whose Transport's
+// Recv ended the receiving goroutine (runtime.Goexit).
+var errRecvExited = errors.New("l2: transport Recv called runtime.Goexit")
+
 func (d *Demux) run() {
 	defer close(d.done)
+	// A Transport whose Recv calls runtime.Goexit ends the goroutine: the
+	// ports are closed with an error as after a failed Recv, so that no
+	// port waits for ever.
+	returned := false
+	defer func() {
+		if !returned {
+			d.fail(errRecvExited)
+		}
+	}()
 	for {
 		frame, err := d.t.Recv(context.Background())
 		if err != nil {
-			d.mu.Lock()
-			if !d.closed && !errors.Is(err, ErrClosed) {
-				d.err = err
-			}
-			ports := d.ports
-			d.ports = nil
-			d.mu.Unlock()
-			for _, p := range ports {
-				p.closeWith(d.Err())
-			}
+			returned = true
+			d.fail(err)
 			return
 		}
 		d.received.Add(1)
@@ -155,6 +160,21 @@ func (d *Demux) errLocked() error {
 		return d.err
 	}
 	return ErrClosed
+}
+
+// fail ends the Demux after a receive error: the ports are closed with
+// the Demux's error.
+func (d *Demux) fail(err error) {
+	d.mu.Lock()
+	if !d.closed && !errors.Is(err, ErrClosed) {
+		d.err = err
+	}
+	ports := d.ports
+	d.ports = nil
+	d.mu.Unlock()
+	for _, p := range ports {
+		p.closeWith(d.Err())
+	}
 }
 
 // Err returns the receive error that stopped the Demux, [ErrClosed]

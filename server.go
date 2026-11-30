@@ -122,6 +122,12 @@ type Server struct {
 	// clock stamps protocol values (ServerOptions.Clock); nil is
 	// SystemClock. Timers never use it.
 	clock Clock
+
+	// sec is the Authorizer and the SecurityEvents observer.
+	sec *serverSecurity
+	// stopping is set when Shutdown starts: a decision returned later
+	// refuses.
+	stopping atomic.Bool
 }
 
 // servedConn is one connection goroutine of [Server.ListenAndServe].
@@ -147,6 +153,18 @@ type servedConn struct {
 // hook or a Metrics call loses that event. The connection, the other
 // associations and the process go on. Code registered directly on
 // [Server.MMS] is called by go-mms as it is.
+//
+// A call that ends its goroutine with runtime.Goexit is logged and
+// counted the same way. On an association's goroutine (a hook, a
+// handler, the Authorizer) it ends that association, as go-mms ends it
+// ([mms.ErrCallbackExited]); a control it held is released and OnDisconnect
+// is called. On a goroutine of the server's own (a CommandTermination's
+// OnExecute, a time activated operate, the report and log engines, the
+// GOOSE and SV publishers) it ends that one piece of work: a control's
+// execution ends with a negative CommandTermination, a report engine
+// loop is started again, a publisher stops. On these goroutines a Clock
+// or report buffer that panics is answered as the system clock and an
+// empty buffer (since v1.25.0); on a request it refuses the request.
 type ServerOptions struct {
 	// Logger, when non-nil, enables structured logging. When
 	// [ServerOptions.MMS].Logger is also nil, this logger is passed
@@ -177,7 +195,10 @@ type ServerOptions struct {
 
 	// OnDisconnect, when non-nil, is called when a transport
 	// connection's [Server.Serve] call returns (the connection is
-	// fully closed regardless of how it ended).
+	// fully closed regardless of how it ended), also when a callback of
+	// that connection called runtime.Goexit (since v1.25.0). It is not
+	// called when OnConnect called runtime.Goexit: the transport is then
+	// closed and not served.
 	OnDisconnect func(ConnectionEvent)
 
 	// AllowReadOnlyFCWrites, when true, lets MMS clients write data
@@ -250,6 +271,25 @@ type ServerOptions struct {
 	// negative value removes the minimum. It is rounded up to whole
 	// milliseconds, the unit of IntgPd.
 	MinIntegrityPeriod time.Duration
+
+	// Authorize, when non-nil, is asked before the server carries out an
+	// ACSI operation of an association: a Read or Write of a variable,
+	// each control service, and every other confirmed MMS request. See
+	// [Authorizer] for where it runs, what it is given, what it grants and
+	// how a refusal is answered. Nil asks nothing. A
+	// [mms.ServerOptions].Authorize set in MMS is asked first, with the MMS
+	// request. Since v1.25.0.
+	Authorize Authorizer
+
+	// SecurityEvents, when non-nil, receives the security-relevant facts
+	// of the IEC 61850 layer: the decisions of Authorize, the answers the
+	// server decided for control services and the CommandTerminations it
+	// wrote (see [SecurityEvent]). It is called synchronously on the
+	// goroutine that decided (the association's Serve, or the background
+	// goroutine of a CommandTermination) and must return at once: that
+	// association waits meanwhile. A panic in it is recovered and counted;
+	// it cannot change an outcome. Since v1.25.0.
+	SecurityEvents func(SecurityEvent)
 }
 
 // DefaultMaxConnections is the default [ServerOptions.MaxConnections].
@@ -359,6 +399,10 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 	if mmsOpts.JournalProvider != nil && mjp == nil {
 		mmsOpts.JournalProvider = guardJournal(mmsOpts.JournalProvider, cb)
 	}
+	sec := &serverSecurity{authorize: opts.Authorize, events: opts.SecurityEvents, cb: cb, logger: logger}
+	if opts.Authorize != nil {
+		mmsOpts.Authorize = sec.mmsAuthorizer(mmsOpts.Authorize)
+	}
 
 	// go-mms bounds the associations a server holds (100 when
 	// MaxAssociations is zero). Unless MMS.MaxAssociations is set, the
@@ -374,7 +418,7 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 
 	mmsSrv := mms.NewServer(mmsOpts)
 
-	vs, err := servermodel.RegisterModel(guardedRegistrar{srv: mmsSrv, g: cb}, model, servermodel.NewValueStoreWithOptions(servermodel.ValueStoreOptions{
+	vs, err := servermodel.RegisterModel(guardedRegistrar{srv: mmsSrv, g: cb, sec: sec}, model, servermodel.NewValueStoreWithOptions(servermodel.ValueStoreOptions{
 		AllowReadOnlyFCWrites: opts.AllowReadOnlyFCWrites,
 	}))
 	if err != nil {
@@ -397,7 +441,9 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 		minIntgPd:          minIntgPdMillis(opts.MinIntegrityPeriod),
 		maxConns:           maxConns,
 		cb:                 cb,
+		sec:                sec,
 	}
+	sec.ended = func() bool { return s.stopping.Load() || s.enginesClosed.Load() }
 
 	if opts.Identity != nil {
 		s.HandleIdentify(*opts.Identity)
@@ -410,6 +456,15 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 		"logical_devices", len(model.LogicalDevices))
 
 	return s, nil
+}
+
+// engineClock is the server's Clock under the guard, for the report,
+// journal, setting group, GOOSE and SV engines: their goroutines have no
+// request to refuse, so a Now or Quality that panics is logged, counted
+// and answered by [SystemClock]. On a request's goroutine the clock is
+// used as it is, and the request is refused (see [ServerOptions]).
+func (s *Server) engineClock() Clock {
+	return clockOrSystem(guardClock(s.clock, s.cb))
 }
 
 // Model returns the server's data model. The returned pointer is
@@ -676,6 +731,7 @@ func (s *Server) Close() {
 // Shutdown may be called from OnConnect or OnDisconnect: it does not wait
 // for the connection goroutine it is called on.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.stopping.Store(true)
 	s.lnMu.Lock()
 	if !s.shutdown {
 		s.shutdown = true
@@ -733,26 +789,57 @@ func (s *Server) MMS() *mms.Server {
 // is called when the Serve call returns (after the connection is
 // fully closed). This means OnConnect fires even if the association
 // subsequently fails during authentication or handshake.
-func (s *Server) Serve(ctx context.Context, conn mms.Transport) error {
+//
+// When application code called on this goroutine ends it with
+// runtime.Goexit, Serve does not return, but the connection is closed
+// and the association's selections, report control blocks and
+// OnDisconnect are handled as after a return (since v1.25.0).
+func (s *Server) Serve(ctx context.Context, conn mms.Transport) (err error) {
+	ev := ConnectionEvent{}
+	if ra, ok := conn.(mms.RemoteAddrTransport); ok {
+		if a := ra.RemoteAddr(); a != nil {
+			ev.RemoteAddr = a.String()
+		}
+	}
+	// The end of the association is handled by a deferred function, so
+	// that it runs also when application code called on this goroutine
+	// (a hook, a handler, the Authorizer) calls runtime.Goexit: go-mms
+	// then ends the association and closes the transport, and the
+	// selections, report control blocks and OnDisconnect are released
+	// here as after a return.
+	served := false
+	returned := false
+	defer func() {
+		if !returned {
+			s.logger.Error("iec61850: connection goroutine ended by runtime.Goexit", "remote", ev.RemoteAddr)
+			// Before mms.Serve (OnConnect), nothing has closed it.
+			_ = conn.Close()
+		}
+		if served {
+			// IEC 61850-7-2 Table 47: the association is gone, so are its
+			// selections (other paths release them on the next control
+			// service).
+			s.releaseLostSelections()
+			// The association has ended: release the report control blocks
+			// it owned (IEC 61850-7-2 §17.2.2.5 Figure 24, §17.2.4.4).
+			if s.reportEngine != nil {
+				s.reportEngine.reapClosedConns()
+			}
+			if s.onDisconnect != nil {
+				s.cb.hook("OnDisconnect", s.onDisconnect, ev)
+			}
+		}
+	}()
 	if s.onConnect != nil {
-		s.cb.hook("OnConnect", s.onConnect, ConnectionEvent{})
+		s.cb.hook("OnConnect", s.onConnect, ev)
 	}
 	// The gate orders reports after the response to the request that
 	// triggered them (see respGate).
 	gate := newRespGate()
 	ctx = context.WithValue(ctx, respGateKey{}, gate)
-	err := s.mms.Serve(ctx, &gatedTransport{Transport: conn, gate: gate})
-	// IEC 61850-7-2 Table 47: the association is gone, so are its
-	// selections (other paths release them on the next control service).
-	s.releaseLostSelections()
-	// The association has ended: release the report control blocks it
-	// owned (IEC 61850-7-2 §17.2.2.5 Figure 24, §17.2.4.4).
-	if s.reportEngine != nil {
-		s.reportEngine.reapClosedConns()
-	}
-	if s.onDisconnect != nil {
-		s.cb.hook("OnDisconnect", s.onDisconnect, ConnectionEvent{})
-	}
+	served = true
+	err = s.mms.Serve(ctx, &gatedTransport{Transport: conn, gate: gate})
+	returned = true
 	return err
 }
 

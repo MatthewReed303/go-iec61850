@@ -18,6 +18,13 @@ import (
 	"github.com/otfabric/go-iec61850/internal/servermodel"
 )
 
+// exitedControlError is the reason of a negative termination after a
+// callback called runtime.Goexit: an internal error, LastApplError Error
+// 1 (Unknown), as for a panic.
+func exitedControlError(req ControlRequest) error {
+	return &ControlError{Ref: req.Ref, Operation: "operate", Wrapped: fmt.Errorf("%w: %w", errHandlerPanic, errCallbackExited)}
+}
+
 // errHandlerPanic marks the error of a ControlHandler callback that
 // panicked: an internal error, LastApplError Error 1 (Unknown).
 var errHandlerPanic = errors.New("panic in ControlHandler callback")
@@ -26,7 +33,12 @@ var errHandlerPanic = errors.New("panic in ControlHandler callback")
 // return normally is logged with its stack and counted by g (see
 // [callbackGuard]) and gives an error, so that the control service is
 // refused and the server keeps serving.
+//
+// recover does not stop runtime.Goexit: a callback that calls it is
+// logged and counted here, and the callers release the control's state
+// in their deferred functions.
 func callControlHandler(g *callbackGuard, fn func(context.Context, ControlRequest) error, ctx context.Context, req ControlRequest) (err error) {
+	normal := false
 	defer func() {
 		if r := recover(); r != nil {
 			_ = g.recovered("ControlHandler", r, "ref", req.Ref, "operation", req.Operation)
@@ -35,9 +47,15 @@ func callControlHandler(g *callbackGuard, fn func(context.Context, ControlReques
 				Operation: req.Operation,
 				Wrapped:   fmt.Errorf("%w: %v", errHandlerPanic, r),
 			}
+			return
+		}
+		if !normal {
+			g.exited("ControlHandler", "ref", req.Ref, "operation", req.Operation)
 		}
 	}()
-	return fn(ctx, req)
+	err = fn(ctx, req)
+	normal = true
+	return err
 }
 
 // ControlHandler defines the server-side callbacks for a controllable
@@ -417,6 +435,7 @@ func controlRefusalCode(err error) mms.DataAccessErrorCode {
 // It parses the MMS structure, looks up the handler, and executes
 // the appropriate control flow.
 func (s *Server) handleControlWrite(ctx context.Context, ldName, lnName string, path []string, subAttr string, val *mms.Value) error {
+	ctx = s.sec.withRequest(ctx)
 	doPath := pathWithoutSuffix(path, subAttr)
 	doRef := lnName + "." + joinDotPath(doPath)
 	ref := ldName + "/" + doRef
@@ -425,7 +444,9 @@ func (s *Server) handleControlWrite(ctx context.Context, ldName, lnName string, 
 	reg, ok := s.controls[ref]
 	s.controlMu.RUnlock()
 
+	svc := controlService(subAttr, ControlRequest{})
 	if !ok {
+		s.observeControl(ctx, svc, ref, ErrNotControllable)
 		// A control write the application has not registered would be
 		// answered positively with no action, and an enhanced client
 		// would wait for a CommandTermination that never comes (CTL-10);
@@ -434,12 +455,14 @@ func (s *Server) handleControlWrite(ctx context.Context, ldName, lnName string, 
 	}
 	if subAttr == "SBO" {
 		// Select is a Read of SBO (IEC 61850-8-1 20.5); SBO is not written.
+		s.observeControl(ctx, ACSISelect, ref, ErrWriteAccessDenied)
 		return asWriteError(fmt.Errorf("iec61850: control %s: SBO is read-only", ref), mms.DataAccessErrorObjectAccessDenied)
 	}
 
 	req, err := decodeControlRequest(ref, subAttr, val)
 	if err != nil {
 		// IEC 61850-8-1 8.1.3.4.4.2: data not matching the type.
+		s.observeControl(ctx, svc, ref, err)
 		return asWriteError(fmt.Errorf("iec61850: control %s: decode: %w", ref, err), mms.DataAccessErrorTypeInconsistent)
 	}
 
@@ -452,6 +475,7 @@ func (s *Server) handleControlWrite(ctx context.Context, ldName, lnName string, 
 	default: // "Cancel"
 		err = s.cancel(ctx, reg, req)
 	}
+	s.observeControl(ctx, controlService(subAttr, req), ref, err)
 	if err != nil {
 		s.sendLastApplError(ctx, ldName, item, req, err, false)
 		return asWriteError(err, controlRefusalCode(err))
@@ -757,6 +781,17 @@ func (s *Server) doSelect(ctx context.Context, reg *controlRegistration, req Con
 		reg.mu.Unlock()
 		return err
 	}
+	// A callback below that calls runtime.Goexit leaves the control in
+	// Selecting; the deferred release (a no-op once Ready or released)
+	// returns it to Unselected.
+	defer func() { _ = release(nil) }()
+	svc := ACSISelect
+	if withValue {
+		svc = ACSISelectWithValue
+	}
+	if err := s.authorizeControl(ctx, svc, req); err != nil {
+		return release(err)
+	}
 	if withValue {
 		// PerformTest of SelectWithValue (IEC 61850-7-2 Figure 42).
 		if err := s.performTests(ctx, reg, req, nil); err != nil {
@@ -793,7 +828,9 @@ func (s *Server) afterRelease(ctx context.Context, reg *controlRegistration, rel
 // (IEC 61850-8-1 20.5.4). It returns whether the select was granted.
 func (s *Server) selectNormal(ctx context.Context, reg *controlRegistration) bool {
 	req := ControlRequest{Ref: reg.ld + "/" + reg.ln + "." + strings.ReplaceAll(reg.doPath, "$", "."), Operation: "select"}
-	if err := s.doSelect(ctx, reg, req, false); err != nil {
+	err := s.doSelect(ctx, reg, req, false)
+	s.observeControl(ctx, ACSISelect, req.Ref, err)
+	if err != nil {
 		s.logger.Debug("iec61850: SBO select denied", "ref", req.Ref, "error", err)
 		return false
 	}
@@ -866,7 +903,32 @@ func (s *Server) operate(ctx context.Context, reg *controlRegistration, req Cont
 	abort := reg.abort
 	reg.mu.Unlock()
 
+	// The operation is this goroutine's until it ends it or hands it to
+	// the background. A callback below that calls runtime.Goexit would
+	// leave the control in Testing or Executing, refusing every later
+	// command: the deferred function ends the operation instead.
+	owned := true
+	defer func() {
+		if owned {
+			s.finishOperation(context.WithoutCancel(ctx), reg, false)
+		}
+	}()
+	end := func(ok bool) {
+		owned = false
+		s.finishOperation(ctx, reg, ok)
+	}
+
+	svc := ACSIOperate
 	if timeActivated {
+		svc = ACSITimeActivatedOperate
+	}
+	if err := s.authorizeControl(ctx, svc, req); err != nil {
+		end(false)
+		return err
+	}
+
+	if timeActivated {
+		owned = false
 		s.startTimeActivated(ctx, reg, req, oper, item, abort)
 		return nil
 	}
@@ -874,16 +936,18 @@ func (s *Server) operate(ctx context.Context, reg *controlRegistration, req Cont
 	// PerformTest and WaitForExecution (IEC 61850-7-2 Figures 38 to 42):
 	// a failed test is a negative Operate response.
 	if err := s.performTests(ctx, reg, req, abort); err != nil {
-		s.finishOperation(ctx, reg, false)
+		end(false)
 		return err
 	}
-	if !s.enterExecuting(reg, abort) {
+	// A Cancel that ended the operation meanwhile owns its end.
+	if owned = s.enterExecuting(reg, abort); !owned {
 		return newControlRefusal(req, "operate", AddCauseAbortionByCancel, fmt.Errorf("%w: %w", ErrOperateFailed, errCancelledInTest))
 	}
 	if err := s.runOperate(ctx, reg, req); err != nil {
-		s.finishOperation(ctx, reg, false)
+		end(false)
 		return err
 	}
+	owned = false
 	if reg.ctlModel.IsEnhanced() {
 		s.sendCommandTermination(ctx, reg, item, zeroOperTm(oper), req, false)
 		return nil
@@ -979,6 +1043,15 @@ func (s *Server) startTimeActivated(ctx context.Context, reg *controlRegistratio
 		}
 		reg.state = ctlTesting
 		reg.mu.Unlock()
+		// A callback below that calls runtime.Goexit: end the operation
+		// and send a negative termination, as for a panic.
+		owned := true
+		defer func() {
+			if owned {
+				s.finishOperation(reqCtx, reg, false)
+				s.sendTermination(reqCtx, life, reg, item, operVal, req, exitedControlError(req), true)
+			}
+		}()
 		// PerformTest and WaitForExecution after operTm (IEC 61850-7-2
 		// Figures 38 to 42): a failed test is a negative
 		// TimeActivatedOperate termination.
@@ -991,15 +1064,18 @@ func (s *Server) startTimeActivated(ctx context.Context, reg *controlRegistratio
 			err = newControlRefusal(req, "operate", AddCauseAbortionByCancel, errCancelledInTest)
 		}
 		if err != nil {
+			owned = false
 			s.finishOperation(reqCtx, reg, false)
 			s.sendTermination(reqCtx, life, reg, item, operVal, req, err, true)
 			return
 		}
 		if err := s.runOperate(reqCtx, reg, req); err != nil {
+			owned = false
 			s.finishOperation(reqCtx, reg, false)
 			s.sendTermination(reqCtx, life, reg, item, operVal, req, err, true)
 			return
 		}
+		owned = false
 		s.runExecuteAndTerminate(reqCtx, life, reg, item, operVal, req, true)
 	})
 	if !started {
@@ -1059,6 +1135,17 @@ func (s *Server) sendCommandTermination(ctx context.Context, reg *controlRegistr
 // the termination, then ends the execution.
 func (s *Server) runExecuteAndTerminate(reqCtx, life context.Context, reg *controlRegistration, operItem string, oper *mms.Value, creq ControlRequest, timeActivated bool) {
 	var err error
+	// OnExecute that calls runtime.Goexit: end the execution and send a
+	// negative termination, as for a panic.
+	finished := false
+	defer func() {
+		if !finished {
+			s.finishOperation(reqCtx, reg, false)
+			if reg.ctlModel.IsEnhanced() || timeActivated {
+				s.sendTermination(reqCtx, life, reg, operItem, oper, creq, exitedControlError(creq), timeActivated)
+			}
+		}
+	}()
 	if execute := s.executeFn(reg, creq); execute != nil {
 		execCtx, stop := context.WithCancel(reqCtx)
 		if d := s.cfMillis(reg, "operTimeout"); d > 0 {
@@ -1076,6 +1163,7 @@ func (s *Server) runExecuteAndTerminate(reqCtx, life context.Context, reg *contr
 	}
 	// Leave execution first, so a client acting on the termination finds
 	// the control free.
+	finished = true
 	s.finishOperation(reqCtx, reg, err == nil)
 	if reg.ctlModel.IsEnhanced() || timeActivated {
 		s.sendTermination(reqCtx, life, reg, operItem, oper, creq, err, timeActivated)
@@ -1103,8 +1191,19 @@ func (s *Server) sendTermination(reqCtx, life context.Context, reg *controlRegis
 	sendCtx, cancel := context.WithTimeout(reqCtx, unsolicitedSendTimeout)
 	defer cancel()
 	defer context.AfterFunc(life, cancel)()
-	if err := sc.SendInformationReport(sendCtx, req); err != nil {
-		s.logger.Debug("iec61850: CommandTermination send failed", "oper", domain+"/"+operItem, "error", err)
+	werr := sc.SendInformationReport(sendCtx, req)
+	if s.sec != nil && s.sec.events != nil {
+		e := SecurityEvent{Kind: SecurityCommandTermination, Service: ACSIOperate, Reference: creq.Ref, FC: FCCO, Err: err, WriteErr: werr}
+		if timeActivated {
+			e.Service = ACSITimeActivatedOperate
+		}
+		if err != nil {
+			e.AddCause = addCauseOf(err)
+		}
+		s.sec.observe(reqCtx, e)
+	}
+	if werr != nil {
+		s.logger.Debug("iec61850: CommandTermination send failed", "oper", domain+"/"+operItem, "error", werr)
 		return
 	}
 	s.logger.Debug("iec61850: CommandTermination sent", "oper", domain+"/"+operItem)
@@ -1140,6 +1239,9 @@ func (s *Server) cancel(ctx context.Context, reg *controlRegistration, req Contr
 	reg.mu.Unlock()
 	s.afterRelease(ctx, reg, released)
 
+	if err := s.authorizeControl(ctx, ACSICancel, req); err != nil {
+		return err
+	}
 	if reg.handler.OnCancel != nil {
 		if err := callControlHandler(s.cb, reg.handler.OnCancel, ctx, req); err != nil {
 			return err

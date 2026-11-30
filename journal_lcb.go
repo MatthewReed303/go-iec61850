@@ -280,30 +280,55 @@ func (e *JournalEngine) startIntegrityLocked(rt *lcbRuntime) {
 	rt.intgStop = stop
 	period := time.Duration(rt.intgPd) * time.Millisecond
 	e.wg.Add(1)
-	go func() {
-		defer e.wg.Done()
-		t := time.NewTicker(period)
-		defer t.Stop()
-		for {
+	go e.integrityLoop(rt, period, stop)
+}
+
+// integrityLoop logs the integrity entries of one LCB configuration. The
+// server's Clock that calls runtime.Goexit ends the goroutine: the locks
+// are released by deferred calls and a new loop takes over.
+func (e *JournalEngine) integrityLoop(rt *lcbRuntime, period time.Duration, stop chan struct{}) {
+	defer e.wg.Done()
+	returned := false
+	defer func() {
+		if !returned {
+			e.logger.Error("iec61850: journal integrity timer ended by runtime.Goexit", "lcb", rt.item)
 			select {
-			case <-stop:
-				return
 			case <-e.stopCh:
-				return
-			case <-t.C:
-				// The ticker paces IntgPd on the monotonic clock; the
-				// entry is stamped by the server's Clock.
-				now := clockOrSystem(e.clock).Now()
-				e.mu.RLock()
-				rt.mu.Lock()
-				if rt.intgStop == stop {
-					e.integrityLocked(rt, now)
-				}
-				rt.mu.Unlock()
-				e.mu.RUnlock()
+			default:
+				e.wg.Add(1)
+				go e.integrityLoop(rt, period, stop)
 			}
 		}
 	}()
+	t := time.NewTicker(period)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			returned = true
+			return
+		case <-e.stopCh:
+			returned = true
+			return
+		case <-t.C:
+			// The ticker paces IntgPd on the monotonic clock; the
+			// entry is stamped by the server's Clock.
+			now := clockOrSystem(e.clock).Now()
+			e.integrityTick(rt, stop, now)
+		}
+	}
+}
+
+// integrityTick logs one integrity entry of rt when stop is still its
+// configuration; the locks are released by deferred calls.
+func (e *JournalEngine) integrityTick(rt *lcbRuntime, stop chan struct{}, now time.Time) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.intgStop == stop {
+		e.integrityLocked(rt, now)
+	}
 }
 
 func (rt *lcbRuntime) stopIntegrityLocked() {

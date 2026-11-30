@@ -170,6 +170,44 @@ service's error, or the frame is dropped; the connection, the
 subscription and the process go on. A `slog.Handler` given as `Logger`
 is called as it is.
 
+A call that ends its goroutine with `runtime.Goexit` is logged and
+counted the same way (since v1.25.0). On an association's goroutine it
+ends that association (go-mms closes it); the controls it held are
+released and `OnDisconnect` is called. On the library's own goroutines
+the work is started again where it can be: the report engine's sender
+and integrity loops, the log integrity loop, the GOOSE and SV subscriber
+event goroutines, the layer-2 demultiplexer's ports are closed (their
+subscribers see the transport end), and the `rsession` reader. A
+control's background execution ends with a negative CommandTermination;
+a GOOSE or SV publisher stops and is closed.
+
+## Security events
+
+`ServerOptions.SecurityEvents` (since v1.25.0) receives a typed
+`SecurityEvent` for each security-relevant fact of the IEC 61850 layer:
+
+| Kind | Stage it names | Key |
+|---|---|---|
+| `SecurityDecision` | `ServerOptions.Authorize` decided an operation (`Err` nil allows; `ErrDecisionEnded` for an allow that came too late). Before the operation is carried out. | `AssociationID`, `InvokeID`, `Service`, `Reference`, `FC`, `Attribute` |
+| `SecurityControl` | the server decided the answer of a control service: accepted, or refused by the control model, a test, a `ControlHandler` callback or `Authorize` (`AddCause`). Before the LastApplError and the response are written; not the answer the peer received. | the same |
+| `SecurityCommandTermination` | a CommandTermination was written (`WriteErr` nil) or its write failed; `Err` and `AddCause` of a negative one | the same, with the Operate's `InvokeID` |
+
+`AssociationID` is go-mms's `ServerConn.ID`: the MMS layer's facts
+(associations, authentication, the MMS Authorizer, Rejects) are go-mms's
+`mms.SecurityEvent`, set with `ServerOptions.MMS.SecurityEvents`, with the
+same ID. Use it to join the two, not as a metric label.
+
+The observer is called synchronously on the goroutine that decided and
+must return at once. It cannot change an outcome: a panic in it is
+recovered and counted in `CallbacksRecovered`, and the operation goes on
+as decided. Unset, nothing is built: `TestAllocs_SecurityUnset` holds the
+unset decision, observation and wrapped variable read to no added allocation.
+
+The library's own refusals of report, log and setting group control
+block writes (reservation, edit group, values) are answered on the wire
+with a DataAccessError; they have no event of their own
+([KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md#server-limitations)).
+
 ## Tracing
 
 The library does not currently integrate with OpenTelemetry or similar tracing

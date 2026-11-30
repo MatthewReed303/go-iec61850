@@ -18,7 +18,7 @@ jobs:
     with:
       docsync-version: v0.4.0
       # The repository's only otfabric-policy run (ci.yml turns go-ci's off).
-      policy-version: v1.6.1
+      policy-version: v1.7.0
     secrets: inherit
 
   docs-sclparse:
@@ -27,7 +27,7 @@ jobs:
     with:
       module-dir: scl/cmd/sclparse
       docsync-version: v0.4.0
-      policy-version: v1.6.1
+      policy-version: v1.7.0
     secrets: inherit
 
   docs-sclgen:
@@ -36,5 +36,5 @@ jobs:
     with:
       module-dir: scl/cmd/sclgen
       docsync-version: v0.4.0
-      policy-version: v1.6.1
+      policy-version: v1.7.0
     secrets: inherit

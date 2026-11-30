@@ -569,6 +569,24 @@ func (t *Transport) Close() error {
 func (t *Transport) readLoop() {
 	defer t.wg.Done()
 	t.readID.Store(goid.ID())
+	// Application code (OnReject, the KeyProvider) that calls
+	// runtime.Goexit ends the goroutine: it is logged and counted, and a
+	// new goroutine receives on, as after a panic.
+	returned := false
+	defer func() {
+		if !returned {
+			t.callbacksRecovered.Add(1)
+			t.logger.Error("rsession: callback called runtime.Goexit")
+			t.wg.Add(1)
+			go t.readLoop()
+		}
+	}()
+	t.receive()
+	returned = true
+}
+
+// receive reads and handles datagrams until the transport is closed.
+func (t *Transport) receive() {
 	buf := make([]byte, 65536)
 	for {
 		n, from, err := t.conn.ReadFromUDPAddrPort(buf)

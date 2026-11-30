@@ -475,7 +475,7 @@ func (s *Subscriber) Run(ctx context.Context) error {
 	var supervision sync.WaitGroup
 	defer supervision.Wait() // after cancel
 	defer cancel()
-	supervision.Go(func() { s.supervise(ctx, cancel) })
+	supervision.Go(func() { s.supervise(ctx, cancel, &supervision) })
 	sr, _ := s.t.(l2.SourceReceiver)
 	for {
 		raw, from, err := s.recv(ctx, sr)
@@ -501,14 +501,28 @@ func (s *Subscriber) isClosed() bool {
 // supervise runs the timeout checks until ctx is done or the subscriber
 // is closed; on Close it calls stop, which ends Run's context and with it
 // a Recv that waits for a frame.
-func (s *Subscriber) supervise(ctx context.Context, stop context.CancelFunc) {
+//
+// Application code it calls (the Metrics, the configured Now) that calls
+// runtime.Goexit ends the goroutine: it is logged and counted in
+// CallbacksRecovered, and a new goroutine of wg supervises on.
+func (s *Subscriber) supervise(ctx context.Context, stop context.CancelFunc, wg *sync.WaitGroup) {
+	returned := false
+	defer func() {
+		if !returned {
+			s.recovered.Add(1)
+			s.logger.Error("sv: supervision callback called runtime.Goexit")
+			wg.Go(func() { s.supervise(ctx, stop, wg) })
+		}
+	}()
 	t := time.NewTicker(s.cfg.SupervisionInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			returned = true
 			return
 		case <-s.done:
+			returned = true
 			stop()
 			return
 		case <-t.C:

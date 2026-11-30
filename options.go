@@ -9,6 +9,7 @@ import (
 	"net"
 
 	"github.com/otfabric/go-mms"
+	"github.com/otfabric/go-mms/transport/iso"
 )
 
 // DialOptions configures an IEC 61850 client connection established
@@ -95,6 +96,15 @@ type DialOptions struct {
 	// (see [ClientOptions.JournalLimits]). The zero value uses the
 	// defaults.
 	JournalLimits JournalLimits
+
+	// ISO holds further options of the go-mms ISO transport
+	// ([iso.Dial]), applied after the ones Dial derives from the fields
+	// above: for example [iso.WithTLSConfig] for MMS over TLS (IEC
+	// 62351-4 profiles; certificate verification is the tls.Config's),
+	// [iso.WithCallingTSelector], [iso.WithCalledTSelector] or
+	// [iso.WithHandshakeTimeout]. An option that does not apply to a
+	// dial fails it. Since v1.25.0.
+	ISO []iso.Option
 }
 
 // ClientOptions configures an IEC 61850 client created via [NewClient]

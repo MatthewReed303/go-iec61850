@@ -183,7 +183,7 @@ func (s *Server) EnableJournals(opts ...JournalEngineOption) *JournalEngine {
 	}
 
 	engine := newJournalEngine(s.logger, s.store, s.model, opts)
-	engine.clock = s.clock
+	engine.clock = s.engineClock()
 	engine.minIntgPd = s.minIntgPd
 	count := engine.registerJournalsFromModel()
 

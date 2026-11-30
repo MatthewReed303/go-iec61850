@@ -42,6 +42,23 @@ func (g *callbackGuard) recovered(callback string, r any, attrs ...any) error {
 	return fmt.Errorf("%w: %s: %v", errCallbackRecovered, callback, r)
 }
 
+// errCallbackExited is the error of a call of application code that
+// called runtime.Goexit.
+var errCallbackExited = errors.New("iec61850: callback called runtime.Goexit")
+
+// exited logs and counts a call of callback that called runtime.Goexit.
+// It is called by a deferred function while the goroutine ends: recover
+// does not stop a Goexit, so the caller's deferred cleanup releases what
+// the call held. A nil guard does nothing.
+func (g *callbackGuard) exited(callback string, attrs ...any) {
+	if g == nil {
+		return
+	}
+	g.n.Add(1)
+	g.logger.Error("iec61850: callback called runtime.Goexit",
+		append([]any{"callback", callback}, attrs...)...)
+}
+
 // count returns the number of calls recovered; zero for a nil guard.
 func (g *callbackGuard) count() uint64 {
 	if g == nil {
@@ -60,12 +77,16 @@ func accessDenied(err error) error {
 // hook calls the connection hook fn (OnConnect, OnDisconnect) under the
 // guard. A hook is a notification: the connection is served on.
 func (g *callbackGuard) hook(callback string, fn func(ConnectionEvent), ev ConnectionEvent) {
+	normal := false
 	defer func() {
 		if r := recover(); r != nil {
 			_ = g.recovered(callback, r)
+		} else if !normal {
+			g.exited(callback)
 		}
 	}()
 	fn(ev)
+	normal = true
 }
 
 // read wraps the Read of a variable.
@@ -105,6 +126,9 @@ func (g *callbackGuard) write(domain, item string, fn func(context.Context, *mms
 type guardedRegistrar struct {
 	srv *mms.Server
 	g   *callbackGuard
+	// sec asks the Authorizer before each Read and Write (nil, or without
+	// an Authorizer: nothing is added).
+	sec *serverSecurity
 }
 
 func (r guardedRegistrar) RegisterDomain(name string) error { return r.srv.RegisterDomain(name) }
@@ -115,8 +139,8 @@ func (r guardedRegistrar) RegisterNamedVariableList(nvl mms.NamedVariableList) e
 
 func (r guardedRegistrar) RegisterVariable(v mms.Variable) error {
 	domain, item := string(v.Name.Domain), string(v.Name.ItemID)
-	v.Read = r.g.read(domain, item, v.Read)
-	v.Write = r.g.write(domain, item, v.Write)
+	v.Read = r.g.read(domain, item, r.sec.read(domain, item, v.Read))
+	v.Write = r.g.write(domain, item, r.sec.write(domain, item, v.Write))
 	return r.srv.RegisterVariable(v)
 }
 
@@ -294,4 +318,122 @@ func guardJournal(p mms.JournalProvider, g *callbackGuard) mms.JournalProvider {
 	default:
 		return j
 	}
+}
+
+// reportBuffer returns the ReportBuffer newBuffer gives for an RCB, under
+// the guard: a call of the buffer or of newBuffer that panics is logged
+// and counted. A panicking newBuffer, like a nil result, gives the
+// default buffer (nil is returned and the caller installs it).
+func (g *callbackGuard) reportBuffer(ldName, rcbItemID string, newBuffer func(ldName, rcbItemID string) ReportBuffer) (buf ReportBuffer) {
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				_ = g.recovered("NewReportBuffer", r, "rcb", rcbItemID)
+				buf = nil
+			}
+		}()
+		buf = newBuffer(ldName, rcbItemID)
+	}()
+	if buf == nil {
+		return nil
+	}
+	if _, ok := buf.(*MemoryReportBuffer); ok {
+		return buf // the library's own: SetRCBBufMax applies to it
+	}
+	return &guardedReportBuffer{b: buf, g: g, rcb: ldName + "/" + rcbItemID}
+}
+
+// guardedReportBuffer calls an application [ReportBuffer] under the
+// guard. A call that panics is logged with its stack and counted, and
+// answers as an empty buffer would: Append keeps nothing (the entry is
+// lost), After, Get, Oldest and Newest find nothing, Len is 0. Report
+// delivery for the RCB goes on.
+type guardedReportBuffer struct {
+	b   ReportBuffer
+	g   *callbackGuard
+	rcb string
+}
+
+func (b *guardedReportBuffer) done(method string) {
+	if r := recover(); r != nil {
+		_ = b.g.recovered("ReportBuffer."+method, r, "rcb", b.rcb)
+	}
+}
+
+func (b *guardedReportBuffer) Append(e ReportEntry) (discarded []ReportEntry) {
+	defer b.done("Append")
+	return b.b.Append(e)
+}
+
+func (b *guardedReportBuffer) After(id uint64) (e ReportEntry, ok bool) {
+	defer b.done("After")
+	return b.b.After(id)
+}
+
+func (b *guardedReportBuffer) Get(id uint64) (e ReportEntry, ok bool) {
+	defer b.done("Get")
+	return b.b.Get(id)
+}
+
+func (b *guardedReportBuffer) Oldest() (e ReportEntry, ok bool) {
+	defer b.done("Oldest")
+	return b.b.Oldest()
+}
+
+func (b *guardedReportBuffer) Newest() (e ReportEntry, ok bool) {
+	defer b.done("Newest")
+	return b.b.Newest()
+}
+
+func (b *guardedReportBuffer) Remove(id uint64) {
+	defer b.done("Remove")
+	b.b.Remove(id)
+}
+
+func (b *guardedReportBuffer) Purge() {
+	defer b.done("Purge")
+	b.b.Purge()
+}
+
+func (b *guardedReportBuffer) Len() (n int) {
+	defer b.done("Len")
+	return b.b.Len()
+}
+
+// guardClock returns c under the guard: a Now or Quality that panics is
+// logged with its stack and counted and answered by [SystemClock]. Nil
+// stays nil ([SystemClock]).
+func guardClock(c Clock, g *callbackGuard) Clock {
+	if c == nil {
+		return nil
+	}
+	if _, ok := c.(SystemClock); ok {
+		return c
+	}
+	return &guardedClock{c: c, g: g}
+}
+
+type guardedClock struct {
+	c Clock
+	g *callbackGuard
+}
+
+func (c *guardedClock) Now() (t time.Time) {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = c.g.recovered("Clock.Now", r)
+			t = SystemClock{}.Now()
+		}
+	}()
+	return c.c.Now()
+}
+
+func (c *guardedClock) Quality() (q TimeQuality) {
+	defer func() {
+		if r := recover(); r != nil {
+			_ = c.g.recovered("Clock.Quality", r)
+			q = SystemClock{}.Quality()
+		}
+	}()
+	return c.c.Quality()
 }
