@@ -200,6 +200,25 @@ root package for Client and Server); the `TestLifecycle_*` tests are in
 Goroutines left by any of these tests fail the package: root, goose, sv,
 l2 and rsession end their `TestMain` with `internal/leakcheck`.
 
+## Golden frames and test vectors
+
+- `goose/testdata/golden` and `sv/testdata/golden` hold the octets of
+  GOOSE and SV frames as `Encode`, `EncodeFixedLength` and the publishers
+  sent them at v1.25.2, one hex file per frame (`TestGolden*` in each
+  package). They also pin that a publisher sets the reserved security
+  bits of Reserved 1 and Reserved 2 to 0 and sends nothing after the APDU
+  (IEC 61850-8-1:2011 Annex C, IEC 61850-9-2:2011 5.3.3.4.4–5), and that
+  the decoders ignore octets after Length. A changed golden is a wire
+  change: say why in the pull request. `go test -run TestGolden ./goose
+  ./sv -update-golden` rewrites them.
+- `internal/macalg/testdata` holds published test vectors, one JSON file
+  per source that names it: RFC 4231 for HMAC-SHA-256 and the NIST CAVP
+  GCM records without plaintext (AES-GMAC, NIST SP 800-38D). Every file
+  for an algorithm runs without new test code. `rsession` checks its
+  HMAC-SHA256 SPDU signatures against the RFC 4231 file.
+  `internal/macalg` is not used by a protocol yet: layer-2 IEC 62351-6
+  is not implemented (KNOWN_LIMITATIONS.md).
+
 ## Coverage policy
 
 - At least 90 % of statements per package: `make coverage-pkg-check`, enforced by

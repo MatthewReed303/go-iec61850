@@ -1,0 +1,150 @@
+{
+  "source": "NIST CAVP, GCM Test Vectors (SP 800-38D), gcmtestvectors.zip, CAVS 14.0 (generated 2012-08-31): the records with PTlen = 0 (AES-GMAC: GCM with no plaintext, NIST SP 800-38D section 3), https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/cavp-testing-block-cipher-modes",
+  "algorithm": "AES-GMAC (NIST SP 800-38D)",
+  "vectors": [
+    {
+      "name": "gcmEncryptExtIV128.rsp [Keylen = 128] [IVlen = 96] [PTlen = 0] [AADlen = 0] [Taglen = 128] Count = 0",
+      "key": "11754cd72aec309bf52f7687212e8957",
+      "iv": "3c819d9a9bed087615030b65",
+      "aad": "",
+      "tagLen": 16,
+      "tag": "250327c674aaf477aef2675748cf6971"
+    },
+    {
+      "name": "gcmEncryptExtIV128.rsp [Keylen = 128] [IVlen = 96] [PTlen = 0] [AADlen = 0] [Taglen = 128] Count = 1",
+      "key": "ca47248ac0b6f8372a97ac43508308ed",
+      "iv": "ffd2b598feabc9019262d2be",
+      "aad": "",
+      "tagLen": 16,
+      "tag": "60d20404af527d248d893ae495707d1a"
+    },
+    {
+      "name": "gcmEncryptExtIV128.rsp [Keylen = 128] [IVlen = 96] [PTlen = 0] [AADlen = 128] [Taglen = 128] Count = 0",
+      "key": "77be63708971c4e240d1cb79e8d77feb",
+      "iv": "e0e00f19fed7ba0136a797f3",
+      "aad": "7a43ec1d9c0a5a78a0b16533a6213cab",
+      "tagLen": 16,
+      "tag": "209fcc8d3675ed938e9c7166709dd946"
+    },
+    {
+      "name": "gcmEncryptExtIV128.rsp [Keylen = 128] [IVlen = 96] [PTlen = 0] [AADlen = 128] [Taglen = 128] Count = 1",
+      "key": "7680c5d3ca6154758e510f4d25b98820",
+      "iv": "f8f105f9c3df4965780321f8",
+      "aad": "c94c410194c765e3dcc7964379758ed3",
+      "tagLen": 16,
+      "tag": "94dca8edfcf90bb74b153c8d48a17930"
+    },
+    {
+      "name": "gcmEncryptExtIV128.rsp [Keylen = 128] [IVlen = 96] [PTlen = 0] [AADlen = 160] [Taglen = 128] Count = 0",
+      "key": "2fb45e5b8f993a2bfebc4b15b533e0b4",
+      "iv": "5b05755f984d2b90f94b8027",
+      "aad": "e85491b2202caf1d7dce03b97e09331c32473941",
+      "tagLen": 16,
+      "tag": "c75b7832b2a2d9bd827412b6ef5769db"
+    },
+    {
+      "name": "gcmEncryptExtIV128.rsp [Keylen = 128] [IVlen = 96] [PTlen = 0] [AADlen = 160] [Taglen = 128] Count = 1",
+      "key": "952117048f77e276c2ef6580537c1403",
+      "iv": "070b8fb46a7ad52885be1b26",
+      "aad": "34b088f982818b5f07dabe2b62f9547f4ed09912",
+      "tagLen": 16,
+      "tag": "bedd4cf30fd7a4abc49bdcc3f3b248b1"
+    },
+    {
+      "name": "gcmEncryptExtIV128.rsp [Keylen = 128] [IVlen = 96] [PTlen = 0] [AADlen = 128] [Taglen = 64] Count = 0",
+      "key": "f106707b6feaf55ff3716682babb153c",
+      "iv": "a8fe0334b48d9315d900e7c9",
+      "aad": "c37b8f27d53ac3df1b8e6f705d0a24f4",
+      "tagLen": 8,
+      "tag": "6da65b0b5be02142"
+    },
+    {
+      "name": "gcmEncryptExtIV128.rsp [Keylen = 128] [IVlen = 96] [PTlen = 0] [AADlen = 128] [Taglen = 64] Count = 1",
+      "key": "1fd686ee2738f7bef0684726af8fa6de",
+      "iv": "9af568bab456b8db14b67eaa",
+      "aad": "3c5ffe7207984ff3d61525a473c33161",
+      "tagLen": 8,
+      "tag": "bf84cbde57b5a41c"
+    },
+    {
+      "name": "gcmEncryptExtIV128.rsp [Keylen = 128] [IVlen = 96] [PTlen = 0] [AADlen = 128] [Taglen = 32] Count = 0",
+      "key": "13dcd21d1c1430de6774067f6ad5f473",
+      "iv": "fd71056931d8d4ef3c2613a7",
+      "aad": "40582c192ee0c3256cf0c12ec8abe39a",
+      "tagLen": 4,
+      "tag": "b20e0bf6"
+    },
+    {
+      "name": "gcmEncryptExtIV128.rsp [Keylen = 128] [IVlen = 96] [PTlen = 0] [AADlen = 128] [Taglen = 32] Count = 1",
+      "key": "2955834f667fa5bb7d6178ff7d3b313a",
+      "iv": "a14a0cbb03bcb4f6296c3aaf",
+      "aad": "6c6b6b72d34aaced30acc6a03b59430e",
+      "tagLen": 4,
+      "tag": "96ed4e4b"
+    },
+    {
+      "name": "gcmEncryptExtIV256.rsp [Keylen = 256] [IVlen = 96] [PTlen = 0] [AADlen = 128] [Taglen = 128] Count = 0",
+      "key": "78dc4e0aaf52d935c3c01eea57428f00ca1fd475f5da86a49c8dd73d68c8e223",
+      "iv": "d79cf22d504cc793c3fb6c8a",
+      "aad": "b96baa8c1c75a671bfb2d08d06be5f36",
+      "tagLen": 16,
+      "tag": "3e5d486aa2e30b22e040b85723a06e76"
+    },
+    {
+      "name": "gcmEncryptExtIV256.rsp [Keylen = 256] [IVlen = 96] [PTlen = 0] [AADlen = 128] [Taglen = 128] Count = 1",
+      "key": "4457ff33683cca6ca493878bdc00373893a9763412eef8cddb54f91318e0da88",
+      "iv": "699d1f29d7b8c55300bb1fd2",
+      "aad": "6749daeea367d0e9809e2dc2f309e6e3",
+      "tagLen": 16,
+      "tag": "d60c74d2517fde4a74e0cd4709ed43a9"
+    },
+    {
+      "name": "gcmEncryptExtIV256.rsp [Keylen = 256] [IVlen = 96] [PTlen = 0] [AADlen = 160] [Taglen = 128] Count = 0",
+      "key": "886cff5f3e6b8d0e1ad0a38fcdb26de97e8acbe79f6bed66959a598fa5047d65",
+      "iv": "3a8efa1cd74bbab5448f9945",
+      "aad": "519fee519d25c7a304d6c6aa1897ee1eb8c59655",
+      "tagLen": 16,
+      "tag": "f6d47505ec96c98a42dc3ae719877b87"
+    },
+    {
+      "name": "gcmEncryptExtIV256.rsp [Keylen = 256] [IVlen = 96] [PTlen = 0] [AADlen = 160] [Taglen = 128] Count = 1",
+      "key": "6937a57d35fe6dc3fc420b123bccdce874bd4c18f2e7c01ce2faf33d3944fd9d",
+      "iv": "a87247797b758467b96310f3",
+      "aad": "ead961939a33dd578f8e93db8b28a1c85362905f",
+      "tagLen": 16,
+      "tag": "599de3ecf22cb867f03f7f6d9fd7428a"
+    },
+    {
+      "name": "gcmEncryptExtIV256.rsp [Keylen = 256] [IVlen = 96] [PTlen = 0] [AADlen = 384] [Taglen = 128] Count = 0",
+      "key": "f4069bb739d07d0cafdcbc609ca01597f985c43db63bbaaa0debbb04d384e49c",
+      "iv": "d25ff30fdc3d464fe173e805",
+      "aad": "3e1449c4837f0892f9d55127c75c4b25d69be334baf5f19394d2d8bb460cbf2120e14736d0f634aa792feca20e455f11",
+      "tagLen": 16,
+      "tag": "805ec2931c2181e5bfb74fa0a975f0cf"
+    },
+    {
+      "name": "gcmEncryptExtIV256.rsp [Keylen = 256] [IVlen = 96] [PTlen = 0] [AADlen = 384] [Taglen = 128] Count = 1",
+      "key": "62189dcc4beb97462d6c0927d8a270d39a1b07d72d0ad28840badd4f68cf9c8b",
+      "iv": "859fda5247c888823a4b8032",
+      "aad": "b28d1621ee110f4c9d709fad764bba2dd6d291bc003748faac6d901937120d41c1b7ce67633763e99e05c71363fceca8",
+      "tagLen": 16,
+      "tag": "27330907d0002880bbb4c1a1d23c0be2"
+    },
+    {
+      "name": "gcmEncryptExtIV256.rsp [Keylen = 256] [IVlen = 96] [PTlen = 0] [AADlen = 128] [Taglen = 96] Count = 0",
+      "key": "7c2d25ce3fb3e80e83557d1c5796f1e6af80b120ed35aae379fe47e40490aef7",
+      "iv": "099f5b34666e9501991d72e1",
+      "aad": "dfcab2f0df0e37528426007dcd5abb0e",
+      "tagLen": 12,
+      "tag": "c000a9d0a1f8824537ec7700"
+    },
+    {
+      "name": "gcmEncryptExtIV256.rsp [Keylen = 256] [IVlen = 96] [PTlen = 0] [AADlen = 128] [Taglen = 96] Count = 1",
+      "key": "88a164e36471ab6c0f9df2aa27493d5a024ed574ea246a40a6f6a1fdf169d1e3",
+      "iv": "e65ef485b090263c847d6232",
+      "aad": "ad3c6c391c8b1d5db72db52a2029cf73",
+      "tagLen": 12,
+      "tag": "0815d879db38da0e448b1be8"
+    }
+  ]
+}
