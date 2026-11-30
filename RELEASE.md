@@ -1,5 +1,19 @@
 # go-iec61850 Releases
 
+## v1.25.1
+
+**Date:** 2026-11-30
+**Previous release:** v1.25.0
+
+No library code changes. The `sclgen` and `sclparse` binaries of this release are built on the current library.
+
+### Changed
+
+- `sclgen` and `sclparse` (nested modules `scl/cmd/sclgen`, `scl/cmd/sclparse`) require go-iec61850 v1.25.0 (was v1.23.1), and with it go-mms v1.13.0 (was v1.11.1) in their module graph. The `scl` package they use did not change between those versions and does not link go-mms, so their parsing, validation, generation and output are the same.
+- CI: the release workflow uses the shared `go-package-release.yml` and `go-binary-release.yml` at v3.9.0 (was v3.8.0), which refuse release notes marked as a draft.
+
+---
+
 ## v1.25.0
 
 **Date:** 2026-11-30
