@@ -654,7 +654,7 @@ func (e *SettingGroupEngine) GetEditSettingGroup(ldName string) uint8 {
 // connections.
 func (s *Server) EnableSettingGroups(handler SettingGroupHandler) {
 	engine := newSettingGroupEngine(s.store, s.logger)
-	engine.clock = s.clock
+	engine.clock = s.engineClock()
 	engine.cb = s.cb
 
 	for i := range s.model.LogicalDevices {

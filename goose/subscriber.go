@@ -363,12 +363,7 @@ func (s *Subscriber) Subscribe(cfg SubscriptionConfig) (*Subscription, error) {
 	s.subs = append(s.subs, sub)
 	s.mu.Unlock()
 	if cfg.Handler != nil {
-		sub.wg.Go(func() {
-			sub.handlerID.Store(goid.ID())
-			for ev := range sub.events {
-				sub.callHandler(ev)
-			}
-		})
+		sub.wg.Go(sub.handleEvents)
 	}
 	s.logger.Info("goose: subscription created", "gocbRef", cfg.GocbRef, "dst", cfg.Dst.String(), "appIDs", cfg.AppIDs)
 	return sub, nil
@@ -529,6 +524,26 @@ func (sub *Subscription) Counters() SubscriptionCounters {
 	refused := sub.refused
 	sub.mu.Unlock()
 	return SubscriptionCounters{StreamsRefused: refused, CallbacksRecovered: sub.recovered.Load()}
+}
+
+// handleEvents hands the queued events to the Handler until the queue is
+// closed. A Handler that calls runtime.Goexit ends the goroutine: it is
+// logged and counted in CallbacksRecovered, and a new goroutine hands
+// the next events on.
+func (sub *Subscription) handleEvents() {
+	sub.handlerID.Store(goid.ID())
+	returned := false
+	defer func() {
+		if !returned {
+			sub.recovered.Add(1)
+			sub.s.logger.Error("goose: Handler callback called runtime.Goexit", "gocbRef", sub.cfg.GocbRef)
+			sub.wg.Go(sub.handleEvents)
+		}
+	}()
+	for ev := range sub.events {
+		sub.callHandler(ev)
+	}
+	returned = true
 }
 
 // callHandler hands ev to the Handler. A call that does not return

@@ -45,9 +45,33 @@ from a peer stack is listed in [INTEROP.md](INTEROP.md) and
 - **One subscription per RptID** — the client routes InformationReports
   to subscriptions by RptID. The server, not the client, arbitrates RCB
   ownership between associations (see the report limitations below).
+- **Reports: accepted by RptID** — a received report is matched to a
+  subscription by its RptID; one with an RptID
+  no subscription has is dropped and logged at Debug, with no counter.
+  Nothing on the association authenticates a report beyond the
+  association itself (Authenticate, TLS). The client reports no
+  security events.
 
 ## Server limitations
 
+- **Authorization: what `ServerOptions.Authorize` does not decide**
+  (since v1.25.0) — it decides each operation an association requests
+  (see SECURITY.md, Decision points), with these limits:
+  - It is not asked per report, per log entry or per CommandTermination:
+    an enabled report control block delivers until it is disabled, its
+    association ends (a URCB) or the server closes; an application ends
+    it with `ReportEngine.HandleRCBWrite` or by aborting the association.
+  - A variable of a Write is decided before its value is checked against
+    its type, so a refused write of a wrong type is answered
+    object-access-denied, not type-inconsistent.
+  - The library's own refusals of report, log and setting group control
+    block writes (reservation, the edit group, values) have no
+    `SecurityEvent`; they are answered on the wire. The control services'
+    refusals have one (`SecurityControl`).
+- **LCB and QueryLog: no association ownership** — a log control block
+  has no reservation in IEC 61850-7-2 §17.3, and any association may
+  write it or query its log; decide per association with
+  `ServerOptions.Authorize` (`SetLCBValues`, `QueryLog`).
 - **Reports: no persistent BRCB buffer, no ResvTms/Owner** — the report
   engine implements the IEC 61850-7-2 §17.2 URCB and BRCB state machines
   per association, including BufTm (see API.md "Report engine"), with
@@ -174,6 +198,15 @@ from a peer stack is listed in [INTEROP.md](INTEROP.md) and
 
 ## GOOSE and Sampled Values
 
+- **No decision per frame** — a GOOSE or SV subscriber has no decision
+  point: without IEC 62351-6 nothing in a layer-2 frame identifies its
+  sender, and a decision on the source MAC would decide on an address
+  any station can send. The subscriber's checks (stNum, sqNum, confRev,
+  timeAllowedToLive, simulation, the stream filters) are reported as
+  events and counters (OBSERVABILITY.md); they detect inconsistency, not
+  a forged sender. A publisher whose `Clock` or transport calls
+  `runtime.Goexit` stops and is closed; its control block's GoEna or
+  SvEna stays as it was.
 - **No layer-2 IEC 62351-6 security (open, to do)** — layer-2 GOOSE and SV frames are
   neither signed nor encrypted: the 62351-6 extension (the security bits
   of Reserved 1, Reserved 2 and the extension after the APDU) is not

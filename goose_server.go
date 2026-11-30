@@ -320,7 +320,7 @@ func (rt *gocbRuntime) setEnabled(on bool) error {
 		Logger:  rt.e.logger,
 		Metrics: rt.e.metrics,
 
-		Clock:     goosePublisherClock(rt.e.s.clock, rt.e.tq),
+		Clock:     goosePublisherClock(rt.e.s.engineClock(), rt.e.tq),
 		FixedOffs: rt.def.FixedOffs,
 	}
 	if cfg.FixedOffs {
@@ -352,8 +352,17 @@ func (rt *gocbRuntime) setEnabled(on bool) error {
 	rt.pub, rt.stop, rt.last = pub, cancel, cfg.Values
 	rt.e.s.store.Set(rt.key("GoEna"), mms.NewBoolean(true))
 	rt.e.wg.Go(func() {
+		// The configuration's Clock or Transport may end the goroutine
+		// (runtime.Goexit): the publisher is closed by a deferred call.
+		returned := false
+		defer func() {
+			_ = pub.Close()
+			if !returned {
+				rt.e.s.cb.exited("GOOSE publisher", "gocbRef", rt.ref())
+			}
+		}()
 		_ = pub.Run(ctx)
-		_ = pub.Close()
+		returned = true
 	})
 	rt.e.logger.Info("iec61850: GoCB enabled", "gocbRef", rt.ref(), "members", len(rt.members))
 	return nil

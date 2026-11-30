@@ -26,11 +26,18 @@ type ServerIdentity struct {
 // ConnectionEvent is passed to [ServerOptions.OnConnect] and
 // [ServerOptions.OnDisconnect] callbacks.
 //
-// The event currently provides no connection-specific context because
-// the underlying MMS layer does not expose the [mms.ServerConn] at
-// the transport-accept boundary. Future versions may add a connection
-// identifier or authentication token when the MMS API supports it.
-type ConnectionEvent struct{}
+// OnConnect runs before the association exists, so the event carries no
+// association identifier: the association's facts, keyed by
+// [mms.ServerConn.ID], are go-mms's [mms.SecurityEvent]
+// ([ServerOptions].MMS.SecurityEvents) and this package's
+// [SecurityEvent].
+type ConnectionEvent struct {
+	// RemoteAddr is the peer's network address when the transport
+	// implements [mms.RemoteAddrTransport] (the iso listener's does),
+	// otherwise "". It is an address, not an authentication. Since
+	// v1.25.0.
+	RemoteAddr string
+}
 
 // ServiceCapabilities reports which IEC 61850 server-side services
 // are active on this server instance.

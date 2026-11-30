@@ -1,5 +1,49 @@
 # go-iec61850 Releases
 
+## v1.25.0
+
+**Date:** 2026-11-30
+**Previous release:** v1.24.0
+
+Closes what the policy 1.7 review of v1.24.0 found in the server's decision points and observations (SEC-R02, OBS-R02 of otfabric/engineering): an application can decide who may carry out each ACSI operation, receives typed facts of the decisions, control answers and CommandTerminations, and application code that ends its goroutine with `runtime.Goexit` no longer leaves a control, a report control block, a lock or a connection behind. Nothing changes on the wire without the new options, and without them the request path allocates what it did in v1.24.0.
+
+### Breaking
+
+No exported identifier changes or is removed. These behaviours change; each is a fix where the old behaviour left state held for ever or contradicted the documentation:
+
+- **`runtime.Goexit` in a callback of an association** (a `ControlHandler` or `SettingGroupHandler` callback, the code a variable's read or write reaches, a hook) ends that association, as go-mms v1.13.0 ends it; a `ControlHandler` callback's, the `Authorizer`'s and a hook's are counted in `ServerStats.CallbacksRecovered`. A control the call held is released (it stayed Selecting, Testing or Executing, refusing every association), and `OnDisconnect` is called (Serve's end used to be skipped). An `OnConnect` that calls it closes the transport without serving it.
+- **`runtime.Goexit` on the server's own goroutines:** a CommandTermination's `OnExecute` or a time activated operate ends with a negative CommandTermination and frees the control; the report engine's sender and integrity loops and the log integrity loop start again; a GOOSE or SV publisher stops and is closed. Before, these left the control executing, the report control block enabled without reports, or a lock held that blocked `SetValue` and `Close`.
+- **A `ReportBuffer` or `Clock` that panics on an engine goroutine** is recovered, counted and answered as an empty buffer and the system clock, as the `ServerOptions` documentation said; a panic in `ReportBuffer.After` used to end the process, one in `Append` held the control block's lock. On a client request a panicking `Clock` still refuses the request.
+- **GOOSE and SV subscribers, `l2.Demux`, `rsession.Transport`:** a `Handler`, callback or `Transport.Recv` that calls `runtime.Goexit` is counted; the subscriber's event goroutine and the `rsession` reader start again; a `Demux` closes its ports with an error, as after a failed `Recv` (they waited for ever).
+
+### Added
+
+- `ServerOptions.Authorize` (`Authorizer`, `AuthorizationRequest`, `ACSIService`): asked once per variable of a Read or Write, per control service (Select, SelectWithValue, Operate, TimeActivatedOperate, Cancel) and per other confirmed MMS request, after the server's own checks and before the effect. A refusal is answered as IEC 61850-8-1 says: object-access-denied for the variable; a LastApplError with AddCause no-access-authority for a control service; a ServiceError for another request. A panic refuses, `runtime.Goexit` refuses and ends the association, an allow after the association ended, `Server.Close` or `Server.Shutdown` refuses with `ErrDecisionEnded`. `ServerOptions.MMS.Authorize` is asked first.
+- `ServerOptions.SecurityEvents` (`SecurityEvent`, `SecurityEventKind`): `SecurityDecision`, `SecurityControl` and `SecurityCommandTermination`, keyed by go-mms's association ID and the invokeID, naming their stage; a panic in the observer is recovered and changes no outcome.
+- `ErrDecisionEnded` (go-mms's `ErrDecisionEnded`).
+- `ConnectionEvent.RemoteAddr`: the peer's address, when the transport has one.
+- `DialOptions.ISO`: go-mms transport options for the dial, for example `iso.WithTLSConfig` for MMS over TLS.
+
+### Changed
+
+- Built on go-mms v1.13.0 (was v1.12.0), which adds its own `Authorizer`, `SecurityEvents`, `ServerConn.ID` and `AuthContext`, and ends an association whose callback calls `runtime.Goexit` (go-mms RELEASE.md, v1.13.0).
+- `.otfabric/policy.yaml` pins otfabric/engineering policy 1.7; the Docs workflow runs otfabric-policy v1.7.0.
+
+### Documentation
+
+- SECURITY.md: the decision points, what each decides and how it refuses, what an allow grants, the identity kinds (verified, validated, claimed, address), IEC 62351-4 and -6.
+- OBSERVABILITY.md: security events, their stages and keys; `runtime.Goexit` handling. ERRORS.md: authorization refusals and `ErrDecisionEnded`. KNOWN_LIMITATIONS.md: what `Authorize` does not decide, LCB ownership, client report acceptance, no decision per GOOSE or SV frame. API.md and docs/api: the new identifiers.
+
+### Testing
+
+- A refuse-all sweep over every control service and control model, every variable FC and control block service, and every other MMS request (directories, data sets, journals, files, Identify); the refusal forms; an MMS Authorizer asked first; the classification of every variable and MMS request.
+- A panicking, a `runtime.Goexit` and a late-allowing Authorizer (after `Close`) never grant; a panicking observer changes no outcome; `AllocsPerRun` budgets for the unset decision, observation and variable read.
+- `runtime.Goexit` in every `ControlHandler` callback (OnSelect, OnOperate, CheckInterlock, CheckSynchro, OnCancel, OnExecute, time activated OnOperate), `OnConnect`, a callback before Serve's end, `ReportBuffer.Append` and `After` (panic and Goexit), the report and log integrity loops, the GOOSE handler and publisher, the SV supervision, the layer-2 demultiplexer and the `rsession` reader; guarded clocks and report buffers.
+- The facts of control refusals the server decides itself (a write of SBO, a malformed Oper), of a time activated operate refused at operTm, and of a CommandTermination whose write failed; an allowed control block write is carried out; a report engine loop that ends after the engine stopped is not started again.
+- End to end on loopback TCP: an allowed and a refused operate with keyed events; `ConnectionEvent.RemoteAddr`; `DialOptions.ISO`.
+
+---
+
 ## v1.24.0
 
 **Date:** 2026-11-29

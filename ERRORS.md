@@ -34,9 +34,25 @@ Use `errors.Is(err, iec61850.ErrXxx)` for category classification.
 | `ErrOperateFailed` | Operate step of a control failed |
 | `ErrCancelFailed` | Cancel step of a control failed |
 | `ErrNotControllable` | Target data object has no controllable model |
+| `ErrDecisionEnded` | Server: the reason of an `Authorizer` decision that allowed after the association ended, `Server.Close` or `Server.Shutdown` started; the operation does not start. It is `mms.ErrDecisionEnded` (since v1.25.0) |
 | `ErrGOOSE` | Server GOOSE engine: already enabled, no transport, engine stopped, GoCB without address |
 | `ErrSV` | Server SV engine: already enabled, no transport, engine stopped, MSVCB sample not encodable |
 | `ErrLimitExceeded` | A limit of the package was reached: `ReadFile` beyond `FileLimits.MaxSize`, `ReadFile` or `DownloadFile` beyond `FileLimits.SizeTolerance` over the announced size or after more than `FileLimits.MaxEmptyChunks` empty answers, `ReadJournalAll` or `ReadJournalAfterAll` beyond `JournalLimits.MaxEntries` or `JournalLimits.MaxBytes`, a server model beyond `ServerModelOptions.MaxExpandedNodes` or with type references nested deeper than `scl.DefaultMaxTypeDepth` (both also match `scl.ErrLimitExceeded`). See [SECURITY.md](SECURITY.md#limits) |
+
+### Server authorization refusals
+
+An `Authorizer` (`ServerOptions.Authorize`, since v1.25.0) refuses with
+any non-nil error; the error chooses the answer (IEC 61850-8-1):
+
+| Operation | Default answer | The error chooses it with |
+|-----------|----------------|---------------------------|
+| Variable of a Read or Write (GetDataValues, SetDataValues, control block and setting group services) | DataAccessError object-access-denied for that variable; the others are served | an `*mms.DataAccessError` it wraps, or a write refusal sentinel below |
+| Control service (Select, SelectWithValue, Operate, TimeActivatedOperate, Cancel) | LastApplError with AddCause no-access-authority (20), then DataAccessError object-access-denied; a refused Select reads back "" | a `*ControlError` (its AddCause), an `*mms.DataAccessError` it wraps |
+| Another MMS request (directories, data sets, journals, files) | ServiceError class access, code object-access-denied | an `*mms.ServiceError` it wraps |
+
+A decision that panics refuses as above; `ErrDecisionEnded` is the
+reason of an allow that came too late. The error text stays local (logs,
+`SecurityEvent.Err`); the peer receives only the code.
 
 ### Server write refusals
 

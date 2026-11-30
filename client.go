@@ -130,6 +130,7 @@ func Dial(ctx context.Context, addr string, opts DialOptions) (*Client, error) {
 	if opts.Dialer != nil {
 		isoOpts = append(isoOpts, iso.WithDialer(opts.Dialer))
 	}
+	isoOpts = append(isoOpts, opts.ISO...)
 	mmsClient, err := iso.Dial(ctx, addr, isoOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("iec61850: dial %s: %w", addr, err)

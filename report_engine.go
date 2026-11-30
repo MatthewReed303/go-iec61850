@@ -77,6 +77,11 @@ type ReportEngine struct {
 	// minIntgPd is the smallest non-zero IntgPd in ms a client may
 	// write (ServerOptions.MinIntegrityPeriod); 0 means no minimum.
 	minIntgPd uint32
+
+	// cb calls the application's ReportBuffers under a recover and counts
+	// the calls that did not return normally; nil for an engine not made
+	// by EnableReports (only logs are lost).
+	cb *callbackGuard
 }
 
 // rcbRuntime holds the live state for a single report control block.
@@ -175,13 +180,14 @@ func (s *Server) EnableReports() *ReportEngine {
 		mmsSrv: s.mms,
 		model:  s.model,
 		maxPDU: s.reportMaxPDU,
-		clock:  s.clock,
+		clock:  s.engineClock(),
 		rcbs:   make(map[string]*rcbRuntime),
 		stopCh: make(chan struct{}),
 		clk:    systemClock{},
 
 		newBuffer: s.newReportBuffer,
 		minIntgPd: s.minIntgPd,
+		cb:        s.cb,
 	}
 	if engine.maxPDU <= 0 {
 		engine.maxPDU = defaultReportMaxPDU
@@ -216,15 +222,11 @@ func (re *ReportEngine) Stop() {
 			re.stopLife()
 		}
 		close(re.stopCh)
-		re.mu.RLock()
-		for _, rt := range re.rcbs {
-			rt.mu.Lock()
+		re.eachRCB(func(rt *rcbRuntime) {
 			re.disableLocked(rt)
 			rt.stopIntegrityLocked()
 			rt.stopAggLocked()
-			rt.mu.Unlock()
-		}
-		re.mu.RUnlock()
+		})
 		re.wg.Wait()
 	})
 }
@@ -287,7 +289,7 @@ func (re *ReportEngine) registerRCBRuntime(ldName, lnName string, rpt *servermod
 		wake:      make(chan struct{}, 1),
 	}
 	if rt.buffered && re.newBuffer != nil {
-		rt.buf = re.newBuffer(ldName, rcbItemID)
+		rt.buf = re.cb.reportBuffer(ldName, rcbItemID, re.newBuffer)
 	}
 	if rt.buf == nil {
 		rt.buf = NewMemoryReportBuffer(defaultRCBBufMax, 0)
@@ -564,17 +566,32 @@ func (re *ReportEngine) connLost(conn *mms.ServerConn) {
 	if conn == nil {
 		return
 	}
-	re.mu.RLock()
-	defer re.mu.RUnlock()
-	for _, rt := range re.rcbs {
-		rt.mu.Lock()
+	re.eachRCB(func(rt *rcbRuntime) {
 		if rt.owner == conn || rt.enableConn == conn {
 			re.disableLocked(rt)
 			re.releaseLocked(rt)
 			re.logger.Info("iec61850: RCB released after association loss", "rcb", rt.rcbItemID)
 		}
-		rt.mu.Unlock()
+	})
+}
+
+// eachRCB calls f for every RCB with its lock held. The locks are
+// released by deferred calls, so that application code f reaches (a
+// ReportBuffer, the Clock) that panics or calls runtime.Goexit leaves no
+// lock held.
+func (re *ReportEngine) eachRCB(f func(rt *rcbRuntime)) {
+	re.mu.RLock()
+	defer re.mu.RUnlock()
+	for _, rt := range re.rcbs {
+		rt.locked(f)
 	}
+}
+
+// locked calls f(rt) with rt.mu held, released by a deferred call.
+func (rt *rcbRuntime) locked(f func(rt *rcbRuntime)) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	f(rt)
 }
 
 // reapClosedConns releases every RCB whose owner is no longer an active
@@ -585,17 +602,13 @@ func (re *ReportEngine) reapClosedConns() {
 	}
 	active := re.mmsSrv.Connections()
 	var gone []*mms.ServerConn
-	re.mu.RLock()
-	for _, rt := range re.rcbs {
-		rt.mu.Lock()
+	re.eachRCB(func(rt *rcbRuntime) {
 		for _, c := range []*mms.ServerConn{rt.owner, rt.enableConn} {
 			if c != nil && !slices.Contains(active, c) && !slices.Contains(gone, c) {
 				gone = append(gone, c)
 			}
 		}
-		rt.mu.Unlock()
-	}
-	re.mu.RUnlock()
+	})
 	for _, c := range gone {
 		re.connLost(c)
 	}

@@ -457,6 +457,20 @@ func (p *Publisher) retransmit(now time.Time) time.Time {
 	return p.nextAt
 }
 
+// sendInitial sends the initial state of Run. The lock is released by a
+// deferred call: the Now or Transport given in the configuration may end
+// the goroutine (runtime.Goexit), and a later Publish must not wait for
+// ever.
+func (p *Publisher) sendInitial() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.started && p.values != nil {
+		if err := p.newStateLocked(); err != nil {
+			p.logger.Warn("goose: initial send failed", "error", err)
+		}
+	}
+}
+
 // Run drives retransmissions until ctx is done or the publisher is
 // closed; it then returns nil. If PublisherConfig.Values was set and no
 // state has been published yet, Run first sends the initial state.
@@ -464,13 +478,7 @@ func (p *Publisher) Run(ctx context.Context) error {
 	if err := p.checkOpen(); err != nil {
 		return err
 	}
-	p.mu.Lock()
-	if !p.started && p.values != nil {
-		if err := p.newStateLocked(); err != nil {
-			p.logger.Warn("goose: initial send failed", "error", err)
-		}
-	}
-	p.mu.Unlock()
+	p.sendInitial()
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {

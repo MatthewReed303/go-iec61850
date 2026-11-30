@@ -80,10 +80,12 @@ support.
 
 - **MMS** — expose port 102 only to trusted clients. Use
   `ServerOptions.Authenticate` to check the association (ACSE)
-  authentication value, and `iso.WithTLSConfig` (go-mms) for
-  confidentiality. Configure control models (SBO, enhanced security) and
-  handler checks for every operable object; the library does not decide
-  who may operate what.
+  authentication value, and `iso.WithTLSConfig` (go-mms) on the listener
+  for confidentiality; a client sets it with `DialOptions.ISO`. Configure
+  control models (SBO, enhanced security) for every operable object and
+  decide who may do what with `ServerOptions.Authorize`
+  ([Decision points](#decision-points)): without it, the library does not
+  decide who may operate, write or enable what.
 - **Restricting destinations** — an application that lets users choose
   which IED to reach should enforce its allowlist in `DialOptions.Dialer`,
   for example a `net.Dialer` with a `Control` hook, which sees the resolved
@@ -123,7 +125,76 @@ support.
   a call does not return normally; it logs the call with its stack at
   error level and counts it (`Server.Stats`, the subscription counters).
   Alert on these counters: the state the application code held at that
-  moment is as the code left it.
+  moment is as the code left it. A call that ends its goroutine with
+  `runtime.Goexit` is counted too; on an association's goroutine it ends
+  that association, and a control it held is released.
+
+## Decision points
+
+Who may do what is the application's decision; the library knows the
+operation and asks. Each point below is nil by default (nothing is
+asked, as before v1.25.0) and supplemental: it can only refuse what
+IEC 61850 and the server allow.
+
+| Decision point | Asked | What it decides on | Refusal on the wire |
+|---|---|---|---|
+| `ServerOptions.Authenticate` (go-mms `Authenticator`) | once per association, at the AARQ | the ACSE authentication value, the TLS peer certificate, the AP-titles | the association is rejected |
+| `iso.WithConnectionAuthorizer` (go-mms) on the listener | once per connection, before the AARQ | the transport (address, TLS state) | the connection is closed |
+| `ServerOptions.Authorize` (`Authorizer`, since v1.25.0) | once per ACSI operation, before its effect: each variable of a Read or Write (GetDataValues, SetDataValues, the control block and setting group services), each control service (Select, SelectWithValue, Operate, TimeActivatedOperate, Cancel), and every other confirmed MMS request (directories, data set definition, journals, files) | the `AuthorizationRequest`: association, ACSI service, reference, FC, control block attribute, the decoded command | DataAccessError object-access-denied for that variable; for a control service a LastApplError with AddCause no-access-authority, then the DataAccessError; for another service a ServiceError access/object-access-denied |
+| `ServerOptions.MMS.Authorize` (go-mms `Authorizer`) | every confirmed MMS request, before `Authorize` | the MMS request | as go-mms refuses |
+| `ControlHandler` callbacks | per control service, after `Authorize` | the command and the device | the LastApplError the callback's `*ControlError` names |
+| `SettingGroupHandler` callbacks | per SelectActiveSG, SelectEditSG, ConfirmEditSGValues, after `Authorize` | the logical device and the group | a DataAccessError for the write (object-access-denied for a callback that does not return normally) |
+| `rsession` `KeyProvider` | per R-GOOSE/R-SV SPDU | the key ID | the SPDU is dropped and `OnReject` called |
+
+A decision that panics refuses; one that calls `runtime.Goexit` refuses
+and ends the association. A decision that allows after the association
+ended, after `Server.Close` or after `Server.Shutdown` started refuses
+with `ErrDecisionEnded`. A refusal leaves the association open, and its
+error text stays local (logged, and in `SecurityEvent.Err`).
+
+Three allowed operations grant more than themselves and are not asked
+again: an enabled report control block delivers reports until it is
+disabled, its association ends (a URCB) or the server closes; a
+TimeActivatedOperate operates at operTm; a data set a peer created
+stays until deleted or its association ends, and every access to it is
+asked again. An application ends such a grant with
+`ReportEngine.HandleRCBWrite` (RptEna false), `Server.CancelTimeActivatedOperate`
+or by aborting the association (`mms.ServerConn.Abort`).
+
+The library decides these itself, before `Authorize`, as IEC 61850-7-2
+says: the control model (ctlModel, selection ownership by the
+association, the parameters of the selection, MaxOperDelay), report
+control block reservation by the association, the edit setting group of
+the association, writes to read-only FCs. Those refusals are answered on
+the wire; the control refusals are also reported as `SecurityControl` events
+([OBSERVABILITY.md](OBSERVABILITY.md#security-events)).
+
+### Identity
+
+| Identity | Kind | Where |
+|---|---|---|
+| TLS peer certificate | verified when `AuthContext.PeerCertificateVerified` | `AuthorizationRequest.Conn.AuthContext()` |
+| ACSE password | validated by `Authenticate` | `Conn.AuthToken()`, what `Authenticate` returned |
+| calling and called AP-title, AE-qualifier | claimed | `Conn.AuthContext()` |
+| orCat, orIdent of a control (IEC 61850-7-2 Origin) | claimed by the peer | `AuthorizationRequest.Control.Origin` |
+| remote address | address | `ConnectionEvent.RemoteAddr`, `Conn.AuthContext().RemoteAddr` |
+
+An authorization that should hold for a person or a device uses what
+`Authenticate` validated or a verified certificate, never orIdent alone:
+any client can send any orIdent.
+
+### IEC 62351
+
+TLS for MMS (the transport profile of IEC 62351-4; see [Certification statement](#certification-statement)) is go-mms's: `iso.WithTLSConfig`
+on the listener and in `DialOptions.ISO`; the certificate checks are
+crypto/tls's and the application's `Authenticate`. IEC 62351-6
+authentication of GOOSE and SV on layer 2 is not implemented
+([KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md#goose-and-sampled-values)):
+any station on the process bus can publish any GOOSE or SV stream, and a
+subscriber's checks (stNum, sqNum, confRev, timeAllowedToLive,
+simulation) detect inconsistency, not a forged sender. R-GOOSE and R-SV
+(`rsession`) authenticate each SPDU with HMAC-SHA256 (IEC TR
+61850-90-5); they do not encrypt.
 
 ## Limits
 

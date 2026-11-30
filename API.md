@@ -90,8 +90,15 @@ type DialOptions struct {
     Clock  Clock // stamps control T; nil: SystemClock (see Clock)
     FileLimits FileLimits // ReadFile and DownloadFile; zero fields: defaults (see Files)
     JournalLimits JournalLimits // ReadJournalAll and ReadJournalAfterAll; zero fields: defaults (see Journals)
+    ISO []iso.Option // appended after the options above, e.g. iso.WithTLSConfig (since v1.25.0)
 }
 ```
+
+`ISO` passes go-mms transport options to the dial, after those the
+fields above set: `iso.WithTLSConfig` for MMS over TLS (IEC 62351-4
+transport profile), selectors, a handshake timeout. An option that does
+not apply to a dial (a listener option such as
+`iso.WithConnectionAuthorizer`) fails the dial.
 
 `Metrics` (or `MMS.Metrics`) is called under a recover: a call that does
 not return normally is logged with its stack at error level and loses
@@ -1317,6 +1324,12 @@ type ServerOptions struct {
     // MinIntegrityPeriod: smallest non-zero IntgPd a client may write to a
     // BRCB, URCB or LCB; 0: DefaultMinIntegrityPeriod (100 ms), negative: none.
     MinIntegrityPeriod time.Duration
+    Authorize      Authorizer            // since v1.25.0; nil: nothing is asked
+    SecurityEvents func(SecurityEvent)   // since v1.25.0; nil: nothing is built
+}
+
+type ConnectionEvent struct {
+    RemoteAddr string // the transport's peer address, "" when unknown (since v1.25.0)
 }
 
 const DefaultMinIntegrityPeriod = 100 * time.Millisecond
@@ -1327,6 +1340,56 @@ type ServerIdentity struct {
     Revision string
 }
 ```
+
+### Authorization and security events
+
+Since v1.25.0. See SECURITY.md (Decision points) for what is asked, the
+identity kinds and what an allow grants, ERRORS.md (Server authorization
+refusals) for the answers, OBSERVABILITY.md (Security events) for the
+facts.
+
+```go
+type Authorizer func(ctx context.Context, req AuthorizationRequest) error
+
+type AuthorizationRequest struct {
+    Conn       *mms.ServerConn // ID, AuthToken, AuthContext
+    InvokeID   mms.InvokeID
+    Service    ACSIService     // ACSINone: an MMS service without an ACSI one
+    MMSService mms.Service
+    Reference  string          // "LD/LN.DO.DA", "LD/LN.brcb01", "LD/LN.DS1", "@DS1", "LD", a file name
+    FC         FunctionalConstraint
+    Attribute  string          // control block attribute ("RptEna", "ActSG")
+    Control    *ControlRequest // a copy, for a control service
+    MMS        *mms.AuthorizationRequest // a copy, for a request decided as an MMS request
+}
+
+type ACSIService int // ACSIGetDataValues, ACSISetDataValues, ACSIOperate, ... ; String() is the 7-2 name
+
+var ErrDecisionEnded = mms.ErrDecisionEnded
+
+type SecurityEventKind int // SecurityDecision, SecurityControl, SecurityCommandTermination
+
+type SecurityEvent struct {
+    Kind          SecurityEventKind
+    AssociationID uint64 // mms.ServerConn.ID
+    InvokeID      mms.InvokeID
+    HasInvokeID   bool
+    Service       ACSIService
+    Reference     string
+    FC            FunctionalConstraint
+    Attribute     string
+    AddCause      AddCause
+    Err           error
+    WriteErr      error // SecurityCommandTermination: the write to the association
+}
+```
+
+The Authorizer is asked once per variable of a Read or Write, once per
+control service and once per other confirmed MMS request, after the
+server's own checks and before the effect; it can only refuse. A panic
+refuses, `runtime.Goexit` refuses and ends the association, and an allow
+after the association ended, `Close` or `Shutdown` refuses with
+`ErrDecisionEnded`. Unset, the request path allocates as before.
 
 ### Server methods
 

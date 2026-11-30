@@ -337,7 +337,7 @@ func (rt *svcbRuntime) setEnabled(on bool) error {
 		Layout:           rt.layout,
 		Logger:           rt.e.log,
 		Metrics:          rt.e.opts.Metrics,
-		Clock:            stampFunc(rt.e.s.clock),
+		Clock:            stampFunc(rt.e.s.engineClock()),
 	}
 	if opts.DataSet {
 		cfg.DatSet = rt.str("DatSet")
@@ -358,10 +358,19 @@ func (rt *svcbRuntime) setEnabled(on bool) error {
 	rt.pub, rt.stop = pub, cancel
 	rt.e.s.store.Set(rt.key("SvEna"), mms.NewBoolean(true))
 	rt.e.wg.Go(func() {
+		// The configuration's Clock or Transport may end the goroutine
+		// (runtime.Goexit): the publisher is closed by a deferred call.
+		returned := false
+		defer func() {
+			_ = pub.Close()
+			if !returned {
+				rt.e.s.cb.exited("SV publisher", "svcbRef", rt.prefix)
+			}
+		}()
 		if err := pub.Run(ctx); err != nil {
 			rt.e.log.Warn("iec61850: SV publisher stopped", "svcbRef", rt.prefix, "error", err)
 		}
-		_ = pub.Close()
+		returned = true
 	})
 	rt.e.log.Info("iec61850: SvCB enabled", "svcbRef", rt.prefix, "svID", cfg.SvID, "leaves", len(rt.layout))
 	return nil
