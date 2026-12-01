@@ -13,3 +13,4 @@ not these.
 | ADR | Title | Status |
 |---|---|---|
 | [0001](0001-routable-goose-sv.md) | Routable GOOSE and SV (R-GOOSE, R-SV) and IEC 62351-6 authentication | Accepted |
+| [0002](0002-iec62351-6-acceptance-policy.md) | IEC 62351-6 verification, assessment and an opt-in strict acceptance policy | Accepted |
