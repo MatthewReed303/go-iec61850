@@ -43,15 +43,27 @@ func TestResourceExhaust_ManyConnections(t *testing.T) {
 // TestResourceExhaust_ConcurrentConnections
 // ────────────────────────────────────────────────────────────────────────────
 
-// TestResourceExhaust_ConcurrentConnections opens N clients simultaneously,
+// TestResourceExhaust_ConcurrentConnections opens N clients concurrently,
 // exercises each one, then closes all of them. Verifies the server handles
 // concurrent connection load gracefully.
+//
+// All clients dial from one address, and an iso.Listener lets one peer
+// handshake at most 8 connections at a time (go-mms v1.15.0; a further
+// connection is closed at once). The clients therefore handshake at most
+// 8 at a time, which is what a client application of one host must do too;
+// the associations themselves are all open together.
 func TestResourceExhaust_ConcurrentConnections(t *testing.T) {
 	_, addr, _ := startIECServer(t, testServerSCLWithURCB())
 
 	const clients = 20
+	const handshakesPerPeer = 8
 	var wg sync.WaitGroup
 	errs := make([]error, clients)
+	handshakes := make(chan struct{}, handshakesPerPeer)
+	associated := make(chan struct{})
+	var pending sync.WaitGroup
+	pending.Add(clients)
+	go func() { pending.Wait(); close(associated) }()
 
 	for i := range clients {
 		wg.Add(1)
@@ -60,13 +72,17 @@ func TestResourceExhaust_ConcurrentConnections(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
+			handshakes <- struct{}{}
 			c, err := Dial(ctx, addr, DialOptions{})
+			<-handshakes
+			pending.Done()
 			if err != nil {
 				errs[idx] = err
 				return
 			}
 			defer c.Close(ctx) //nolint:errcheck
 
+			<-associated // every client is associated: the load is concurrent
 			_, err = c.ListLogicalDevices(ctx)
 			errs[idx] = err
 		}(i)
