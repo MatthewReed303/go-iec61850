@@ -98,6 +98,7 @@ func TestQueue_CloseAndWait(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() { done <- q.Wait(context.Background()) }()
+		synctest.Wait() // Wait blocks until the held call returns
 		close(release)
 		if err := <-done; err != nil {
 			t.Errorf("Wait = %v", err)
@@ -118,6 +119,7 @@ func TestQueue_WaitAfterGoexit(t *testing.T) {
 		synctest.Wait()
 		done := make(chan error, 1)
 		go func() { done <- q.Wait(context.Background()) }()
+		synctest.Wait() // Wait blocks until the goroutine ends
 		close(hold)
 		if err := <-done; err != nil || !q.Idle() {
 			t.Errorf("Wait = %v, Idle = %v", err, q.Idle())
