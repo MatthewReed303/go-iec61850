@@ -81,6 +81,7 @@ func TestSubscriberSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = s.Close() }()
 	var got []uint16
 	var lostSeen int
 	sub, err := s.Subscribe(SubscriptionConfig{SvID: "MU01", SmpCntWrap: 10, OnASDU: func(smp *Sample) {
@@ -96,7 +97,7 @@ func TestSubscriberSequence(t *testing.T) {
 	feed := func(cnts ...uint16) {
 		for _, c := range cnts {
 			clk.Add(time.Millisecond)
-			s.HandleFrame(frameWith(t, nil, c))
+			handleSync(t, s, frameWith(t, nil, c))
 		}
 	}
 	feed(7, 8, 9, 0, 1) // wrap at 10
@@ -128,7 +129,7 @@ func TestSubscriberWrapLearningAndRate(t *testing.T) {
 	// 4000 samples per second, wrapping at 4000; no smpRate on the wire.
 	for i := range 4100 {
 		clk.Add(250 * time.Microsecond)
-		s.HandleFrame(frameWith(t, nil, uint16(i%4000)))
+		handleSync(t, s, frameWith(t, nil, uint16(i%4000)))
 	}
 	st := sub.Stats()[0]
 	if st.Lost != 0 || st.OutOfOrder != 0 || st.SmpCntWrap != 4000 {
@@ -168,22 +169,22 @@ func TestSubscriberEventsAndValidation(t *testing.T) {
 		Dst: testDst, Src: testSrc, AppIDs: []uint16{0x4000}, SvID: "MU01",
 		DatSet: "IED1MU/LLN0$PhsMeas1", ConfRev: 1, SmpRate: 80, SmpMod: SmpPerPeriod, Layout: LELayout, Timeout: 50 * time.Millisecond,
 	})
-	s.HandleFrame(frameWith(t, nil, 0))
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].SmpSynch = 2 }, 1))
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].ConfRev = 2 }, 2))
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].DatSet = "other" }, 3))
-	s.HandleFrame(frameWith(t, func(f *Frame) {
+	handleSync(t, s, frameWith(t, nil, 0))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].SmpSynch = 2 }, 1))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].ConfRev = 2 }, 2))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].DatSet = "other" }, 3))
+	handleSync(t, s, frameWith(t, func(f *Frame) {
 		f.PDU.ASDUs[0].HasSmpRate, f.PDU.ASDUs[0].SmpRate = true, 256
 	}, 4))
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].Sample = []byte{1} }, 5))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].Sample = []byte{1} }, 5))
 	// Filters and drops.
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.Dst = MAC{1} }, 6))
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.Src = MAC{2} }, 6))
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.AppID = 0x4001 }, 6))
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].SvID = "other" }, 6))
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.Simulation = true }, 6))
-	s.HandleFrame([]byte{1, 2, 3})
-	s.HandleFrame(make([]byte, 60)) // EtherType 0: not SV, ignored silently
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.Dst = MAC{1} }, 6))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.Src = MAC{2} }, 6))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.AppID = 0x4001 }, 6))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].SvID = "other" }, 6))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.Simulation = true }, 6))
+	handleSync(t, s, []byte{1, 2, 3})
+	handleSync(t, s, make([]byte, 60)) // EtherType 0: not SV, ignored silently
 
 	evs := drainEvents(sub)
 	// A configured confRev turns a change into an invalid ASDU, not EventConfRev.
@@ -205,6 +206,7 @@ func TestSubscriberEventsAndValidation(t *testing.T) {
 	if st := sub.Stats()[0]; st.Invalid != 4 || st.Status != StatusInvalid {
 		t.Errorf("stats %+v", st)
 	}
+	waitDecodeErrors(t, s)
 	if dropped.Load() != 1 || m.dropped["decode"] != 1 || m.dropped["filtered"] != 4 || m.dropped["simulation"] != 1 {
 		t.Errorf("drops %d %v", dropped.Load(), m.dropped)
 	}
@@ -213,7 +215,7 @@ func TestSubscriberEventsAndValidation(t *testing.T) {
 	clk.Add(60 * time.Millisecond)
 	s.CheckTimeouts()
 	s.CheckTimeouts() // reported once
-	s.HandleFrame(frameWith(t, nil, 7))
+	handleSync(t, s, frameWith(t, nil, 7))
 	k := kinds(drainEvents(sub))
 	// smpSynch reverts to 1 and the invalid ASDUs 2..5 (plus 6) count as a gap.
 	if len(k) != 4 || k[0] != EventTimeout || k[1] != EventRestored || k[2] != EventSynch || k[3] != EventGap {
@@ -224,8 +226,8 @@ func TestSubscriberEventsAndValidation(t *testing.T) {
 	}
 	// Without a configured confRev a change is reported as EventConfRev.
 	sub2, _ := s.Subscribe(SubscriptionConfig{SvID: "MU01"})
-	s.HandleFrame(frameWith(t, nil, 8))
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].ConfRev = 5 }, 9))
+	handleSync(t, s, frameWith(t, nil, 8))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.PDU.ASDUs[0].ConfRev = 5 }, 9))
 	if evs := drainEvents(sub2); len(evs) != 2 || evs[1].Kind != EventConfRev || evs[1].ConfRev != 5 {
 		t.Errorf("confrev events %+v", evs)
 	}
@@ -239,7 +241,7 @@ func TestSubscriberSimulationAndChannels(t *testing.T) {
 	s, _ := NewSubscriber(nil, SubscriberConfig{Now: clk.Now, AcceptSimulation: true})
 	sub, _ := s.Subscribe(SubscriptionConfig{SampleQueue: 2, EventQueue: 1})
 	for c := range uint16(4) {
-		s.HandleFrame(frameWith(t, func(f *Frame) { f.Simulation = true; f.PDU.Security = []byte{1} }, c, c+10))
+		handleSync(t, s, frameWith(t, func(f *Frame) { f.Simulation = true; f.PDU.Security = []byte{1} }, c, c+10))
 	}
 	smp := <-sub.Samples()
 	if smp.ASDU.SmpCnt != 0 || !smp.Frame.Simulation || smp.Frame.PDU.Security[0] != 1 || len(smp.ASDU.Sample) != LESampleSize {
@@ -260,7 +262,7 @@ func TestSubscriberSimulationAndChannels(t *testing.T) {
 	}
 	for range sub.Samples() {
 	}
-	s.HandleFrame(frameWith(t, nil, 9)) // no subscription left
+	handleSync(t, s, frameWith(t, nil, 9)) // no subscription left
 	if _, err := s.Subscribe(SubscriptionConfig{SampleSize: 3, Layout: LELayout}); !errors.Is(err, ErrInvalidConfig) {
 		t.Errorf("size/layout mismatch: %v", err)
 	}
@@ -293,10 +295,10 @@ func TestStatsOrderAndNames(t *testing.T) {
 	sub, _ := s.Subscribe(SubscriptionConfig{})
 	for _, id := range []string{"b", "a"} {
 		for _, app := range []uint16{0x4002, 0x4001} {
-			s.HandleFrame(frameWith(t, func(f *Frame) { f.AppID = app; f.PDU.ASDUs[0].SvID = id }, 0))
+			handleSync(t, s, frameWith(t, func(f *Frame) { f.AppID = app; f.PDU.ASDUs[0].SvID = id }, 0))
 		}
 	}
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.Src = MAC{9}; f.PDU.ASDUs[0].SvID = "a" }, 0))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.Src = MAC{9}; f.PDU.ASDUs[0].SvID = "a" }, 0))
 	st := sub.Stats()
 	if len(st) != 5 || st[0].Stream.SvID != "a" || st[0].Stream.Src != testSrc || st[1].Stream.AppID != 0x4002 || st[2].Stream.Src != (MAC{9}) {
 		t.Fatalf("order %+v", st)
@@ -364,7 +366,7 @@ func runPair(t *testing.T, pcfg PublisherConfig, scfg SubscriptionConfig) (*Publ
 	wg.Add(2)
 	go func() { defer wg.Done(); _ = s.Run(ctx) }()
 	go func() { defer wg.Done(); _ = p.Run(ctx) }()
-	return p, sub, func() { cancel(); wg.Wait() }
+	return p, sub, func() { cancel(); wg.Wait(); _ = s.Close() }
 }
 
 func TestPublisherRateAndSequence(t *testing.T) {
@@ -702,8 +704,8 @@ func TestPublisherCatchUp(t *testing.T) {
 func TestSamplesChannelOwnsData(t *testing.T) {
 	s, _ := NewSubscriber(nil, SubscriberConfig{})
 	sub, _ := s.Subscribe(SubscriptionConfig{SampleQueue: 4})
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.VLAN = &VLAN{Priority: 4, ID: 1} }, 0))
-	s.HandleFrame(frameWith(t, func(f *Frame) { f.VLAN = &VLAN{Priority: 6, ID: 2}; f.PDU.ASDUs[0].SvID = "MU02" }, 1))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.VLAN = &VLAN{Priority: 4, ID: 1} }, 0))
+	handleSync(t, s, frameWith(t, func(f *Frame) { f.VLAN = &VLAN{Priority: 6, ID: 2}; f.PDU.ASDUs[0].SvID = "MU02" }, 1))
 	a, b := <-sub.Samples(), <-sub.Samples()
 	if a.Frame.VLAN.ID != 1 || b.Frame.VLAN.ID != 2 || a.ASDU.SvID != "MU01" || a.ASDU.SmpCnt != 0 || Int32At(a.ASDU.Sample, 0) != 0 {
 		t.Fatalf("first sample changed: %+v %+v", a.Frame.VLAN, a.ASDU)
@@ -716,6 +718,7 @@ func TestSamplesChannelOwnsData(t *testing.T) {
 func TestSpec_9_2_Table14_SmpCntResetResync(t *testing.T) {
 	now := time.Unix(1000, 0)
 	s, _ := NewSubscriber(nil, SubscriberConfig{Now: func() time.Time { return now }})
+	defer func() { _ = s.Close() }()
 	delivered := 0
 	sub, _ := s.Subscribe(SubscriptionConfig{SvID: "MU01", SmpCntWrap: 4000, OnASDU: func(*Sample) { delivered++ }})
 	send := func(c uint16) {
@@ -725,7 +728,7 @@ func TestSpec_9_2_Table14_SmpCntResetResync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.HandleFrame(b)
+		handleSync(t, s, b)
 		now = now.Add(250 * time.Microsecond)
 	}
 	for c := uint16(990); c <= 1000; c++ {
@@ -785,6 +788,7 @@ func TestSV_SimulationPerStream(t *testing.T) {
 	now := time.Unix(1000, 0)
 	m := &countMetrics{}
 	s, _ := NewSubscriber(nil, SubscriberConfig{Now: func() time.Time { return now }, AcceptSimulation: true, Metrics: m})
+	defer func() { _ = s.Close() }()
 	var got []uint16
 	sub, _ := s.Subscribe(SubscriptionConfig{SvID: "MU01", SmpCntWrap: 4000, OnASDU: func(x *Sample) { got = append(got, x.ASDU.SmpCnt) }})
 	send := func(c uint16, sim bool) {
@@ -793,7 +797,7 @@ func TestSV_SimulationPerStream(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.HandleFrame(b)
+		handleSync(t, s, b)
 	}
 	send(0, false) // real stream before simulation starts
 	for i := range uint16(10) {

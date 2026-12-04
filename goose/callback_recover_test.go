@@ -152,6 +152,7 @@ func TestOnDecodeError_CallbackRecovered(t *testing.T) {
 	bad[22] = 0xff // the APDU tag, after the 14 octets of addresses and EtherType and the 8 of the header
 	s.HandleFrame(bad)
 	s.HandleFrame(mustEncode(t, streamFrame(0, 1, 0)))
+	waitDecodeErrors(t, s)
 	if got := s.CallbacksRecovered(); got != 1 {
 		t.Errorf("CallbacksRecovered = %d, want 1", got)
 	}

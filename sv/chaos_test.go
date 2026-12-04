@@ -15,6 +15,7 @@ func chaosRun(t *testing.T, faults Faults, n int) (Stats, HubStats, int) {
 	hub := NewHub()
 	tx, rx := hub.NewPort(MAC{}), hub.NewPort(MAC{})
 	s, _ := NewSubscriber(nil, SubscriberConfig{})
+	t.Cleanup(func() { _ = s.Close() })
 	delivered := 0
 	sub, _ := s.Subscribe(SubscriptionConfig{SvID: "MU01", SmpCntWrap: 4000, Layout: LELayout, OnASDU: func(*Sample) { delivered++ }})
 	var received uint64
@@ -26,7 +27,7 @@ func chaosRun(t *testing.T, faults Faults, n int) (Stats, HubStats, int) {
 				t.Fatal(err)
 			}
 			received++
-			s.HandleFrame(f)
+			handleSync(t, s, f)
 		}
 	}
 	send := func(c int) {

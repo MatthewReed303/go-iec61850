@@ -104,6 +104,7 @@ func TestSCLPubSub(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, _ := NewSubscriber(hub.NewPort(MAC{}), SubscriberConfig{})
+	defer func() { _ = s.Close() }()
 	sub, err := s.Subscribe(sc)
 	if err != nil {
 		t.Fatal(err)

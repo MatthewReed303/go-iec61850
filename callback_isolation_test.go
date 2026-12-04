@@ -45,20 +45,18 @@ func sendStuckReports(t *testing.T, ctx context.Context, srv *Server, n int) {
 	}
 }
 
-// C1, C8 (IEC-4): an OnOverflow that blocks. With go-mms's report queue
-// (DialOptions.MMS.ReportQueue) it holds only the queue's delivery
-// goroutine: a request of the client completes while it is held. Without
-// it, the default, the callback runs on go-mms's reader, which reads no
-// response until it returns: the request waits for its context (the
-// documented default, pinned here).
+// C1, C8 (IEC-4): an OnOverflow that blocks holds only go-mms's report
+// delivery goroutine: a request of the client completes while it is
+// held, with a configured report queue and, since v1.31.0 (go-mms
+// v1.18.0), with the default options. At v1.30.0 the default ran the
+// callback on go-mms's reader, and the request waited for its context.
 func TestReportQueue_BlockedOnOverflow(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		queue mms.ReportQueueOptions
-		held  bool // the request waits for its context
 	}{
-		{"ReportQueue", mms.ReportQueueOptions{Length: 4}, false},
-		{"default", mms.ReportQueueOptions{}, true},
+		{"ReportQueue", mms.ReportQueueOptions{Length: 4}},
+		{"default", mms.ReportQueueOptions{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := controlServer(t, ControlHandler{})
@@ -98,11 +96,8 @@ func TestReportQueue_BlockedOnOverflow(t *testing.T) {
 			rctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 			_, err = c.ListLogicalDevices(rctx)
 			cancel()
-			switch {
-			case tc.held && !errors.Is(err, context.DeadlineExceeded):
-				t.Errorf("request while OnOverflow is held on the reader = %v, want DeadlineExceeded", err)
-			case !tc.held && err != nil:
-				t.Errorf("request while OnOverflow is held with ReportQueue = %v, want nil", err)
+			if err != nil {
+				t.Errorf("request while OnOverflow is held = %v, want nil", err)
 			}
 			close(release)
 			_ = sub.Close()

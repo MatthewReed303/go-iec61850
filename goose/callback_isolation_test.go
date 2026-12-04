@@ -193,7 +193,7 @@ func TestDecodeErrorQueue_Goexit(t *testing.T) {
 			}
 		})
 	})
-	t.Run("default", func(t *testing.T) {
+	t.Run("default queue", func(t *testing.T) {
 		s, err := NewSubscriber(NewHub().NewPort(MAC{}), SubscriberConfig{
 			OnDecodeError: func([]byte, error) { runtime.Goexit() },
 		})
@@ -201,9 +201,8 @@ func TestDecodeErrorQueue_Goexit(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = s.Close() }()
-		var wg sync.WaitGroup
-		wg.Go(func() { s.HandleFrame(badFrame(t)) })
-		wg.Wait()
+		s.HandleFrame(badFrame(t))
+		waitDecodeErrors(t, s)
 		if n := s.CallbacksRecovered(); n != 1 {
 			t.Errorf("CallbacksRecovered = %d, want 1", n)
 		}

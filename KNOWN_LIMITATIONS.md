@@ -364,18 +364,23 @@ from a peer stack is listed in [INTEROP.md](INTEROP.md) and
   documented and verified with race-detector stress tests.
 - **Server.Model() returns shared state** — the returned model pointer must
   not be mutated after server creation.
-- **Application code on shared goroutines by default** — for compatibility
-  on v1 the defaults are kept, and the bounded behaviour is opt-in:
-  - the client's report callbacks (`OnOverflow`, the wait of
-    `OverflowBlock` for a consumer) run on go-mms's reader unless
-    `DialOptions.MMS.ReportQueue` is set; on the reader a callback that
-    blocks holds every response of the association (API.md,
-    "Report subscription");
-  - the GOOSE and SV `OnDecodeError` run on the receiving goroutine unless
-    `SubscriberConfig.DecodeErrorQueue` is set;
-  - `Close` of a GOOSE subscription or subscriber waits for a `Handler`
-    without a bound, and `l2.Demux.Close` for its transport's `Close` and
-    `Recv`; `CloseContext` bounds the wait.
+- **Callbacks off the shared goroutines** — since v1.31.0 no option runs
+  the client's report callbacks on go-mms's reader, nor `OnDecodeError`,
+  a GOOSE `Handler` or an SV `OnASDU` on the goroutine that receives the
+  frames; `Close` of GOOSE and SV subscriptions and subscribers and of an
+  `l2.Demux` is bounded (5 seconds). The queues between them are bounded,
+  so a consumer that does not keep up loses reports, events and samples;
+  every loss is counted and announced on the next item delivered
+  (`ReportIndication.LostBefore` and `ClientLostBefore`,
+  `goose.Event.LostBefore`, `sv.Sample.Dropped`, `sv.Event.LostBefore`).
+  How many items a queue absorbs is set by its length and by how long the
+  consumer stalls, not guaranteed. API.md, "Report subscription" and
+  "Subscriber", and docs/upgrading.md.
+- **Observational hooks on the receive path** — the `Metrics` and
+  `Logger` of GOOSE and SV publishers and subscribers are still called
+  on the goroutine that sends or receives the frames (per frame or per
+  ASDU), with no lock held: a hook that blocks holds that goroutine. They
+  must return quickly (`goose.Metrics`, `sv.Metrics`).
 - **Close of the server and its control tasks** — `Server.Close` waits up
   to 5 seconds for the background tasks of controls (`OnExecute`, a
   time-activated operate and its checks), and `Shutdown` within its

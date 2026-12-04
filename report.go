@@ -914,6 +914,24 @@ type ReportIndication struct {
 	// ReasonCodes contains the reason for inclusion for each included
 	// member (present when OptFldReasonCode is set).
 	ReasonCodes []ReasonCode
+
+	// LostBefore is the number of reports of this subscription that the
+	// client lost right before this one because the subscription's
+	// queue ([SubscribeReportOptions.QueueSize]) was full (counted in
+	// [ReportSubscriptionStats.ReportsDropped]). Zero when none was
+	// lost. It is set by the client, not by the server: unlike BufOvfl,
+	// which reports entries the server's buffer lost, it reports a loss
+	// inside this process. See [OverflowPolicy] for the recovery.
+	LostBefore uint64
+
+	// ClientLostBefore is the number of reports that the client's MMS
+	// report queue (go-mms [mms.DialOptions.ReportQueue]) lost since the
+	// subscription's previous report, before they were decoded. The
+	// queue does not know which report control block a lost report came
+	// from, so every subscription of the client is told: some or none
+	// of them may have been this subscription's. Zero when none was
+	// lost.
+	ClientLostBefore uint64
 }
 
 // clone returns a shallow copy of the ReportIndication with independent
@@ -1219,9 +1237,11 @@ func (c *Client) ReleaseURCB(ctx context.Context, ld, rcbItemID string) error {
 //
 // For URCB (unbuffered) reports, report loss at the application queue
 // level is expected and accepted — the server makes no durability promise.
-// When [OverflowDropNewest] or [OverflowDropOldest] is used, lost reports
-// are silently discarded and the client will not observe a gap indicator.
-// This matches the standard URCB contract: reports are best-effort.
+// When [OverflowDropNewest], [OverflowDropOldest] or [OverflowCallback]
+// loses a report, the next report the consumer receives says how many
+// it lost ([ReportIndication.LostBefore]) and
+// [ReportSubscriptionStats.ReportsDropped] counts them; the server is not
+// told. Before v1.31.0 the loss was only counted.
 //
 // For BRCB (buffered) reports, application queue overflow is a different
 // concern from the server-side BRCB buffer overflow:
@@ -1236,65 +1256,79 @@ func (c *Client) ReleaseURCB(ctx context.Context, ld, rcbItemID string) error {
 //   - Client-side application queue overflow (this type) occurs when the
 //     client's in-process channel (QueueSize) fills up while reports are
 //     being delivered. The chosen OverflowPolicy applies here; the server
-//     is unaware of this loss. For BRCB use cases that require no loss,
-//     set QueueSize large enough and consume reports promptly, or use
-//     [OverflowBlock].
+//     is unaware of this loss.
+//
+//   - Before that, go-mms queues every report between the association's
+//     reader and the client's dispatch (go-mms
+//     [mms.DialOptions.ReportQueue], 1024 reports by default). When that
+//     queue is full go-mms loses reports, by default the newest; the next
+//     report each subscription receives says how many
+//     ([ReportIndication.ClientLostBefore]), and go-mms counts them
+//     ([mms.Client.ReportStats]). go-mms does not know which control
+//     block a lost report belonged to.
+//
+// A loss of either kind is never silent, and neither is BufOvfl, which
+// the server sets. A consumer that sees one recovers the same way: for a
+// BRCB, resynchronise from the last EntryID it processed (disable, write
+// EntryID, enable again, IEC 61850-7-2 §17.2.2.5) or, when the server refuses
+// that EntryID, with a general interrogation ([Client.TriggerGI]); for
+// a URCB, with a general interrogation. SqNum gaps show a loss too, but
+// SqNum wraps and a subscription may match several control blocks, so
+// LostBefore and ClientLostBefore are the indicators to act on.
 //
 // # Choosing a policy
 //
-//   - [OverflowDropNewest]: default. Safe for all uses. Report loss is
-//     visible in SeqNum gaps.
-//   - [OverflowDropOldest]: prefer fresher data; older values are discarded.
-//   - [OverflowBlock]: zero-loss delivery. While the channel is full it
-//     blocks the whole association, not only report dispatch: see below.
-//   - [OverflowCallback]: custom handling (e.g., metrics, reconnect trigger).
+//   - [OverflowDropNewest]: default. Losses are announced as above.
+//   - [OverflowDropOldest]: prefer fresher data; older values are
+//     discarded, and the report after them announces them.
+//   - [OverflowBlock]: no loss in the subscription's channel. While the
+//     channel is full it blocks go-mms's report delivery for every
+//     subscription of the client, and go-mms's queue loses reports once
+//     it is full: see below.
+//   - [OverflowCallback]: custom handling (e.g., metrics, reconnect
+//     trigger), then as OverflowDropNewest.
 //
 // # What OverflowBlock blocks
 //
-// Reports are dispatched on the goroutine that reads the association,
-// which is also the one that reads the response to every confirmed
-// request. While an [OverflowBlock] subscription's channel is full, that
-// goroutine waits for the consumer, so:
+// Reports are dispatched on go-mms's report delivery goroutine. While an
+// [OverflowBlock] subscription's channel is full, that goroutine waits for
+// the consumer, so:
 //
-//   - no report of any subscription of this client is delivered, and
-//   - no confirmed service of this client completes (Read, Write, a
-//     control, [Client.GetReportControlBlock], [Client.TriggerGI], ...):
-//     each waits until the consumer has read a report, until its own
-//     context ends, or until the subscription or the client is closed.
+//   - no report of any subscription of this client is delivered;
+//   - go-mms's report queue fills, and the reports that arrive after it
+//     is full are lost (by default) and announced as ClientLostBefore:
+//     OverflowBlock does not make delivery loss-free;
+//   - the responses to confirmed requests are still read (with go-mms's
+//     [mms.ReportWait] the reader waits at most its WaitTimeout).
 //
-// Therefore, with OverflowBlock:
-//
-//   - read the Reports channel from a goroutine that issues no request on
-//     this client, and give every request a context with a deadline;
-//   - do not combine it with AutoEnable and GIOnSubscribe on an RCB that
-//     can send more than QueueSize reports before
-//     [Client.SubscribeReport] returns (a BRCB that replays a backlog
-//     when it is enabled): the subscription is registered before the RCB
-//     is enabled, the queue fills while the caller has no channel to
-//     read yet, and the GI request then waits until the context ends.
-//     Subscribe with AutoEnable only, start reading, then call
-//     [Client.TriggerGI].
+// The wait ends when the consumer reads a report or when the subscription
+// or the client is closed. Read the Reports channel of an OverflowBlock
+// subscription promptly, from a goroutine of its own. Before v1.31.0
+// (go-mms before v1.18.0) the dispatch ran on the goroutine that reads
+// the association by default, so a full channel also held every
+// confirmed request of the client.
 type OverflowPolicy int
 
 const (
 	// OverflowDropNewest drops the incoming report when the channel
-	// is full (default). A warning is logged.
+	// is full (default). A warning is logged, and the next report
+	// delivered announces the loss ([ReportIndication.LostBefore]).
 	OverflowDropNewest OverflowPolicy = iota
 
 	// OverflowDropOldest discards the oldest buffered report to
-	// make room for the new one.
+	// make room for the new one, which announces the loss.
 	OverflowDropOldest
 
 	// OverflowBlock blocks the dispatcher until space is available.
-	// Use with caution: the dispatcher is the goroutine that reads the
-	// association, so this blocks all report delivery and the response
-	// of every confirmed request of the client until the consumer reads
-	// (see "What OverflowBlock blocks" on [OverflowPolicy]).
+	// The dispatcher is go-mms's report delivery goroutine, so this
+	// holds the report delivery of every subscription of the client,
+	// and go-mms's report queue loses reports once it is full (see "What
+	// OverflowBlock blocks" on [OverflowPolicy]).
 	OverflowBlock
 
 	// OverflowCallback invokes the OnOverflow callback (if set)
-	// and drops the report. If no callback is set, behaves like
-	// [OverflowDropNewest].
+	// and drops the report, which the next report delivered announces.
+	// If no callback is set, behaves like [OverflowDropNewest].
 	OverflowCallback
 )
 
@@ -1341,6 +1375,11 @@ type ReportSubscription struct {
 	// unlockAndLog writes them once mu is released, so the application's
 	// slog.Handler never runs under mu. Protected by mu.
 	pendingLogs []logLine
+
+	// lost and clientLost are the losses the next report put in ch
+	// announces (ReportIndication.LostBefore, ClientLostBefore).
+	// Protected by mu.
+	lost, clientLost uint64
 
 	// Counters of Stats.
 	reportsDropped     atomic.Uint64
@@ -1432,11 +1471,11 @@ const subscriptionCleanupTimeout = 5 * time.Second
 // Close returns also when the server does not answer.
 // Remote cleanup errors are logged and never returned.
 //
-// The remote cleanup needs the answers of the peer, which the client
-// reads on the goroutine that also calls
-// [SubscribeReportOptions.OnOverflow]: a Close called from that callback
-// on a subscription with lifecycle options returns only when the cleanup
-// is given up. Close such a subscription from another goroutine.
+// Close may be called from [SubscribeReportOptions.OnOverflow]: the
+// callback runs on go-mms's report delivery goroutine, not on the one
+// that reads the answers of the peer. Before v1.31.0 (go-mms before
+// v1.18.0) it ran on the reader by default, and such a Close returned
+// only when the cleanup was given up.
 func (s *ReportSubscription) Close() error {
 	if !s.closeLocal() {
 		return nil
@@ -1545,13 +1584,14 @@ type SubscribeReportOptions struct {
 
 	// OnOverflow is called when a report is dropped due to overflow
 	// (only used with [OverflowCallback]). Called from the dispatch
-	// goroutine — must not block: without [DialOptions].MMS.ReportQueue
-	// that goroutine reads the association, so no report is delivered
-	// and no confirmed request of the client completes until the
-	// callback returns, and a request the callback issues on the client
-	// waits for its own context to end. With MMS.ReportQueue it is
-	// go-mms's delivery goroutine, and a callback that blocks holds only
-	// the reports queued behind it.
+	// goroutine, go-mms's report delivery goroutine: a callback that
+	// blocks holds the reports of every subscription of the client
+	// queued behind it, and go-mms's report queue loses reports once it
+	// is full (announced as [ReportIndication.ClientLostBefore]); the
+	// responses to the client's requests are still read, so the
+	// callback may issue requests on the client. Before v1.31.0 (go-mms
+	// before v1.18.0) the dispatch goroutine was by default the one that
+	// reads the association.
 	//
 	// The callback runs without the subscription's lock held. It may
 	// call [ReportSubscription.Close] on its subscription: the
@@ -1560,10 +1600,9 @@ type SubscribeReportOptions struct {
 	// recovered, logged and counted in
 	// [ReportSubscriptionStats.CallbacksRecovered], and delivery goes on.
 	// A callback that calls runtime.Goexit is logged and counted too, but
-	// it ends the goroutine it runs on: the go-mms reader, which ends the
-	// association, or, with [mms.DialOptions.ReportQueue], the delivery
-	// goroutine of the queue, which go-mms restarts after losing the
-	// report in hand.
+	// it ends the goroutine it runs on: the delivery goroutine of go-mms's
+	// report queue, which go-mms restarts after losing the report in
+	// hand.
 	OnOverflow func(*ReportIndication)
 
 	// MatchMode selects how the RptID is matched. Default is exact.
@@ -1835,6 +1874,9 @@ func (c *Client) unregisterSubscription(sub *ReportSubscription) {
 // data for other subscribers. If mutation is needed, copy the report
 // first.
 func (c *Client) handleInformationReport(report *mms.InformationReportIndication) {
+	if report != nil && report.LostBefore > 0 {
+		c.noteClientLost(report.LostBefore)
+	}
 	if report == nil || len(report.Values) == 0 {
 		c.logger.Debug("iec61850: received empty information report")
 		return
@@ -1868,6 +1910,35 @@ func (c *Client) handleInformationReport(report *mms.InformationReportIndication
 		}
 		sub.deliver(delivered, c.logger)
 	}
+}
+
+// noteClientLost tells every subscription that go-mms's report queue lost
+// n reports, whose report control blocks nobody knows.
+func (c *Client) noteClientLost(n uint64) {
+	c.reportMu.RLock()
+	var all []*ReportSubscription
+	for _, subs := range c.reportSubs {
+		all = append(all, subs...)
+	}
+	c.reportMu.RUnlock()
+	for _, sub := range all {
+		sub.mu.Lock()
+		sub.clientLost += n
+		sub.mu.Unlock()
+	}
+	c.logger.Warn("iec61850: the client's report queue lost reports", "lost", n)
+}
+
+// announcedLocked returns ri, or a copy of it that announces the losses
+// before it; the caller holds s.mu. A delivered report is shared between
+// subscriptions, so it is never changed in place.
+func (s *ReportSubscription) announcedLocked(ri *ReportIndication) *ReportIndication {
+	if s.lost == 0 && s.clientLost == 0 {
+		return ri
+	}
+	c := ri.clone()
+	c.LostBefore, c.ClientLostBefore = s.lost, s.clientLost
+	return c
 }
 
 // interceptControlReport is the InformationReportInterceptor of the MMS
@@ -1923,9 +1994,11 @@ func (s *ReportSubscription) deliver(ri *ReportIndication, logger interface{ War
 	case OverflowDropNewest:
 		dropped := false
 		select {
-		case s.ch <- ri:
+		case s.ch <- s.announcedLocked(ri):
+			s.lost, s.clientLost = 0, 0
 		default:
 			s.reportsDropped.Add(1)
+			s.lost++
 			dropped = true
 		}
 		s.mu.Unlock()
@@ -1937,7 +2010,8 @@ func (s *ReportSubscription) deliver(ri *ReportIndication, logger interface{ War
 		evicted := 0
 		for {
 			select {
-			case s.ch <- ri:
+			case s.ch <- s.announcedLocked(ri):
+				s.lost, s.clientLost = 0, 0
 				s.mu.Unlock()
 				for range evicted {
 					logger.Warn("iec61850: report dropped (oldest evicted)", "rptID", ri.RptID)
@@ -1946,8 +2020,12 @@ func (s *ReportSubscription) deliver(ri *ReportIndication, logger interface{ War
 			default:
 			}
 			select {
-			case <-s.ch:
+			case old := <-s.ch:
+				// The evicted report and the losses it announced are
+				// announced by the next one.
 				s.reportsDropped.Add(1)
+				s.lost += old.LostBefore + 1
+				s.clientLost += old.ClientLostBefore
 				evicted++
 			default:
 			}
@@ -1956,10 +2034,16 @@ func (s *ReportSubscription) deliver(ri *ReportIndication, logger interface{ War
 	case OverflowBlock:
 		ch := s.ch
 		done := s.done
+		ann := s.announcedLocked(ri)
+		lost, clientLost := ann.LostBefore, ann.ClientLostBefore
 		s.delivering.Add(1)
 		s.mu.Unlock()
 		select {
-		case ch <- ri:
+		case ch <- ann:
+			s.mu.Lock()
+			s.lost -= lost
+			s.clientLost -= clientLost
+			s.mu.Unlock()
 		case <-done:
 		}
 		s.delivering.Done()
@@ -1967,7 +2051,8 @@ func (s *ReportSubscription) deliver(ri *ReportIndication, logger interface{ War
 
 	case OverflowCallback:
 		select {
-		case s.ch <- ri:
+		case s.ch <- s.announcedLocked(ri):
+			s.lost, s.clientLost = 0, 0
 			s.mu.Unlock()
 			return
 		default:
@@ -1975,6 +2060,7 @@ func (s *ReportSubscription) deliver(ri *ReportIndication, logger interface{ War
 		// The queue is full: the decision is taken under the lock, the
 		// callback runs without it, so it may call Close and the other
 		// methods of the subscription.
+		s.lost++
 		onOverflow := s.onOverflow
 		s.mu.Unlock()
 		s.reportsDropped.Add(1)

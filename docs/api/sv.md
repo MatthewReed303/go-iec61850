@@ -96,6 +96,24 @@ const (
 SmpSynch values (IEC 61850-9-2 Ed2.1): 0 not synchronized, 1 local area clock, 2 global area clock; 5-254 identify a local clock by ID.
 
 ```go
+const DefaultASDUQueue = 256
+```
+
+DefaultASDUQueue is the default of SubscriptionConfig.ASDUQueue: the number of received frames whose accepted ASDUs wait for OnASDU. At the 4000 frames per second of a 9-2LE stream of 80 samples per period (50 Hz) it holds 64 ms; at the 2400 frames per second of IEC 61869-9's 4800 samples per second with two ASDUs per frame, about 107 ms. Each queued frame holds a copy of its ASDUs (at most one Ethernet frame of octets), made into buffers that are reused.
+
+```go
+const DefaultCloseTimeout = 5 * time.Second
+```
+
+DefaultCloseTimeout bounds how long [Subscription.Close](#func-subscription-close) and [Subscriber.Close](#func-subscriber-close) wait for an OnASDU call in progress to return.
+
+```go
+const DefaultDecodeErrorQueue = 64
+```
+
+DefaultDecodeErrorQueue is the default of SubscriberConfig.DecodeErrorQueue. Each queued call holds a copy of its frame, so the queue holds at most this many frames of the size the transport delivers (about 96 KiB of 1522-octet frames).
+
+```go
 const DefaultEventQueue = 256
 ```
 
@@ -570,6 +588,10 @@ type Event struct {
 
 	// Err is the validation error (EventInvalid).
 	Err error
+
+	// LostBefore is the number of events of the subscription that the
+	// event channel dropped right before this one because it was full.
+	LostBefore uint64
 }
 ```
 
@@ -1359,6 +1381,13 @@ type Sample struct {
 	// Lost is the number of samples missing just before this one
 	// (smpCnt gap), 0 normally.
 	Lost int
+
+	// Dropped is the number of samples of this stream that were
+	// received and accepted just before this one but dropped by the
+	// subscription because its queue was full (counted in
+	// Stats.QueueDrops); 0 normally. Lost and Dropped together are the
+	// samples the application did not get.
+	Dropped int
 }
 ```
 
@@ -1421,7 +1450,7 @@ type Stats struct {
 	// missing from smpCnt gaps; Duplicates and OutOfOrder count repeated
 	// and late counters; Invalid counts ASDUs that failed validation;
 	// Timeouts counts timeout transitions; QueueDrops counts samples not
-	// delivered because the sample queue was full.
+	// delivered because the OnASDU queue or the sample queue was full.
 	Frames, ASDUs, Lost, Duplicates, OutOfOrder, Invalid, Timeouts, QueueDrops uint64
 
 	// Resyncs counts [EventResync] resynchronisations of smpCnt.
@@ -1508,8 +1537,7 @@ type Subscriber struct {
 	// recovered counts OnDecodeError and Metrics calls that did not
 	// return normally.
 
-	// decodeErrs queues the OnDecodeError calls with
-	// SubscriberConfig.DecodeErrorQueue; nil without.
+	// decodeErrs queues the OnDecodeError calls.
 
 	// Receive-goroutine state.
 
@@ -1548,7 +1576,15 @@ CheckTimeouts runs one timeout check (Run calls it periodically).
 func (s *Subscriber) Close() error
 ```
 
-Close stops Run and closes every subscription. It does not close the transport. Run returns nil, also when it is waiting for a frame on a transport that delivers none: Close ends the context Run gives to the transport's Recv. Close does not wait for Run to return. Close is safe to call more than once and from multiple goroutines.
+Close stops Run and closes every subscription. It does not close the transport. Run returns nil, also when it is waiting for a frame on a transport that delivers none: Close ends the context Run gives to the transport's Recv. Close does not wait for Run to return. It waits for the OnASDU calls in progress as [Subscription.Close](#func-subscription-close) does, and stops the OnDecodeError calls and waits for those queued (see [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue)), at most DefaultCloseTimeout in all, and then returns [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded). Close is safe to call more than once and from multiple goroutines, OnASDU and OnDecodeError included.
+
+#### func (Subscriber) DecodeErrorsAbandoned
+
+```go
+func (s *Subscriber) DecodeErrorsAbandoned() uint64
+```
+
+DecodeErrorsAbandoned returns the number of closes that stopped waiting for the OnDecodeError calls because their bound ended first.
 
 #### func (Subscriber) DecodeErrorsDropped
 
@@ -1556,7 +1592,7 @@ Close stops Run and closes every subscription. It does not close the transport. 
 func (s *Subscriber) DecodeErrorsDropped() uint64
 ```
 
-DecodeErrorsDropped returns the number of OnDecodeError calls dropped because the queue of [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue) was full; zero without a queue.
+DecodeErrorsDropped returns the number of OnDecodeError calls dropped because the queue of [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue) was full.
 
 #### func (Subscriber) HandleFrame
 
@@ -1616,23 +1652,25 @@ type SubscriberConfig struct {
 	// subscriber goes on.
 	OnDecodeError func(raw []byte, err error)
 
-	// DecodeErrorQueue, when positive, makes the subscriber call
-	// OnDecodeError on a goroutine of its own instead of the goroutine
-	// that received the frame (Run's): the calls are queued, at most
-	// DecodeErrorQueue of them, and made one at a time in the order of
-	// the frames; one that arrives while the queue is full is dropped and
-	// counted in [Subscriber.DecodeErrorsDropped]. raw is then a copy
-	// that the call owns. The goroutine is started for a queued call and
-	// ends when the queue is empty; Close does not wait for it, so a call
-	// may run after Close returned. A call that calls runtime.Goexit is
-	// counted in [Subscriber.CallbacksRecovered] and the next call runs
-	// on a new goroutine.
+	// DecodeErrorQueue is the number of OnDecodeError calls queued for
+	// the subscriber's goroutine that makes them; zero means
+	// [DefaultDecodeErrorQueue]. OnDecodeError is never called on the
+	// goroutine that received the frame (Run's): the calls are queued
+	// and made one at a time in the order of the frames; one that
+	// arrives while the queue is full is dropped and counted in
+	// [Subscriber.DecodeErrorsDropped]. raw is a copy that the call
+	// owns. The goroutine is started for a queued call and ends when the
+	// queue is empty. Close stops the calls: no call is queued after it,
+	// and it waits for the calls queued before it (bounded as Close is;
+	// called from OnDecodeError it does not wait), so that none runs
+	// after Close returns unless the wait was abandoned (counted in
+	// [Subscriber.DecodeErrorsAbandoned]). A call that calls
+	// runtime.Goexit is counted in [Subscriber.CallbacksRecovered] and
+	// the next call runs on a new goroutine. Negative values are invalid.
 	//
-	// Zero, the default, calls OnDecodeError on the receiving goroutine,
-	// which receives no frame until the call returns: a callback that
-	// blocks stops the reception of every subscription, and one that
-	// calls runtime.Goexit ends that goroutine (Run does not return).
-	// Negative values are invalid.
+	// Before v1.31.0 zero called OnDecodeError on the receiving
+	// goroutine; no value does now. With a positive value, Close did not
+	// wait for the calls.
 	DecodeErrorQueue int
 
 	// Now is the clock (default time.Now).
@@ -1658,6 +1696,13 @@ type Subscription struct {
 
 	// recovered counts OnASDU calls that did not return normally.
 
+	// closeAbandoned counts closes that stopped waiting for OnASDU.
+
+	// evLost counts the events dropped since the last one queued.
+
+	// asdus delivers to OnASDU; nil without OnASDU. pend holds the
+	// ASDUs of the frame being processed (receiving goroutine only).
+
 }
 ```
 
@@ -1669,7 +1714,7 @@ Subscription is a set of streams selected by a [SubscriptionConfig](#type-subscr
 func (sub *Subscription) Close() error
 ```
 
-Close removes the subscription and closes its channels.
+Close removes the subscription and closes its channels. No OnASDU call starts after Close, and the frames still queued for OnASDU are not delivered. Close waits for an OnASDU call in progress at most DefaultCloseTimeout: a call that has not returned by then is abandoned, counted in SubscriptionCounters.CloseAbandoned, and Close returns [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded); the subscription's goroutine ends when the call returns. Called from OnASDU, Close does not wait for its own call. Close is safe to call more than once.
 
 #### func (Subscription) Counters
 
@@ -1742,23 +1787,39 @@ type SubscriptionConfig struct {
 	// for this long reports EventTimeout (default [DefaultTimeout]).
 	Timeout time.Duration
 
-	// OnASDU, when non-nil, is called synchronously for every accepted
-	// ASDU on the receive goroutine. The [Sample] and the slices it
-	// references are only valid during the call; copy what you keep.
-	// This path does not allocate. A call that does not return normally
-	// is recovered: it is logged at error level with its stack and
-	// counted in SubscriptionCounters.CallbacksRecovered, and OnASDU is
-	// called with the next ASDU.
+	// OnASDU, when non-nil, is called for every accepted ASDU, in the
+	// order received, one call at a time, on a goroutine of the
+	// subscription: never on the goroutine that receives the frames, so
+	// a call that blocks holds neither Run nor the other subscriptions.
+	// The frames wait for it in a queue of ASDUQueue frames; when the
+	// queue is full a frame's ASDUs are dropped, counted in
+	// Stats.QueueDrops, and the next ASDU of the stream that is
+	// delivered carries the number dropped in Sample.Dropped. The
+	// [Sample] and the slices it references are only valid during the
+	// call; copy what you keep. Once the queue's buffers have grown to
+	// the frame size this path does not allocate. A call that does not
+	// return normally is recovered: it is logged at error level with its
+	// stack and counted in SubscriptionCounters.CallbacksRecovered, and
+	// OnASDU is called with the next ASDU. OnASDU may call any method of
+	// the subscription and the subscriber, Close included.
+	//
+	// Before v1.31.0 OnASDU was called on the receiving goroutine.
 	OnASDU func(s *Sample)
+
+	// ASDUQueue is the number of received frames whose ASDUs wait for
+	// OnASDU; zero means [DefaultASDUQueue]. Negative values are invalid.
+	ASDUQueue int
 
 	// SampleQueue, when positive and OnASDU is nil, delivers accepted
 	// ASDUs on [Subscription.Samples] as owned copies (allocating per
-	// ASDU). When the queue is full, samples are dropped and counted in
-	// Stats.QueueDrops.
+	// ASDU). When the queue is full, samples are dropped, counted in
+	// Stats.QueueDrops, and the next sample of the stream that is queued
+	// carries the number dropped in Sample.Dropped.
 	SampleQueue int
 
 	// EventQueue is the capacity of the event channel (default
-	// [DefaultEventQueue]). Events are dropped when it is full.
+	// [DefaultEventQueue]). Events are dropped when it is full; the next
+	// event queued carries the number dropped in Event.LostBefore.
 	EventQueue int
 
 	// MaxStreams bounds the streams the subscription supervises; zero
@@ -1788,6 +1849,10 @@ type SubscriptionCounters struct {
 	// is not delivered again, and OnASDU goes on receiving the
 	// following ASDUs.
 	CallbacksRecovered uint64
+
+	// CloseAbandoned counts the closes of the subscription that stopped
+	// waiting for an OnASDU call in progress at DefaultCloseTimeout.
+	CloseAbandoned uint64
 }
 ```
 

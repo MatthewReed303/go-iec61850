@@ -186,6 +186,16 @@ type Event struct {
 
 	// Err is the validation error for EventInvalid.
 	Err error
+
+	// LostBefore is the number of events of this stream that the
+	// subscription's queue dropped right before this one because it was
+	// full (counted in Supervision.DroppedEvents). Zero when none was
+	// lost. A GOOSE message carries the whole data set, so the next
+	// EventMessage after a loss carries the publisher's current state:
+	// with OnlyStateChanges, the first message after a loss is delivered
+	// even when it is a retransmission (NewState false), so that the
+	// application does not keep a state it missed the change of.
+	LostBefore uint64
 }
 
 // SubscriptionConfig selects and validates GOOSE messages.
@@ -222,7 +232,9 @@ type SubscriptionConfig struct {
 	AcceptSimulation bool
 
 	// OnlyStateChanges delivers EventMessage only for new states;
-	// retransmissions still feed supervision.
+	// retransmissions still feed supervision. After the queue dropped
+	// an event of a stream, its next message is delivered all the same
+	// (see Event.LostBefore).
 	OnlyStateChanges bool
 
 	// Handler, when non-nil, is called for every event on a dedicated
@@ -233,8 +245,11 @@ type SubscriptionConfig struct {
 	// called with the next event.
 	Handler func(Event)
 
-	// QueueSize bounds the event queue (default 256). When full, events
-	// are dropped and counted in Supervision.DroppedEvents.
+	// QueueSize bounds the event queue (default 256). The receiving
+	// goroutine never waits for it: when it is full, the event is
+	// dropped, counted in Supervision.DroppedEvents, reported to
+	// Metrics.Event and logged, and the next event of the stream that is
+	// queued carries the number dropped in Event.LostBefore.
 	QueueSize int
 
 	// MaxStreams bounds the streams the subscription supervises; zero
@@ -293,23 +308,25 @@ type SubscriberConfig struct {
 	// subscriber goes on.
 	OnDecodeError func(raw []byte, err error)
 
-	// DecodeErrorQueue, when positive, makes the subscriber call
-	// OnDecodeError on a goroutine of its own instead of the goroutine
-	// that received the frame (Run's): the calls are queued, at most
-	// DecodeErrorQueue of them, and made one at a time in the order of
-	// the frames; one that arrives while the queue is full is dropped and
-	// counted in [Subscriber.DecodeErrorsDropped]. raw is then a copy
-	// that the call owns. The goroutine is started for a queued call and
-	// ends when the queue is empty; Close does not wait for it, so a call
-	// may run after Close returned. A call that calls runtime.Goexit is
-	// counted in [Subscriber.CallbacksRecovered] and the next call runs
-	// on a new goroutine.
+	// DecodeErrorQueue is the number of OnDecodeError calls queued for
+	// the subscriber's goroutine that makes them; zero means
+	// [DefaultDecodeErrorQueue]. OnDecodeError is never called on the
+	// goroutine that received the frame (Run's): the calls are queued
+	// and made one at a time in the order of the frames; one that
+	// arrives while the queue is full is dropped and counted in
+	// [Subscriber.DecodeErrorsDropped]. raw is a copy that the call
+	// owns. The goroutine is started for a queued call and ends when the
+	// queue is empty. Close stops the calls: no call is queued after it,
+	// and it waits for the calls queued before it (bounded as Close is;
+	// called from OnDecodeError it does not wait), so that none runs
+	// after Close returns unless the wait was abandoned (counted in
+	// [Subscriber.DecodeErrorsAbandoned]). A call that calls
+	// runtime.Goexit is counted in [Subscriber.CallbacksRecovered] and
+	// the next call runs on a new goroutine. Negative values are invalid.
 	//
-	// Zero, the default, calls OnDecodeError on the receiving goroutine,
-	// which receives no frame until the call returns: a callback that
-	// blocks stops the reception of every subscription, and one that
-	// calls runtime.Goexit ends that goroutine (Run does not return).
-	// Negative values are invalid.
+	// Before v1.31.0 zero called OnDecodeError on the receiving
+	// goroutine; no value does now. With a positive value, Close did not
+	// wait for the calls.
 	DecodeErrorQueue int
 
 	// Now returns the current time; nil uses [time.Now].
@@ -332,10 +349,15 @@ type Subscriber struct {
 	// return normally.
 	recovered atomic.Uint64
 
-	// decodeErrs queues the OnDecodeError calls with
-	// SubscriberConfig.DecodeErrorQueue; nil without.
+	// decodeErrs queues the OnDecodeError calls.
 	decodeErrs *callq.Queue
 }
+
+// DefaultDecodeErrorQueue is the default of
+// SubscriberConfig.DecodeErrorQueue. Each queued call holds a copy of
+// its frame, so the queue holds at most this many frames of the size the
+// transport delivers (about 96 KiB of 1522-octet frames).
+const DefaultDecodeErrorQueue = 64
 
 // NewSubscriber returns a subscriber reading from t. Call
 // [Subscriber.Run] to start receiving.
@@ -355,11 +377,12 @@ func NewSubscriber(t Transport, cfg SubscriberConfig) (*Subscriber, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.DecodeErrorQueue == 0 {
+		cfg.DecodeErrorQueue = DefaultDecodeErrorQueue
+	}
 	s := &Subscriber{t: t, cfg: cfg, logger: orDiscard(cfg.Logger)}
 	s.metrics = guardMetrics(cfg.Metrics, s.logger, &s.recovered)
-	if cfg.DecodeErrorQueue > 0 && cfg.OnDecodeError != nil {
-		s.decodeErrs = callq.New(cfg.DecodeErrorQueue, nil)
-	}
+	s.decodeErrs = callq.New(cfg.DecodeErrorQueue, nil)
 	return s, nil
 }
 
@@ -476,33 +499,38 @@ func (s *Subscriber) HandleFrameFrom(raw []byte, from netip.AddrPort) {
 // Close closes all subscriptions. The transport is not closed; Run
 // returns when the transport is closed or its context is cancelled.
 // Close may be called from a Handler: see [Subscription.Close].
+//
+// Close waits for the Handlers' goroutines and the OnDecodeError calls
+// at most [DefaultCloseTimeout] in all, as [Subscriber.CloseContext]
+// does with a context of that timeout, and then returns
+// [context.DeadlineExceeded].
 func (s *Subscriber) Close() error {
-	s.mu.Lock()
-	subs := s.subs
-	s.subs = nil
-	s.closed = true
-	s.mu.Unlock()
-	for _, sub := range subs {
-		sub.close()
-	}
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultCloseTimeout)
+	defer cancel()
+	return s.CloseContext(ctx)
 }
 
 // CloseContext is [Subscriber.Close] with a bound on the waits for the
 // Handlers: it closes every subscription as
-// [Subscription.CloseContext] does, waiting for the Handlers' goroutines
-// only until ctx is done, and then returns ctx's error.
+// [Subscription.CloseContext] does, stops the OnDecodeError calls (see
+// [SubscriberConfig.DecodeErrorQueue]), waits for the Handlers'
+// goroutines and the OnDecodeError calls queued only until ctx is done,
+// and then returns ctx's error.
 func (s *Subscriber) CloseContext(ctx context.Context) error {
 	s.mu.Lock()
 	subs := s.subs
 	s.subs = nil
 	s.closed = true
 	s.mu.Unlock()
+	s.decodeErrs.Close()
 	var err error
 	for _, sub := range subs {
 		if e := sub.CloseContext(ctx); e != nil && err == nil {
 			err = e
 		}
+	}
+	if e := s.decodeErrs.Wait(ctx); e != nil && err == nil {
+		err = e
 	}
 	return err
 }
@@ -550,6 +578,9 @@ type stream struct {
 	simSeen  bool
 	lastT    time.Time // T of the last accepted message
 	lastSent Status    // last status reported via EventSupervision
+	// lost counts the events of this stream dropped since the last one
+	// queued; the next queued event announces them (Event.LostBefore).
+	lost uint64
 }
 
 // Events returns the event channel. It is closed by
@@ -621,15 +652,10 @@ func (sub *Subscription) callHandler(ev Event) {
 	sub.cfg.Handler(ev)
 }
 
-// callOnDecodeError calls OnDecodeError, on the receiving goroutine or,
-// with DecodeErrorQueue, through the queue with a copy of raw.
+// callOnDecodeError queues an OnDecodeError call with a copy of raw.
 func (s *Subscriber) callOnDecodeError(raw []byte, err error) {
-	if q := s.decodeErrs; q != nil {
-		owned := slices.Clone(raw)
-		q.Put(func() { s.runOnDecodeError(owned, err) })
-		return
-	}
-	s.runOnDecodeError(raw, err)
+	owned := slices.Clone(raw)
+	s.decodeErrs.Put(func() { s.runOnDecodeError(owned, err) })
 }
 
 // runOnDecodeError makes one OnDecodeError call. A call that does not
@@ -653,14 +679,12 @@ func (s *Subscriber) runOnDecodeError(raw []byte, err error) {
 }
 
 // DecodeErrorsDropped returns the number of OnDecodeError calls dropped
-// because the queue of [SubscriberConfig.DecodeErrorQueue] was full;
-// zero without a queue.
-func (s *Subscriber) DecodeErrorsDropped() uint64 {
-	if q := s.decodeErrs; q != nil {
-		return q.Dropped()
-	}
-	return 0
-}
+// because the queue of [SubscriberConfig.DecodeErrorQueue] was full.
+func (s *Subscriber) DecodeErrorsDropped() uint64 { return s.decodeErrs.Dropped() }
+
+// DecodeErrorsAbandoned returns the number of closes that stopped
+// waiting for the OnDecodeError calls because their bound ended first.
+func (s *Subscriber) DecodeErrorsAbandoned() uint64 { return s.decodeErrs.Abandoned() }
 
 // Close removes the subscription, stops its timers and closes the event
 // channel. With a Handler it returns after the events still queued have
@@ -672,14 +696,23 @@ func (s *Subscriber) DecodeErrorsDropped() uint64 {
 // Close from another goroutine waits for that. Close is safe to call more
 // than once and from multiple goroutines.
 //
-// Close waits for the Handler without a bound: a Handler that does not
-// return keeps Close from returning. [Subscription.CloseContext] bounds
-// the wait.
+// Close waits for the Handler at most [DefaultCloseTimeout], as
+// [Subscription.CloseContext] does with a context of that timeout: a
+// Handler that has not returned by then is abandoned, counted in
+// SubscriptionCounters.CloseAbandoned, and Close returns
+// [context.DeadlineExceeded]. The subscription is closed all the same.
+// Before v1.31.0 Close waited without a bound.
 func (sub *Subscription) Close() error {
-	sub.s.remove(sub)
-	sub.close()
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultCloseTimeout)
+	defer cancel()
+	return sub.CloseContext(ctx)
 }
+
+// DefaultCloseTimeout bounds how long [Subscription.Close] and
+// [Subscriber.Close] wait for a Handler's goroutine to hand on the events
+// still queued and end. A Handler that ignores its subscription being
+// closed is abandoned after it, and counted.
+const DefaultCloseTimeout = 5 * time.Second
 
 // CloseContext is [Subscription.Close] with a bound on the wait for the
 // Handler: it waits for the Handler's goroutine only until ctx is done.
@@ -702,17 +735,6 @@ func (sub *Subscription) CloseContext(ctx context.Context) error {
 		sub.closeAbandoned.Add(1)
 		return ctx.Err()
 	}
-}
-
-func (sub *Subscription) close() {
-	sub.shut()
-	if goid.ID() == sub.handlerID.Load() {
-		// Called from the Handler: its goroutine ends when the Handler
-		// returns. (Without a Handler handlerID is zero, which is no
-		// goroutine's identifier, and there is nothing to wait for.)
-		return
-	}
-	sub.wg.Wait()
 }
 
 // shut closes the subscription without waiting for the Handler.
@@ -814,11 +836,14 @@ func (sub *Subscription) emit(st *stream, ev Event, o *observations) {
 		return
 	}
 	ev.State = st.sup
+	ev.LostBefore = st.lost
 	select {
 	case sub.events <- ev:
+		st.lost = 0
 		o.event(eventObservation{gocbRef: st.sup.Stream.GocbRef, kind: ev.Kind})
 	default:
 		st.sup.DroppedEvents++
+		st.lost++
 		o.event(eventObservation{gocbRef: st.sup.Stream.GocbRef, kind: ev.Kind, dropped: true})
 	}
 }
@@ -981,7 +1006,9 @@ func (sub *Subscription) processLocked(f *Frame, now time.Time, o *observations)
 	for _, k := range extra {
 		sub.emit(st, withKind(base, k), o)
 	}
-	if newState || !sub.cfg.OnlyStateChanges {
+	// After a loss, a retransmission carries the state whose change may
+	// have been lost: it is delivered also with OnlyStateChanges.
+	if newState || !sub.cfg.OnlyStateChanges || st.lost > 0 {
 		ev := withKind(base, EventMessage)
 		ev.NewState = newState
 		sub.emit(st, ev, o)

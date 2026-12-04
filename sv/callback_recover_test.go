@@ -30,8 +30,8 @@ func TestOnASDU_CallbackRecovered(t *testing.T) {
 		t.Fatal(err)
 	}
 	// One frame of two ASDUs (counters 0 and 1), then counter 2.
-	s.HandleFrame(frameWith(t, nil, 0, 1))
-	s.HandleFrame(frameWith(t, nil, 2))
+	handleSync(t, s, frameWith(t, nil, 0, 1))
+	handleSync(t, s, frameWith(t, nil, 2))
 	if len(got) != 2 || got[0] != 0 || got[1] != 2 {
 		t.Errorf("OnASDU received counters %v, want [0 2]", got)
 	}
@@ -68,8 +68,8 @@ func TestMetrics_CallbackRecovered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.HandleFrame(frameWith(t, nil, 0))
-	s.HandleFrame(frameWith(t, nil, 1))
+	handleSync(t, s, frameWith(t, nil, 0))
+	handleSync(t, s, frameWith(t, nil, 1))
 	if delivered != 2 {
 		t.Errorf("%d ASDUs delivered, want 2", delivered)
 	}
@@ -109,8 +109,9 @@ func TestOnDecodeError_CallbackRecovered(t *testing.T) {
 	}
 	bad := frameWith(t, nil, 0)
 	bad[22] = 0xff // the APDU tag, after the 14 octets of addresses and EtherType and the 8 of the header
-	s.HandleFrame(bad)
-	s.HandleFrame(frameWith(t, nil, 0))
+	handleSync(t, s, bad)
+	handleSync(t, s, frameWith(t, nil, 0))
+	waitDecodeErrors(t, s)
 	if got := s.CallbacksRecovered(); got != 1 {
 		t.Errorf("CallbacksRecovered = %d, want 1", got)
 	}

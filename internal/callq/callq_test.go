@@ -3,9 +3,12 @@
 package callq
 
 import (
+	"context"
+	"errors"
 	"runtime"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 // Calls run in order on one goroutine; a call that blocks holds only the
@@ -62,6 +65,62 @@ func TestQueue_Goexit(t *testing.T) {
 		synctest.Wait()
 		if q.Exited() != 2 || !q.Idle() {
 			t.Errorf("Exited = %d, Idle = %v; want 2, true", q.Exited(), q.Idle())
+		}
+	})
+}
+
+// Wait returns once the calls queued have run; within its context only,
+// counted when it ends first. Called from a call it does not wait.
+// After Close, Put discards, uncounted, and the calls already queued run.
+func TestQueue_CloseAndWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := New(4, nil)
+		if err := q.Wait(context.Background()); err != nil {
+			t.Fatalf("Wait on an idle queue = %v", err)
+		}
+		release := make(chan struct{})
+		var got []int
+		fromCall := errors.New("not called")
+		q.Put(func() { fromCall = q.Wait(context.Background()); <-release; got = append(got, 1) })
+		q.Put(func() { got = append(got, 2) })
+		synctest.Wait()
+		if fromCall != nil {
+			t.Errorf("Wait from a call = %v, want nil", fromCall)
+		}
+		q.Close()
+		if q.Put(func() { got = append(got, 3) }) || q.Dropped() != 0 {
+			t.Errorf("Put after Close accepted, or counted (Dropped %d)", q.Dropped())
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := q.Wait(ctx); !errors.Is(err, context.DeadlineExceeded) || q.Abandoned() != 1 {
+			t.Fatalf("Wait with a held call = %v, Abandoned %d; want DeadlineExceeded, 1", err, q.Abandoned())
+		}
+		done := make(chan error, 1)
+		go func() { done <- q.Wait(context.Background()) }()
+		close(release)
+		if err := <-done; err != nil {
+			t.Errorf("Wait = %v", err)
+		}
+		if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+			t.Errorf("calls ran %v, want [1 2]", got)
+		}
+	})
+}
+
+// Wait also returns when the last call ended the goroutine with
+// runtime.Goexit.
+func TestQueue_WaitAfterGoexit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := New(4, nil)
+		hold := make(chan struct{})
+		q.Put(func() { <-hold; runtime.Goexit() })
+		synctest.Wait()
+		done := make(chan error, 1)
+		go func() { done <- q.Wait(context.Background()) }()
+		close(hold)
+		if err := <-done; err != nil || !q.Idle() {
+			t.Errorf("Wait = %v, Idle = %v", err, q.Idle())
 		}
 	})
 }

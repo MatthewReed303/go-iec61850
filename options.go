@@ -18,14 +18,17 @@ type DialOptions struct {
 	// MMS holds the underlying MMS dial options. These are passed
 	// through to [iso.Dial] via [iso.WithClientDialOptions].
 	//
-	// Without MMS.ReportQueue (the default), go-mms calls the report
-	// callbacks of the client ([SubscribeReportOptions.OnOverflow], and
-	// the wait of [OverflowBlock] for a consumer) on its reader
-	// goroutine, which reads no response while they run: one that blocks
-	// holds every request of the client until its context ends. Set
-	// MMS.ReportQueue to have them called on a goroutine of go-mms
-	// through a bounded queue instead; the reports of the control model
-	// are still taken on the reader, in order with the responses.
+	// go-mms calls the report callbacks of the client
+	// ([SubscribeReportOptions.OnOverflow], and the wait of
+	// [OverflowBlock] for a consumer) on its report delivery goroutine,
+	// through the bounded queue of MMS.ReportQueue: one that blocks holds
+	// the reports queued behind it, not the responses to the client's
+	// requests. A report that queue loses is announced to every
+	// subscription ([ReportIndication.ClientLostBefore]). The reports of
+	// the control model are still taken on the reader, in order with the
+	// responses. Before v1.31.0 (go-mms before v1.18.0) the zero value of
+	// MMS.ReportQueue ran the callbacks on the reader, which read no
+	// response while they ran.
 	MMS mms.DialOptions
 
 	// Logger, when non-nil, enables structured logging for IEC 61850

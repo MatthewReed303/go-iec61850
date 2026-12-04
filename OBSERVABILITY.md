@@ -155,9 +155,12 @@ when an association is established, rejected or ends. Embed
 | Snapshot | Counts |
 |----------|--------|
 | `Server.Stats()` | `Connections` served by `ListenAndServe` now, `ConnectionsRefused` beyond `MaxConnections`, `CallbacksRecovered` (server hooks, providers, handlers and metrics that did not return normally), `ReportBufferStageOverflows` (report entries lost because the stage of an application `ReportBuffer` was full, `ServerOptions.ReportBufferStage`; each also sets BufOvfl and is logged at debug level, `iec61850: report buffer stage full, entry lost`; since v1.29.0) |
-| `ReportSubscription.Stats()` | `ReportsDropped` (queue full), `PartialReportsDropped` (segmented reports given up: `MaxSegmentBytes`, `SegmentTimeout`, 65536 segments, interrupted, more than 64 partial reports, segments that do not form one report), `CallbacksRecovered` (`OnOverflow`) |
-| `goose.Subscription.Counters()`, `sv.Subscription.Counters()` | `StreamsRefused` (beyond `MaxStreams`), `CallbacksRecovered` (`Handler`, `OnASDU`) |
+| `ReportSubscription.Stats()` | `ReportsDropped` (queue full; since v1.31.0 also announced on the next report, `ReportIndication.LostBefore`; the losses of go-mms's report queue are announced as `ClientLostBefore` and counted in `Client.MMS().ReportStats()`), `PartialReportsDropped` (segmented reports given up: `MaxSegmentBytes`, `SegmentTimeout`, 65536 segments, interrupted, more than 64 partial reports, segments that do not form one report), `CallbacksRecovered` (`OnOverflow`) |
+| `goose.Subscription.Counters()`, `sv.Subscription.Counters()` | `StreamsRefused` (beyond `MaxStreams`), `CallbacksRecovered` (`Handler`, `OnASDU`), `CloseAbandoned` (closes that stopped waiting for a `Handler` or `OnASDU`; SV since v1.31.0) |
+| `goose.Subscription.Supervision()`, `sv.Subscription.Stats()` | `DroppedEvents` (GOOSE event queue full), `QueueDrops` (SV: `OnASDU` queue or sample channel full; a dropped SV event is reported to `Metrics.Event`); since v1.31.0 each loss is also announced on the next item delivered (`goose.Event.LostBefore`, `sv.Sample.Dropped`, `sv.Event.LostBefore`) |
 | `goose.Subscriber.CallbacksRecovered()`, `sv.Subscriber.CallbacksRecovered()` | `OnDecodeError` and `Metrics` calls that did not return normally |
+| `goose.Subscriber.DecodeErrorsDropped()`, `sv.Subscriber.DecodeErrorsDropped()` | `OnDecodeError` calls dropped because their queue (`DecodeErrorQueue`) was full |
+| `goose.Subscriber.DecodeErrorsAbandoned()`, `sv.Subscriber.DecodeErrorsAbandoned()` | closes that stopped waiting for the `OnDecodeError` calls at their bound (since v1.31.0) |
 | `rsession.Transport.Stats()` | `NotAllowed` (sender outside `AllowedSenders`), `StreamsRefused` (SPDUs that started a new stream while `Config.MaxSenders` replay windows were kept under keys still held; the refusal wraps `ErrLimitExceeded`) and `CallbacksRecovered` (`OnReject`, `Logger`, `KeyProvider`), with the other refusals; `EventsDropped` (refusals and diagnostics not passed to `OnReject` and the `Logger`: the observer's queue was full), `KeyLookupsDropped` (unknown key IDs not looked up: the resolver's queue was full), `KeyLookupsOverShare` (unknown key IDs not looked up: their source held its share of the resolver's queue, `Config.KeyLookupsPerSource`; the refusal of their SPDU, reported to `OnReject` and the `Logger` on the observer goroutine, wraps `ErrUnknownKey` and says so), `CallbacksAbandoned` (calls `Close` did not wait for). A frame is in `Received` before `Recv` can return it, an SPDU in `Sent` before a peer can receive it, a refusal before it is queued for `OnReject` |
 
 ## Application code that does not return normally
@@ -192,12 +195,14 @@ since v1.29.0: `iec61850: OnOverflow callback called runtime.Goexit`,
 `goose: OnDecodeError callback called runtime.Goexit`,
 `sv: OnDecodeError callback called runtime.Goexit`). On an association's goroutine it
 ends that association (go-mms closes it); the controls it held are
-released and `OnDisconnect` is called. An `OnOverflow` on go-mms's
-report queue (`DialOptions.MMS.ReportQueue`) loses the report in hand
-and go-mms delivers the next one; an `OnDecodeError` with
-`DecodeErrorQueue` ends the queue's goroutine and the next call runs on
-a new one; without the queue it ends the goroutine that received the
-frame, which is `Run`'s (`Run` then does not return). On the library's own goroutines
+released and `OnDisconnect` is called. An `OnOverflow` runs on go-mms's
+report delivery goroutine (since v1.31.0 whatever the options): it loses
+the report in hand and go-mms delivers the next one. An `OnDecodeError`
+ends its queue's goroutine and the next call runs on a new one (before
+v1.31.0, without `DecodeErrorQueue`, it ended `Run`'s goroutine). An SV
+`OnASDU` ends the subscription's delivery goroutine (`sv: OnASDU
+callback called runtime.Goexit`, since v1.31.0): a new one delivers the
+next ASDU. On the library's own goroutines
 the work is started again where it can be: the report engine's sender,
 integrity and buffer stage loops, the log integrity loop, the GOOSE and SV subscriber
 event goroutines, the layer-2 demultiplexer's ports are closed (their

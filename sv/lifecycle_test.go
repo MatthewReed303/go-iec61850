@@ -203,8 +203,8 @@ func TestLifecycle_OnASDUCallsPublicMethods(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.HandleFrame(frameWith(t, nil, 1))
-	s.HandleFrame(frameWith(t, nil, 2))
+	handleSync(t, s, frameWith(t, nil, 1))
+	handleSync(t, s, frameWith(t, nil, 2))
 	if len(seen) != 2 || seen[0] != 1 || seen[1] != 2 {
 		t.Fatalf("ASDUs counted when OnASDU ran: %v, want [1 2]", seen)
 	}

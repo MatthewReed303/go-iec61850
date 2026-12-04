@@ -218,11 +218,18 @@ their state and are never replaced. A subscription without filters
 (monitor mode) sees every stream of its network; raise `MaxStreams` for
 a network with more streams than the default.
 
-Events are delivered on a channel (`QueueSize`, default 256; when full,
-events are dropped and counted) or to a `Handler` callback;
-`OnlyStateChanges` suppresses retransmissions. `Subscription.Close` and
-`Subscriber.Close` may be called from the `Handler`: they return without
-waiting for the goroutine they are called on. `Subscriber.Close` closes
+Events are delivered on a channel (`QueueSize`, default 256) or to a
+`Handler` callback on the subscription's goroutine; the receiving
+goroutine never waits for either. A full queue drops the event, counts
+it in `Supervision.DroppedEvents`, and the next event of the stream that
+is queued carries the number in `Event.LostBefore` (since v1.31.0).
+`OnlyStateChanges` suppresses retransmissions, except the first message
+after a loss: it carries the publisher's current state, whose change may
+be what was lost. `Subscription.Close` and `Subscriber.Close` may be
+called from the `Handler`: they return without waiting for the goroutine
+they are called on; from another goroutine they wait for the `Handler`
+at most `DefaultCloseTimeout` (5 s), then count `CloseAbandoned` and
+return `context.DeadlineExceeded`. `Subscriber.Close` closes
 the subscriptions and does not stop `Run`; end `Run` with its context or
 by closing the transport. `HandleFrame` feeds raw
 frames from an external source. Undecodable frames go to

@@ -547,16 +547,16 @@ Each subscription has an in-process Go channel with a configurable capacity (def
 
 | Policy | Behavior | Notes |
 |--------|----------|-------|
-| `OverflowDropNewest` (default) | Incoming report is discarded | SeqNum gaps indicate loss |
-| `OverflowDropOldest` | Oldest buffered report is discarded to make room | Provides fresher data |
-| `OverflowBlock` | Dispatcher blocks until channel has space | Zero application-layer loss; may stall all report delivery |
-| `OverflowCallback` | `OnOverflow` callback is invoked instead of delivery | Custom loss handling |
+| `OverflowDropNewest` (default) | Incoming report is discarded | The next report carries `LostBefore` |
+| `OverflowDropOldest` | Oldest buffered report is discarded to make room | Provides fresher data; the report after the discarded ones carries `LostBefore` |
+| `OverflowBlock` | Dispatcher blocks until channel has space | No loss in the channel; stalls the report delivery of the client, and go-mms's report queue loses reports once full (`ClientLostBefore`) |
+| `OverflowCallback` | `OnOverflow` callback is invoked instead of delivery | Custom loss handling; the next report carries `LostBefore` |
 
-**Important:** The server is unaware of client-side queue overflow. No error is returned to the server; no reconnect occurs. The application is responsible for consuming reports promptly or choosing an appropriate policy.
+**Important:** The server is unaware of client-side queue overflow. No error is returned to the server; no reconnect occurs. The application is responsible for consuming reports promptly or choosing an appropriate policy. Since v1.31.0 no loss in the client is silent: `ReportIndication.LostBefore` (the subscription's channel) and `ClientLostBefore` (go-mms's report queue, 1024 reports by default, in front of every subscription) announce it on the next report; resynchronise as for BufOvfl (API.md, "Report subscription").
 
 ### URCB loss (unbuffered reports)
 
-URCB provides best-effort delivery. Application queue overflow silently discards reports. This is the expected and specified behavior for unbuffered reporting — no gap indicator is sent because the server does not know the client missed a report.
+URCB provides best-effort delivery. Application queue overflow discards reports; the server sends no gap indicator because it does not know the client missed a report. The client announces the loss on the next report (`LostBefore`, `ClientLostBefore`; since v1.31.0).
 
 ### BRCB server-side buffer overflow
 

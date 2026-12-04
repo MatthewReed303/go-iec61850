@@ -1,5 +1,93 @@
 # go-iec61850 Releases
 
+## v1.31.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.30.0
+
+Callback isolation by default (otfabric/engineering ADR-0021, a v1 minor that changes behaviour to remediate a concurrency defect). Application code no longer runs on a goroutine that other work waits for: the client's report callbacks run on go-mms's report delivery goroutine (go-mms v1.18.0), GOOSE and SV `OnDecodeError` and the SV `OnASDU` run behind bounded queues, and `Close` of GOOSE and SV subscriptions and subscribers and of `l2.Demux` is bounded. Every loss of a bounded queue is counted and announced on the next item delivered. No option restores the previous defaults. Same module path; the API additions are compatible (gorelease).
+
+### Breaking
+
+Behaviour changes; no exported identifier is removed or changed.
+
+| Area | v1.30.0 | v1.31.0 | Who notices |
+|---|---|---|---|
+| Client report callbacks (`OnOverflow`, the consumer wait of `OverflowBlock`) | On go-mms's reader unless `DialOptions.MMS.ReportQueue` was set: one that blocked held every response of the client until each request's context ended. | Always on go-mms's report delivery goroutine behind its bounded queue (1024 reports by default). Requests complete while a callback is held; `Close` from `OnOverflow` completes its remote cleanup. | Code that relied on the reader's order of reports and responses (control reports keep it: go-mms's interceptor); code that relied on `OnOverflow` holding the association. |
+| `OverflowBlock` | No loss: the reader waited for the consumer and held every request. | No loss in the subscription's channel, but while it waits go-mms's queue fills and then loses reports, announced as `ClientLostBefore`. Requests are not held. | A consumer that relied on zero loss with a stalled reader. Read the channel promptly or size `DialOptions.MMS.ReportQueue.Length`. |
+| Report loss | Counted (`Stats().ReportsDropped`), not visible on the reports. | Announced on the next report: `ReportIndication.LostBefore` (the subscription's channel) and `ClientLostBefore` (go-mms's queue, told to every subscription of the client). | Code that compares reports or asserts on the fields of `ReportIndication` with `==`. |
+| GOOSE and SV `OnDecodeError` | On the receiving goroutine unless `DecodeErrorQueue` > 0 (and then `Close` did not wait for the calls). | Always through a queue; zero means `DefaultDecodeErrorQueue` (64). A call beyond it is dropped and counted (`DecodeErrorsDropped`). `Subscriber.Close` queues no further call and waits for those queued, so none runs after it returns (unless its 5 s bound ends first, counted in `DecodeErrorsAbandoned`). | Code that expects the call to have run when `HandleFrame` or `Run` returns (close the subscriber first), or that sets `OnDecodeError` on a config after `NewSubscriber`. |
+| SV `OnASDU` | On the receiving goroutine (`Run`'s, or the caller of `HandleFrame`), synchronously. | On a goroutine of the subscription, in order, behind a queue of `ASDUQueue` frames (default `DefaultASDUQueue`, 256). A full queue drops the frame's ASDUs, counts them in `Stats.QueueDrops` and announces them in `Sample.Dropped`. | Code that expects `OnASDU` to have run when `HandleFrame` returns (tests feeding frames), or that shares state between `OnASDU` and `Run`'s caller without a lock. |
+| GOOSE event queue, SV sample and event channels | Drops counted only. | Drops announced: `goose.Event.LostBefore`, `sv.Sample.Dropped`, `sv.Event.LostBefore`. With `OnlyStateChanges`, the first GOOSE message after a loss is delivered even when it is a retransmission. | Code that compares events with `==`; an `OnlyStateChanges` consumer that now sees a retransmission after a loss. |
+| `Close` of GOOSE and SV subscriptions and subscribers; `l2.Demux.Close` | Waited for a `Handler` or a transport without a bound; SV `Close` did not wait for `OnASDU`. | Waits at most `DefaultCloseTimeout` (5 s), then counts `CloseAbandoned` and returns `context.DeadlineExceeded`; the goroutine ends when the callback returns. SV `Close` waits for an `OnASDU` call in progress, except from that call. | Code that treats an error from `Close` as fatal. |
+
+Why: each previous default let one callback, driven by traffic the peer paces, stop work that does not belong to it (KNOWN_LIMITATIONS.md#concurrency, policy 1.8 review IEC-4, IEC-7, IEC-9). No option restores them: a selectable unbounded wait or shared-goroutine callback would keep the defect selectable.
+
+Migration (docs/upgrading.md has the full section):
+
+```go
+// Reports: act on an announced loss.
+for ri := range sub.Reports() {
+    if ri.LostBefore > 0 || ri.ClientLostBefore > 0 || ri.BufOvfl {
+        _ = c.TriggerGI(ctx, ld, rcb) // or resynchronise a BRCB from the last EntryID
+    }
+    apply(ri)
+}
+
+// SV: OnASDU runs on the subscription's goroutine; share state with a lock
+// or a channel, and copy what you keep.
+cfg.OnASDU = func(smp *sv.Sample) {
+    if smp.Lost > 0 || smp.Dropped > 0 {
+        resetWindow()
+    }
+    mu.Lock(); acc.add(smp.ASDU.Sample); mu.Unlock()
+}
+
+// Close: bounded.
+if err := sub.Close(); errors.Is(err, context.DeadlineExceeded) {
+    slog.Warn("a callback did not return", "abandoned", sub.Counters().CloseAbandoned)
+}
+```
+
+Consumers (otfabric; each pins v1.25.2 today, read at their `main`):
+
+- iec61850ctl: its GOOSE and SV `Subscribe` commands write `OnDecodeError` warnings and promise that nothing is written after they return (`TestSubscribeWaitsForReceiver`). They close the subscriber before returning (deferred), and `Subscriber.Close` now waits for the queued calls, so the promise holds; the warnings go through its locked writer, as they did from `Run`'s goroutine. The SV command uses `SampleQueue`, not `OnASDU`. `ReportIndication` literals in its tests are keyed. Bump only.
+- go-mms-trace: decodes GOOSE frames (`goose` package) and uses no subscriber callback. Bump only.
+- iec61850-explorer: `OnOverflow` counts drops (it now runs on go-mms's delivery goroutine; the counter is atomic). Its wire recorder is a go-mms `RawHook`: with go-mms v1.18.0 that runs on the observation goroutine, so the recorder calls `FlushObservations` (via `Client.MMS()`) before it reads a capture (go-mms RELEASE v1.18.0).
+
+The pin of this repository is not moved here: it moves in its own PR after the independent review (ADR-0021 Decision 6).
+
+### Added
+
+- `ReportIndication.LostBefore`, `ReportIndication.ClientLostBefore`.
+- `goose.Event.LostBefore`, `goose.DefaultDecodeErrorQueue`, `goose.DefaultCloseTimeout`, `goose.Subscriber.DecodeErrorsAbandoned`.
+- `sv.SubscriptionConfig.ASDUQueue`, `sv.DefaultASDUQueue`, `sv.Sample.Dropped`, `sv.Event.LostBefore`, `sv.SubscriptionCounters.CloseAbandoned`, `sv.DefaultDecodeErrorQueue`, `sv.DefaultCloseTimeout`, `sv.Subscriber.DecodeErrorsAbandoned`.
+- `l2.DefaultCloseTimeout`.
+
+### Changed
+
+- The defaults in Breaking. A negative `ASDUQueue` is refused (`ErrInvalidConfig`), as a negative `DecodeErrorQueue` already was.
+- The SV `OnASDU` path does not allocate once a subscription's queue buffers have grown to the frame size; its goroutine is started for the first frame and ends after one idle second.
+
+### Dependencies
+
+- go-mms v1.18.0 (was v1.17.0): InformationReports always through its report queue, losses announced (`InformationReport.LostBefore`, `Client.ReportStats`), `ReportWait` bounded, the observation queue on whenever a `RawHook`, `Metrics` or `Logger` is set, `ServeJoinTimeout` 5 s by default.
+
+### Documentation
+
+- API.md ("Report subscription", the GOOSE and SV subscribers, l2), ARCHITECTURE.md (callback table), KNOWN_LIMITATIONS.md#concurrency, OBSERVABILITY.md, TESTING.md (C1–C12 and L11/L12), GOOSE.md, SV.md, INTEROP.md (report backpressure), README.md, docs/upgrading.md; `OverflowPolicy`, `OnOverflow`, `ReportSubscription.Close` and `DialOptions.MMS`; docs/api.
+
+### Testing
+
+Regression tests with the default configuration. Each fails at v1.30.0 (run there with the new constants written as literals): a synctest bubble deadlocks or the request times out.
+
+- C1: `TestReportQueue_BlockedOnOverflow/default` (the request waited for its context at v1.30.0); `TestDefault_BlockedOnDecodeErrorHoldsNoReception` (`goose`, `sv`); `TestDefault_BlockedOnASDUHoldsNoOtherSubscription` (`sv`); `TestSharedReceiver_BlockedSubscriberStallsNoOther` (`sv`: a GOOSE and an SV subscriber on one `l2.Demux`, a held `Handler` and a held `OnASDU`; the other subscriptions get every frame and the demux drops none).
+- C11, C6: `TestDefault_CloseBounded`, `TestDefault_SubscriberCloseBounded` (`goose`), `TestDefault_SVCloseBounded` (`sv`), `TestDefault_DemuxCloseBounded` (`l2`).
+
+New for the new behaviour (they use identifiers that v1.30.0 does not have): C5 `TestReport_LostBeforeAnnounced`, `TestReport_ClientLostBeforeAnnounced` (also: requests complete while the consumer is stalled), `TestEvent_LostBeforeAnnounced` (`goose`, `sv`), `TestEvent_OnlyStateChangesDeliversTheStateAfterALoss` (`goose`), `TestOnASDU_DroppedAnnounced`, `TestSampleQueue_DroppedAnnounced` (`sv`); C4, C11 `TestOnASDU_CloseFromTheCallback`, `TestDefault_CloseStopsOnDecodeError` (`goose`, `sv`; the `drains` subtest also fails at v1.30.0, where the held call held `HandleFrame`); `TestQueue_CloseAndWait`, `TestQueue_WaitAfterGoexit` (`internal/callq`); C10 `TestOnASDU_Goexit`; C12 `TestOnASDU_GoroutineEndsWhenIdle`; `TestASDUQueue_Config`, `TestASDUQueue_PutAfterClose`. Tests that fed SV frames with `HandleFrame` and then read what `OnASDU` recorded now wait for the delivery (`handleSync`).
+
+---
+
 ## v1.30.0
 
 **Date:** 2026-12-04
