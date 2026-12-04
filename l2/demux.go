@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // EtherTypeOf returns the EtherType of an Ethernet frame, looking
@@ -210,23 +211,22 @@ func (d *Demux) Stats() DemuxStats {
 // Close closes the shared transport and every port, and waits for the
 // receive goroutine to stop. It is idempotent.
 //
-// Close waits without a bound: for the transport's Close, and for its
-// Recv to return after it. A Transport whose Recv does not return once it
-// is closed keeps Close from returning; [Demux.CloseContext] bounds the
-// wait.
+// Close waits at most [DefaultCloseTimeout], as [Demux.CloseContext]
+// does with a context of that timeout: for the transport's Close, and
+// for its Recv to return after it. A Transport whose Close or Recv has
+// not returned by then is abandoned, counted in DemuxStats.CloseAbandoned,
+// and Close returns [context.DeadlineExceeded]; the ports are closed when
+// the transport's Recv returns. Before go-iec61850 v1.31.0 Close waited
+// without a bound.
 func (d *Demux) Close() error {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		<-d.done
-		return nil
-	}
-	d.closed = true
-	d.mu.Unlock()
-	err := d.t.Close()
-	<-d.done
-	return err
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultCloseTimeout)
+	defer cancel()
+	return d.CloseContext(ctx)
 }
+
+// DefaultCloseTimeout bounds how long [Demux.Close] waits for the shared
+// transport's Close and Recv.
+const DefaultCloseTimeout = 5 * time.Second
 
 // CloseContext is [Demux.Close] with a bound: it waits for the
 // transport's Close and for the receive goroutine only until ctx is done.

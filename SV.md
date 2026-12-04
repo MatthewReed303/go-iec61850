@@ -190,7 +190,7 @@ sub, err := s.Subscribe(sv.SubscriptionConfig{
     Dst: sv.MAC{0x01, 0x0c, 0xcd, 0x04, 0x00, 0x01}, AppIDs: []uint16{0x4000},
     SvID: "MU01", ConfRev: 1, SmpRate: 80, SmpMod: sv.SmpPerPeriod,
     Layout: sv.LELayout, Timeout: 10 * time.Millisecond,
-    OnASDU: func(smp *sv.Sample) {             // called on the Run goroutine
+    OnASDU: func(smp *sv.Sample) {             // on the subscription's goroutine, in order
         var le sv.LESample
         _ = sv.DecodeLE(smp.ASDU.Sample, &le)
     },
@@ -219,10 +219,20 @@ for ev := range sub.Events() { … }             // gaps, timeouts, …
 - Supervision: `EventStart`, `EventTimeout` (no ASDU within `Timeout`,
   default 100 ms), `EventRestored`, `EventSynch` (`smpSynch` changed),
   `EventConfRev` (when `ConfRev` is not configured).
-- Delivery: `OnASDU` (synchronous, no allocation; `Sample` and its
-  references are valid only during the call) or the `Samples()` channel
-  (`SampleQueue` > 0; full queues drop and count `QueueDrops`). Events go
-  to `Events()` (`EventQueue`, default 256).
+- Delivery: `OnASDU` or the `Samples()` channel (`SampleQueue` > 0).
+  `OnASDU` is called in order, one call at a time, on a goroutine of the
+  subscription behind a queue of `ASDUQueue` received frames (default
+  256, 64 ms at 4000 frames/s), never on `Run`'s goroutine: one that
+  blocks holds neither the reception nor the other subscriptions. Once
+  its buffers have grown to the frame size the path does not allocate;
+  `Sample` and its references are valid only during the call. A full
+  queue or channel drops the samples, counts them in `QueueDrops`, and
+  the next sample of the stream that is delivered carries the number in
+  `Sample.Dropped` (`Sample.Lost` is the gap in `smpCnt`, samples the
+  publisher sent that never arrived). Sampled values are not repeated, so
+  a dropped sample is gone. Events go to `Events()` (`EventQueue`,
+  default 256); a full channel drops and the next event carries
+  `LostBefore`. Before v1.31.0 `OnASDU` ran on `Run`'s goroutine.
 - `Stats()` returns per stream: `Status` (ok, timeout, invalid), frame
   and ASDU counts, `Lost`, `Duplicates`, `OutOfOrder`, `Invalid`,
   `Timeouts`, `QueueDrops`, `Resyncs`, `LastSmpCnt`, `SmpSynch`, `ConfRev`,

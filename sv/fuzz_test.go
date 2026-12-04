@@ -72,6 +72,7 @@ func FuzzSubscriber(f *testing.F) {
 	f.Add(fuzzSeedFrame(f, 1))
 	f.Add(fuzzSeedFrame(f, 4))
 	s, _ := NewSubscriber(nil, SubscriberConfig{AcceptSimulation: true})
+	f.Cleanup(func() { _ = s.Close() })
 	sub, _ := s.Subscribe(SubscriptionConfig{Layout: LELayout, OnASDU: func(smp *Sample) {
 		var le LESample
 		_ = DecodeLE(smp.ASDU.Sample, &le)

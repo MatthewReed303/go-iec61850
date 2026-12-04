@@ -365,7 +365,7 @@ func subscribeSV(ctx context.Context, tr sv.Transport, doc *scl.SCL) error {
     }
     defer func() { _ = s.Close() }()
     cfg := cb.SubscriptionConfig()      // filters and validation from SCL
-    cfg.OnASDU = func(smp *sv.Sample) { // on the receive goroutine, without allocation
+    cfg.OnASDU = func(smp *sv.Sample) { // on the subscription's goroutine, in order
         var le sv.LESample
         if smp.ASDU.SmpCnt == 0 && sv.DecodeLE(smp.ASDU.Sample, &le) == nil {
             fmt.Printf("IA %.1f A, UA %.0f V\n", sv.Amps(le.Current[0].Value), sv.Volts(le.Voltage[0].Value))

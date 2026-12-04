@@ -102,6 +102,7 @@ func TestDecodeErrorQueue_BlockedCallback(t *testing.T) {
 		s.HandleFrame(bad) // dropped
 		bad[0] ^= 0xff     // the receive buffer is reused
 		s.HandleFrame(frameWith(t, nil, 0))
+		synctest.Wait() // OnASDU has run on the subscription's goroutine
 		if delivered.Load() != 1 {
 			t.Errorf("%d ASDUs delivered while OnDecodeError is held, want 1", delivered.Load())
 		}
@@ -146,7 +147,7 @@ func TestDecodeErrorQueue_Goexit(t *testing.T) {
 			}
 		})
 	})
-	t.Run("default", func(t *testing.T) {
+	t.Run("default queue", func(t *testing.T) {
 		s, err := NewSubscriber(nil, SubscriberConfig{
 			OnDecodeError: func([]byte, error) { runtime.Goexit() },
 		})
@@ -154,9 +155,8 @@ func TestDecodeErrorQueue_Goexit(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = s.Close() }()
-		var wg sync.WaitGroup
-		wg.Go(func() { s.HandleFrame(badFrame(t)) })
-		wg.Wait()
+		s.HandleFrame(badFrame(t))
+		waitDecodeErrors(t, s)
 		if n := s.CallbacksRecovered(); n != 1 {
 			t.Errorf("CallbacksRecovered = %d, want 1", n)
 		}

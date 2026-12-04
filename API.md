@@ -576,18 +576,42 @@ normally is logged with its stack at error level and counted in
 `runtime.Goexit` ends the goroutine the callback runs on (see below).
 
 `OnOverflow`, and the wait of `OverflowBlock` for a consumer, run on the
-goroutine that go-mms delivers InformationReports on. By default that is
-go-mms's reader, which reads no response of the association while they
-run: a callback that blocks, or a consumer that stops reading under
-`OverflowBlock`, holds every request of the client until its context
-ends, and a `runtime.Goexit` there ends the association. With
-`DialOptions.MMS.ReportQueue` (go-mms `ReportQueueOptions`), go-mms hands
-the reports to a goroutine of its own through a bounded queue: such a
-callback holds only that goroutine and the reports behind it (dropped by
-the queue's policy), a `Goexit` loses the report in hand and delivery
-goes on, and the reports of the control model (LastApplError,
-CommandTermination) are still taken on the reader in order with the
-responses.
+goroutine that go-mms delivers InformationReports on: go-mms's report
+delivery goroutine, fed by a bounded queue (`DialOptions.MMS.ReportQueue`,
+go-mms `ReportQueueOptions`, 1024 reports by default). A callback that
+blocks, or a consumer that stops reading under `OverflowBlock`, holds
+that goroutine and the reports behind it, never the responses to the
+client's requests; a `Goexit` loses the report in hand and delivery goes
+on. The reports of the control model (LastApplError, CommandTermination)
+are still taken on the reader in order with the responses. Before
+v1.31.0 (go-mms before v1.18.0) the default ran them on go-mms's reader,
+which read no response while they ran.
+
+No report loss is silent. A `ReportIndication` carries:
+
+- `LostBefore`: the reports of this subscription its channel lost right
+  before this one (`OverflowDropNewest`, `OverflowDropOldest`,
+  `OverflowCallback`; also counted in `Stats().ReportsDropped`).
+- `ClientLostBefore`: the reports go-mms's report queue lost since the
+  subscription's previous report. go-mms does not know their control
+  block, so every subscription of the client is told; go-mms counts them
+  in `Client.MMS().ReportStats()`. `OverflowBlock` loses none in its
+  channel, but while it waits go-mms's queue fills and then loses.
+- `BufOvfl`, set by the server when its buffer lost entries.
+
+On any of them, resynchronise: a BRCB from the last EntryID processed
+(disable, write `EntryID`, enable; IEC 61850-7-2 §17.2.2.5), or with a
+general interrogation (`TriggerGI`) when the server refuses the EntryID
+or for a URCB.
+
+```go
+for ri := range sub.Reports() {
+    if ri.LostBefore > 0 || ri.ClientLostBefore > 0 || ri.BufOvfl {
+        resync(ctx, c, ri) // EntryID resync or TriggerGI
+    }
+    apply(ri)
+}
+```
 
 ### ReportSubscription
 
@@ -626,8 +650,13 @@ type ReportIndication struct {
     DataReferences []string
     Values         []*Value
     ReasonCodes    []ReasonCode
+    LostBefore       uint64 // reports of this subscription lost in its channel right before this one
+    ClientLostBefore uint64 // reports go-mms's report queue lost since the previous one
 }
 ```
+
+`DecodeReport` leaves `LostBefore` and `ClientLostBefore` zero; the
+subscription sets them.
 
 ### DecodeReport
 
@@ -1905,9 +1934,12 @@ type SubscriberConfig struct {
     Logger           *slog.Logger
     Metrics          Metrics
     OnDecodeError    func(raw []byte, err error)
-    DecodeErrorQueue int // > 0: OnDecodeError on a goroutine of its own, through a queue
+    DecodeErrorQueue int // OnDecodeError calls queued; 0: DefaultDecodeErrorQueue (64)
     Now              func() time.Time
 }
+
+const DefaultDecodeErrorQueue = 64
+const DefaultCloseTimeout = 5 * time.Second // the bound of Close
 
 type SubscriptionConfig struct {
     Dst              MAC      // zero: any
@@ -1919,8 +1951,8 @@ type SubscriptionConfig struct {
     Members          []mms.TypeSpec
     AcceptSimulation bool
     OnlyStateChanges bool
-    Handler          func(Event) // instead of the channel
-    QueueSize        int         // default 256
+    Handler          func(Event) // instead of the channel, on a goroutine of the subscription
+    QueueSize        int         // default 256; full: dropped, counted, announced in Event.LostBefore
     MaxStreams       int         // streams supervised; 0: DefaultMaxStreams (4096)
 }
 
@@ -1936,14 +1968,15 @@ func NewSubscriber(t Transport, cfg SubscriberConfig) (*Subscriber, error)
 func (s *Subscriber) Subscribe(cfg SubscriptionConfig) (*Subscription, error)
 func (s *Subscriber) Run(ctx context.Context) error
 func (s *Subscriber) HandleFrame(raw []byte)
-func (s *Subscriber) Close() error
+func (s *Subscriber) Close() error // waits for the Handlers at most DefaultCloseTimeout
 func (s *Subscriber) CloseContext(ctx context.Context) error // waits for the Handlers within ctx
 func (s *Subscriber) CallbacksRecovered() uint64 // OnDecodeError and Metrics calls
-func (s *Subscriber) DecodeErrorsDropped() uint64 // with DecodeErrorQueue
+func (s *Subscriber) DecodeErrorsDropped() uint64 // OnDecodeError calls the full queue dropped
+func (s *Subscriber) DecodeErrorsAbandoned() uint64 // closes that stopped waiting for OnDecodeError
 func (sub *Subscription) Events() <-chan Event
 func (sub *Subscription) Supervision() []Supervision
 func (sub *Subscription) Counters() SubscriptionCounters
-func (sub *Subscription) Close() error
+func (sub *Subscription) Close() error // waits for the Handler at most DefaultCloseTimeout
 func (sub *Subscription) CloseContext(ctx context.Context) error // waits for the Handler within ctx
 
 type EventKind int // EventMessage, EventTimeout, EventStNumGap, EventSqNumGap,
@@ -1960,6 +1993,7 @@ type Event struct {
     PrevStNum, PrevSqNum uint32
     State                Supervision
     Err                  error
+    LostBefore           uint64 // events of the stream the full queue dropped right before this one
 }
 
 type StreamKey struct { Src MAC; AppID uint16; GocbRef string }
@@ -2236,7 +2270,7 @@ type SubscriberConfig struct {
     AcceptSimulation    bool
     SupervisionInterval time.Duration // default 10 ms
     OnDecodeError       func(frame []byte, err error)
-    DecodeErrorQueue    int // > 0: OnDecodeError on a goroutine of its own, through a queue
+    DecodeErrorQueue    int // OnDecodeError calls queued; 0: DefaultDecodeErrorQueue (64)
     Now                 func() time.Time
     Logger              *slog.Logger
     Metrics             Metrics
@@ -2253,15 +2287,20 @@ type SubscriptionConfig struct {
     NominalFrequency float64
     SmpCntWrap       int
     Timeout          time.Duration // default 100 ms
-    OnASDU           func(*Sample) // or:
+    OnASDU           func(*Sample) // on a goroutine of the subscription, or:
+    ASDUQueue        int           // frames queued for OnASDU; 0: DefaultASDUQueue (256)
     SampleQueue      int           // Samples() channel
     EventQueue       int           // default 256
     MaxStreams       int           // streams supervised; 0: DefaultMaxStreams (4096)
 }
 const DefaultMaxStreams = 4096
+const DefaultDecodeErrorQueue = 64
+const DefaultASDUQueue = 256
+const DefaultCloseTimeout = 5 * time.Second // the bound of Close
 type SubscriptionCounters struct {
     StreamsRefused     uint64 // ASDUs of a new stream beyond MaxStreams
     CallbacksRecovered uint64 // OnASDU calls that did not return normally
+    CloseAbandoned     uint64 // closes that stopped waiting for OnASDU
 }
 type StreamKey struct { Src MAC; AppID uint16; SvID string }
 type Sample struct {
@@ -2270,7 +2309,8 @@ type Sample struct {
     Frame    *Frame
     Index    int
     ASDU     *ASDU
-    Lost     int
+    Lost     int // samples the publisher sent that were not received (SmpCnt gap)
+    Dropped  int // samples received but dropped by the full queue right before this one
 }
 type EventKind int // EventStart, EventGap, EventDuplicate, EventOutOfOrder, EventTimeout,
                    // EventRestored, EventSynch, EventConfRev, EventInvalid
@@ -2283,6 +2323,7 @@ type Event struct {
     SmpSynch uint8
     ConfRev  uint32
     Err      error
+    LostBefore uint64 // events the full event channel dropped right before this one
 }
 type Status int // StatusOK, StatusTimeout, StatusInvalid
 type Stats struct {
@@ -2303,14 +2344,15 @@ func (s *Subscriber) Subscribe(cfg SubscriptionConfig) (*Subscription, error)
 func (s *Subscriber) Run(ctx context.Context) error
 func (s *Subscriber) HandleFrame(raw []byte)
 func (s *Subscriber) CheckTimeouts()
-func (s *Subscriber) Close() error
+func (s *Subscriber) Close() error // waits for OnASDU at most DefaultCloseTimeout
 func (s *Subscriber) CallbacksRecovered() uint64 // OnDecodeError and Metrics calls
-func (s *Subscriber) DecodeErrorsDropped() uint64 // with DecodeErrorQueue
+func (s *Subscriber) DecodeErrorsDropped() uint64 // OnDecodeError calls the full queue dropped
+func (s *Subscriber) DecodeErrorsAbandoned() uint64 // closes that stopped waiting for OnDecodeError
 func (sub *Subscription) Events() <-chan Event
 func (sub *Subscription) Samples() <-chan Sample
 func (sub *Subscription) Stats() []Stats
 func (sub *Subscription) Counters() SubscriptionCounters
-func (sub *Subscription) Close() error
+func (sub *Subscription) Close() error // waits for OnASDU at most DefaultCloseTimeout
 ```
 
 A subscription supervises at most `MaxStreams` streams; an ASDU of a new
@@ -2321,18 +2363,61 @@ return normally is logged with its stack at error level and counted, and
 the subscriber goes on. The GOOSE subscriber does the same for frames
 and its `Handler`.
 
-By default `OnDecodeError` runs on the goroutine that received the frame
-(`Run`'s), which receives nothing until it returns. With a positive
-`DecodeErrorQueue` (GOOSE and SV), the calls go through a queue of that
-length to one goroutine of the subscriber, in order, each with its own
-copy of the frame; a call beyond the queue is dropped and counted in
-`DecodeErrorsDropped`. The `Metrics` and `Logger` of a subscription are
-called after its lock is released, so they may call `Supervision`,
-`Stats` or `Counters`. `Close` of a GOOSE subscription (and of the
-subscriber) waits for its `Handler` without a bound; `CloseContext`
-waits only until its context ends, returns the context's error and
-counts `CloseAbandoned`. `l2.Demux.CloseContext` does the same for a
-transport whose `Close` or `Recv` does not return.
+No application callback runs on the goroutine that receives the frames
+(`Run`'s), so one that blocks holds neither the reception nor the other
+subscriptions, also of other subscribers sharing a transport through an
+`l2.Demux`:
+
+- `OnDecodeError` (GOOSE and SV) goes through a queue of
+  `DecodeErrorQueue` calls (default 64) to one goroutine of the
+  subscriber, in order, each with its own copy of the frame; a call
+  beyond the queue is dropped and counted in `DecodeErrorsDropped`.
+  `Subscriber.Close` stops the calls: none is queued after it, and it
+  waits for those queued before it (within its bound; counted in
+  `DecodeErrorsAbandoned` when the bound ends first).
+- The GOOSE `Handler` runs on the subscription's goroutine behind its
+  event queue (`QueueSize`). A full queue drops the event, counts it in
+  `Supervision.DroppedEvents`, and the next event of the stream that is
+  queued says how many in `Event.LostBefore`. A GOOSE message carries the
+  whole data set, so the next `EventMessage` restores the publisher's
+  state; with `OnlyStateChanges` the first message after a loss is
+  delivered even when it is a retransmission.
+- The SV `OnASDU` runs on a goroutine of the subscription behind a queue
+  of `ASDUQueue` frames (default 256, 64 ms of a 4000 frames/s stream).
+  A full queue drops the frame's ASDUs, counts them in `Stats.QueueDrops`,
+  and the next sample of the stream that is delivered says how many in
+  `Sample.Dropped` (`Sample.Lost` stays the publisher-side SmpCnt gap).
+  Sampled values are not repeated, so a dropped sample is gone; the
+  application decides whether a gap invalidates what it computes. The
+  goroutine is started for the first frame and ends after one idle
+  second. The `Samples` and `Events` channels drop and announce the same
+  way (`Sample.Dropped`, `Event.LostBefore`).
+
+Before v1.31.0 `OnDecodeError` and `OnASDU` ran on the receiving
+goroutine by default, and a full GOOSE queue only counted its drops.
+
+The `Metrics` and `Logger` of a subscription are called after its lock
+is released, so they may call `Supervision`, `Stats` or `Counters`.
+`Close` of a subscription and of a subscriber (GOOSE and SV) waits for
+the callbacks in progress at most `DefaultCloseTimeout` (5 s), then
+counts `CloseAbandoned` and returns `context.DeadlineExceeded`; called
+from the callback, it does not wait for that call. The GOOSE
+`CloseContext` waits only until its context ends. `l2.Demux.Close` is
+bounded the same way, and `l2.Demux.CloseContext` takes a context, for a
+transport whose `Close` or `Recv` does not return. Before v1.31.0 these
+`Close` methods waited without a bound.
+
+```go
+sub, err := s.Subscribe(sv.SubscriptionConfig{
+    SvID: "MU01",
+    OnASDU: func(smp *sv.Sample) {
+        if smp.Lost > 0 || smp.Dropped > 0 {
+            resetWindow() // samples are missing before this one
+        }
+        add(smp)
+    },
+})
+```
 
 ### SCL binding
 
@@ -2404,6 +2489,7 @@ aliases of these types).
 ```go
 const EtherTypeGOOSE, EtherTypeGSE, EtherTypeSV, EtherTypeVLAN uint16 = 0x88B8, 0x88B9, 0x88BA, 0x8100
 const DefaultDemuxQueue = 4096 // per-EtherType queue of a Demux
+const DefaultCloseTimeout = 5 * time.Second // the bound of Demux.Close
 
 type MAC [6]byte
 var Broadcast MAC
@@ -2441,7 +2527,7 @@ func EtherTypeOf(frame []byte) (uint16, bool)
 func (d *Demux) Port(etherTypes ...uint16) (*DemuxPort, error) // a Transport
 func (d *Demux) Stats() DemuxStats // Received, Unmatched, Overflow, CloseAbandoned
 func (d *Demux) Err() error
-func (d *Demux) Close() error
+func (d *Demux) Close() error // waits for the transport at most DefaultCloseTimeout (5 s)
 func (d *Demux) CloseContext(ctx context.Context) error // waits for the transport within ctx
 
 type Hub struct { /* in-memory segment */ }

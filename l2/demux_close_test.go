@@ -68,3 +68,36 @@ func TestDemux_CloseContext(t *testing.T) {
 		})
 	}
 }
+
+// C11, C6 (default since v1.31.0): Close waits for a transport whose
+// Recv, or whose Close, does not return at most DefaultCloseTimeout,
+// counts it and returns; closing again waits only for what is left.
+func TestDefault_DemuxCloseBounded(t *testing.T) {
+	for _, blockClose := range []bool{false, true} {
+		name := "Recv"
+		if blockClose {
+			name = "Close"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tr := &stuckTransport{release: make(chan struct{}), blockClose: blockClose}
+				d := NewDemux(tr, 1)
+				start := time.Now()
+				if err := d.Close(); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("Close = %v, want DeadlineExceeded", err)
+				}
+				if el := time.Since(start); el != DefaultCloseTimeout {
+					t.Errorf("Close took %v, want %v", el, DefaultCloseTimeout)
+				}
+				if n := d.Stats().CloseAbandoned; n != 1 {
+					t.Errorf("CloseAbandoned = %d, want 1", n)
+				}
+				close(tr.release)
+				synctest.Wait()
+				if err := d.Close(); err != nil {
+					t.Errorf("Close after the transport returned = %v", err)
+				}
+			})
+		})
+	}
+}

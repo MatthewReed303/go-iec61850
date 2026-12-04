@@ -126,8 +126,9 @@ func run(ctx context.Context, tr sv.Transport, cb *sv.ControlBlock, every time.D
 	var acc rms
 	cfg := cb.SubscriptionConfig() // filters and validation from SCL
 	if le {
-		// OnASDU runs on the receive goroutine for every ASDU; the
-		// sample is only valid during the call, so decode it here.
+		// OnASDU runs on the subscription's goroutine for every ASDU,
+		// not on the one that prints (acc has a lock); the sample is
+		// only valid during the call, so decode it here.
 		cfg.OnASDU = func(smp *sv.Sample) {
 			var s sv.LESample
 			if sv.DecodeLE(smp.ASDU.Sample, &s) == nil {

@@ -44,7 +44,7 @@ func TestMaxStreams_Boundaries(t *testing.T) {
 					t.Fatal(err)
 				}
 				for i := range n {
-					s.HandleFrame(streamRaw(t, i, 0))
+					handleSync(t, s, streamRaw(t, i, 0))
 				}
 				want := min(n, c.limit)
 				if got := len(sub.Stats()); got != want {
@@ -83,13 +83,13 @@ func TestMaxStreams_KnownStreamsKeepReceiving(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.HandleFrame(streamRaw(t, 0, 0))
-	s.HandleFrame(streamRaw(t, 1, 0))
+	handleSync(t, s, streamRaw(t, 0, 0))
+	handleSync(t, s, streamRaw(t, 1, 0))
 	for i := 2; i < 12; i++ {
-		s.HandleFrame(streamRaw(t, i, 0))
+		handleSync(t, s, streamRaw(t, i, 0))
 	}
-	s.HandleFrame(streamRaw(t, 0, 1))
-	s.HandleFrame(streamRaw(t, 1, 1))
+	handleSync(t, s, streamRaw(t, 0, 1))
+	handleSync(t, s, streamRaw(t, 1, 1))
 
 	if delivered != [2]int{2, 2} {
 		t.Errorf("ASDUs delivered per stream %v, want [2 2]", delivered)
@@ -124,7 +124,7 @@ func TestMaxStreams_NewStreamAtLimitAllocatesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 3 {
-		s.HandleFrame(streamRaw(t, i, 0))
+		handleSync(t, s, streamRaw(t, i, 0))
 	}
 	frames := make([][]byte, 1001) // AllocsPerRun calls once more than its count: every call is a new stream
 	for i := range frames {
@@ -132,7 +132,7 @@ func TestMaxStreams_NewStreamAtLimitAllocatesNothing(t *testing.T) {
 	}
 	k := 0
 	allocs := testing.AllocsPerRun(1000, func() {
-		s.HandleFrame(frames[k])
+		handleSync(t, s, frames[k])
 		k++
 	})
 	if allocs != 0 {

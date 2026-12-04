@@ -52,7 +52,7 @@ func FuzzSubscriberHandleFrame(f *testing.F) {
 			if len(fr) >= 12 {
 				fr[10], fr[11] = 0xa5, byte(i) // a source address per copy
 			}
-			s.HandleFrame(fr)
+			handleSync(t, s, fr)
 		}
 		stats := sub.Stats()
 		refused := sub.Counters().StreamsRefused

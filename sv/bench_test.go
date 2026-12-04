@@ -117,13 +117,16 @@ func TestSubscriberZeroAlloc(t *testing.T) {
 		frames[i], _ = Encode(f)
 	}
 	s, _ := NewSubscriber(nil, SubscriberConfig{})
+	defer func() { _ = s.Close() }()
 	_, _ = s.Subscribe(SubscriptionConfig{Layout: LELayout, SmpCntWrap: 50, OnASDU: func(*Sample) {}})
 	i := 1
-	s.HandleFrame(frames[0])
-	s.HandleFrame(frames[1])
+	handleSync(t, s, frames[0])
+	handleSync(t, s, frames[1])
+	// OnASDU keeps up (each frame is delivered before the next one
+	// arrives): the queue reuses one slot, whose buffers have grown.
 	allocs := testing.AllocsPerRun(1000, func() {
 		i++
-		s.HandleFrame(frames[i%100])
+		handleSync(t, s, frames[i%100])
 	})
 	if allocs != 0 {
 		t.Errorf("HandleFrame allocates %.1f per frame", allocs)
