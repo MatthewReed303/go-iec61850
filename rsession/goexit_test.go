@@ -14,8 +14,8 @@ import (
 	"github.com/otfabric/go-iec61850/rsession"
 )
 
-// An OnReject that calls runtime.Goexit ends the receive goroutine: it
-// is counted, and a new one receives the next datagram.
+// An OnReject that calls runtime.Goexit ends the observer goroutine: it
+// is counted, a new observer goes on, and the transport keeps receiving.
 func TestGoexit_OnRejectReceivesOn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

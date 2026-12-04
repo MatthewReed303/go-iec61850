@@ -1,5 +1,46 @@
 # go-iec61850 Releases
 
+## v1.26.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.25.3
+
+The `rsession` receive goroutine runs no application code (policy 1.8, CONC-R01, CONC-R02; otfabric/engineering `audit/reviews/policy-1.8/go-iec61850.md`, IEC-9): `OnReject`, the `Logger` and a `KeyProvider` other than `KeyRing` run on their own goroutines through bounded queues, so a blocking key lookup or logger does not hold R-GOOSE and R-SV streams that verify. New `Config.KeyRefresh` and `Stats` counters (minor). Still on go-mms v1.14.0.
+
+This release closes IEC-9 for `rsession`. The layer-2 GOOSE and SV `OnDecodeError` on `Run` are not part of it. IEC-1 and IEC-3 to IEC-8, IEC-10 and IEC-11 are not part of it.
+
+### Fixed
+
+- **`rsession`: application code no longer runs on the receive goroutine (IEC-9).** `Config.OnReject`, the debug log of each refusal through `Config.Logger`, and `KeyProvider.LookupKey` ran on the goroutine that receives every datagram, so a lookup that waited for a key server, or a log handler that blocked, held every R-GOOSE and R-SV stream of the transport. The receive goroutine now verifies with keys the transport holds: a `KeyRing` directly (library code), another provider through a cache that a resolver goroutine fills, one key ID at a time, and that a refresher goroutine renews every `Config.KeyRefresh` (default 1 s). An SPDU under a key ID the transport does not hold is refused as `ErrUnknownKey` while the ID is looked up; the next SPDUs under it verify once the provider holds it. Authentication and the replay window are unchanged, and nothing is accepted without a key the provider holds: a key the provider no longer holds is refused from the next refresh on, and one it has not confirmed for three refresh periods is refused too. Refusals and receive errors go to `OnReject` and the `Logger` on an observer goroutine, in order, through a bounded queue.
+
+### Added
+
+- `rsession.Config.KeyRefresh` and `rsession.DefaultKeyRefresh`.
+- `rsession.Stats.KeyLookupsDropped` (unknown key IDs not looked up because the resolver's queue of 16 was full), `EventsDropped` (refusals and diagnostics not passed to `OnReject` and the `Logger` because the observer's queue of 256 was full; they are counted all the same) and `CallbacksAbandoned` (calls of `OnReject`, the `Logger` or the `KeyProvider` that `Close` did not wait for).
+
+### Changed
+
+- `OnReject` and the `Logger` are called on an observer goroutine after the refusal was counted, not on the receive goroutine before the next datagram is read. Refusals still queued at `Close` are not reported.
+- With a `KeyProvider` other than `KeyRing`, the first SPDU under a key ID the transport does not hold is refused (`Stats.UnknownKey`), and a key the provider removes is refused within `KeyRefresh` instead of at once. `LookupKey` is called once per new key ID and every `KeyRefresh` per held key instead of once per SPDU. A `KeyRing` behaves as before.
+- `Transport.Close` does not wait for a running `OnReject`, `Logger` or `KeyProvider` call, also from another goroutine: the call is counted in `Stats.CallbacksAbandoned` and its goroutine ends when it returns, without calling application code again. The goroutine-identity check of the receive goroutine is gone.
+
+### Documentation
+
+- `rsession.Config.Keys`, `OnReject`, `Logger`, `KeyProvider` and `Transport.Close`; GOOSE.md, OBSERVABILITY.md, SECURITY.md; TESTING.md rows L10 and L11.
+
+### Testing
+
+Policy 1.8 regression tests (otfabric/engineering `standards/concurrency.md` rows), with gates and no sleeps:
+
+- C1, C11: `TestReceive_BlockingKeyLookupHoldsNoStream` (a `KeyProvider` that blocks on an unknown key ID: the authenticated stream keeps flowing with its replay and authentication checks, further unknown IDs are queued or dropped and counted, `Close` abandons the lookup, whose goroutine then ends), `TestReceive_BlockingObserverHoldsNoStream` (a blocking debug `Logger` and a blocking `OnReject`).
+- `TestReceive_KeyRefresh` (a removed key is refused after a refresh; a key the provider stops confirming expires: fail closed).
+- C4: `TestReceive_CloseFromKeyProvider`; `TestClose_FromOnReject`.
+- C10: `TestReceive_KeyProviderGoexit`; `TestGoexit_OnRejectReceivesOn`.
+- C12: `TestReceive_KeyCacheAllocs`. `TestKeyCache_Bounds`.
+- `TestHandle_SameSPDUFromSeveralSenders`, `TestOnReject_CallbackRecovered` and `TestKeyProvider_CallbackRecovered` wait for the observer and the resolver.
+
+---
+
 ## v1.25.3
 
 **Date:** 2026-12-04

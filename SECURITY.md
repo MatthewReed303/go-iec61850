@@ -144,7 +144,7 @@ IEC 61850 and the server allow.
 | `ServerOptions.MMS.Authorize` (go-mms `Authorizer`) | every confirmed MMS request, before `Authorize` | the MMS request | as go-mms refuses |
 | `ControlHandler` callbacks | per control service, after `Authorize` | the command and the device | the LastApplError the callback's `*ControlError` names |
 | `SettingGroupHandler` callbacks | per SelectActiveSG, SelectEditSG, ConfirmEditSGValues, after `Authorize` | the logical device and the group | a DataAccessError for the write (object-access-denied for a callback that does not return normally) |
-| `rsession` `KeyProvider` | per R-GOOSE/R-SV SPDU | the key ID | the SPDU is dropped and `OnReject` called |
+| `rsession` `KeyProvider` | per R-GOOSE/R-SV key ID the transport does not hold, on a resolver goroutine, and again every `KeyRefresh` for the keys it holds (a `KeyRing` per SPDU) | the key ID | SPDUs under that key are refused and reported to `OnReject` |
 
 A decision that panics refuses; one that calls `runtime.Goexit` refuses
 and ends the association. A decision that allows after the association

@@ -124,8 +124,13 @@ func (k *Key) mac(data []byte) []byte {
 }
 
 // KeyProvider supplies the keys of a [Transport]. Implementations must
-// be safe for concurrent use; they are called for every SPDU sent and
-// received, so they should not block.
+// be safe for concurrent use. CurrentKey is called for every SPDU sent,
+// on the goroutine of [Transport.Send]. LookupKey is called on the
+// transport's own goroutines, never on its receive goroutine: for a key
+// ID the transport does not hold yet, and again for the keys it holds
+// every [Config].KeyRefresh (see [Config].Keys); it may do I/O, such as
+// asking a key server, but a lookup that blocks holds the lookups after
+// it. [Verify] calls LookupKey on its caller's goroutine.
 //
 // An application with its own key distribution (for example IEC 62351-9
 // GDOI) implements KeyProvider over it; [KeyRing] is a static provider.
