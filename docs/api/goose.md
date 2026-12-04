@@ -826,11 +826,20 @@ DecodePDU strictly decodes a goosePdu APDU (starting at the \[APPLICATION 1] tag
 ```go
 type Publisher struct {
 
+	// the logger, derived on first use
+
 	// TimeQuality of tChange
 
 	// a first state has been sent
 
+	// a frame buffer free for reuse
+
 	// non-nil for FixedOffs
+	// frames built; the next frame's ticket
+
+	// The frames are sent in the order of their tickets: turn is the
+	// ticket whose frame is sent next. sendMu guards turn only; no other
+	// lock is held while a frame is sent.
 
 }
 ```
@@ -838,6 +847,10 @@ type Publisher struct {
 Publisher sends one GOOSE control block's messages: a new state (stNum+1, sqNum 0) on every [Publisher.Publish](#func-publisher-publish) followed by retransmissions at MinTime, 2\*MinTime, 4\*MinTime ... up to the MaxTime heartbeat (IEC 61850-8-1 Annex C).
 
 A Publisher is safe for concurrent use. Publish sends synchronously for minimum latency; [Publisher.Run](#func-publisher-run) drives retransmissions.
+
+The Transport, the Metrics and the Logger are called without any lock of the publisher held: a frame is built under the publisher's lock and sent after it is released, so [Publisher.State](#func-publisher-state), [Publisher.Config](#func-publisher-config) and the state changes of other goroutines do not wait for a slow transport or hook. The frames reach the transport one at a time, in the order of their states and sequence numbers, and the Metrics and Logger calls of a frame come before the next frame is sent. The Logger's WithAttrs runs on first use, not in [NewPublisher](#func-newpublisher).
+
+Now and Clock are called under the publisher's lock, Clock when a new state is built: a slow Clock delays this publisher only, its State, Config, Publish and SetEnabled calls and, in the server's GOOSE engine, the Server.SetValue or MMS write that publishes to its GoCB, as a slow Transport does.
 
 #### func NewPublisher
 
@@ -884,10 +897,10 @@ Run drives retransmissions until ctx is done or the publisher is closed; it then
 #### func (Publisher) SetEnabled
 
 ```go
-func (p *Publisher) SetEnabled(enabled bool) error
+func (p *Publisher) SetEnabled(enabled bool) (err error)
 ```
 
-SetEnabled starts or stops transmission (GoEna). Re-enabling sends the current values as a new state with stNum 1: enabling GoEna restarts StNum at 1 (IEC 61850-7-2 18.2.3.6).
+SetEnabled starts or stops transmission (GoEna). Re-enabling sends the current values as a new state with stNum 1: enabling GoEna restarts StNum at 1 (IEC 61850-7-2 18.2.3.6). Disabling returns after the frames built before it have been sent: no frame follows it.
 
 #### func (Publisher) SetFlags
 

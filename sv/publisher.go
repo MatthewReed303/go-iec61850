@@ -168,10 +168,10 @@ type PublisherState struct {
 type Publisher struct {
 	t       Transport
 	cfg     PublisherConfig
-	period  float64 // ns per sample
-	wrap    uint64  // smpCnt modulus, 1..65536
-	noASDU  uint64  // samples per frame, 1..65535 (cfg.NoASDU)
-	logger  *slog.Logger
+	period  float64    // ns per sample
+	wrap    uint64     // smpCnt modulus, 1..65536
+	noASDU  uint64     // samples per frame, 1..65535 (cfg.NoASDU)
+	logs    lazyLogger // the logger, derived on first use
 	metrics Metrics
 
 	mu       sync.Mutex
@@ -273,23 +273,24 @@ func NewPublisher(t Transport, cfg PublisherConfig) (*Publisher, error) {
 	if len(cfg.Layout) > 0 && len(sample) != cfg.Layout.Size() {
 		return nil, configErr("Sample", "%d octets, layout needs %d", len(sample), cfg.Layout.Size())
 	}
-	logger := orDiscard(cfg.Logger).With("svID", cfg.SvID)
+
 	p := &Publisher{
 		t: t, cfg: cfg, period: 1e9 / rate, wrap: uint64(wrap), noASDU: uint64(noASDU),
-		logger:  logger,
-		metrics: guardMetrics(cfg.Metrics, logger, nil),
-		sample:  sample, enabled: !cfg.Disabled, smpSynch: cfg.SmpSynch, sim: cfg.Simulation,
+		logs:   lazyLogger{base: cfg.Logger, args: []any{"svID", cfg.SvID}},
+		sample: sample, enabled: !cfg.Disabled, smpSynch: cfg.SmpSynch, sim: cfg.Simulation,
 		wake: make(chan struct{}, 1), closed: make(chan struct{}),
 	}
+	p.metrics = guardMetricsLog(cfg.Metrics, p.log, nil)
 	p.asdus = make([]ASDU, cfg.NoASDU)
 	p.offs = make([]int, cfg.NoASDU+1)
 	p.buf = make([]byte, 0, MaxPayload+32)
-	// Check that a frame fits before Run (a Source is not called here).
+	// Check that a frame fits before Run. Neither the Source nor the
+	// Clock is called here: a refrTm has the same size whatever its value.
 	p.cur = append(p.cur[:0], sample...)
-	src := p.cfg.Source
-	p.cfg.Source = nil
+	src, clock := p.cfg.Source, p.cfg.Clock
+	p.cfg.Source, p.cfg.Clock = nil, nil
 	_, err := p.encodeAt(nil, 0, time.Unix(0, 0), 0, cfg.SmpSynch, cfg.Simulation)
-	p.cfg.Source = src
+	p.cfg.Source, p.cfg.Clock = src, clock
 	if err != nil {
 		return nil, err
 	}
@@ -370,7 +371,7 @@ func ReservedSmpSynch(s uint8) bool { return s == 3 || s == 4 || s == 255 }
 // state is left unchanged.
 func (p *Publisher) SetSmpSynch(s uint8) {
 	if ReservedSmpSynch(s) {
-		p.logger.Warn("sv: reserved smpSynch value ignored (9-2 Table 14)", "smpSynch", s)
+		p.log().Warn("sv: reserved smpSynch value ignored (9-2 Table 14)", "smpSynch", s)
 		return
 	}
 	p.mu.Lock()
@@ -492,7 +493,7 @@ func (p *Publisher) Run(ctx context.Context) error {
 				p.nextCnt = nextSmpCnt(uint64(p.nextCnt)+skip, p.wrap)
 				p.mu.Unlock()
 				k += skip
-				p.logger.Warn("sv: publisher behind schedule, samples skipped", "skipped", skip)
+				p.log().Warn("sv: publisher behind schedule, samples skipped", "skipped", skip)
 			}
 		}
 	}
@@ -538,13 +539,13 @@ func (p *Publisher) sendFrame(t0 time.Time, k uint64) error {
 	if err != nil {
 		p.sendErrs.Add(1)
 		p.metrics.SendError(p.cfg.SvID, err)
-		p.logger.Warn("sv: encode failed", "error", err)
+		p.log().Warn("sv: encode failed", "error", err)
 		return err
 	}
 	if err := p.t.Send(p.buf); err != nil {
 		p.sendErrs.Add(1)
 		p.metrics.SendError(p.cfg.SvID, err)
-		p.logger.Debug("sv: send failed", "error", err)
+		p.log().Debug("sv: send failed", "error", err)
 		return err
 	}
 	p.frames.Add(1)
@@ -606,3 +607,9 @@ func (p *Publisher) encodeAt(dst []byte, cnt uint16, t0 time.Time, k uint64, syn
 	}
 	return AppendFrame(dst, &f)
 }
+
+// log returns the publisher's logger. It is derived from Config.Logger on
+// first use, never in NewPublisher: Logger.With runs the Handler's
+// WithAttrs, which is application code, and an engine creates
+// publishers under its control block lock.
+func (p *Publisher) log() *slog.Logger { return p.logs.get() }

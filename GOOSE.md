@@ -149,6 +149,14 @@ err = pub.Publish(values)   // state change: stNum+1, sqNum 0, schedule restarts
   `Publish` sends synchronously and returns the transport error; `Run`
   returns when its context ends; `Close` stops it. `State()` reports
   stNum, sqNum, t, the current interval and the frames sent.
+- **Application code outside the lock.** The `Transport`, the `Metrics`
+  and the `Logger` are called with no lock of the publisher held: a frame
+  is built under the lock and sent after it is released, so `State`,
+  `Config` and the state changes of other goroutines do not wait for a
+  slow transport or hook. The frames reach the transport one at a time in
+  the order of their (stNum, sqNum), each frame's `Metrics` and `Logger`
+  calls before the next frame; `SetEnabled(false)` returns after the
+  frames built before it have been sent.
 
 ## Subscriber
 
@@ -424,6 +432,14 @@ srv.SetValue(ctx, "LD0/GGIO1$ST$Ind1$stVal", mms.NewBoolean(true)) // -> new GOO
   7-2 Table 42 although 8-1 Table 73 maps them read-only (PIXIT choice).
 - `GOOSEEngine.ControlBlocks()`, `Publisher(ref)`, `SetEnabled(ref, on)`
   and `Stop()`; `Server.Close` stops the engine.
+- The engine holds no lock of its own or of a GoCB while the `Transport`,
+  the `Metrics` or the `Logger` runs. A slow transport or hook delays the
+  frames of the GoCB it is sending for and the `Server.SetValue` or write
+  that published them, not another GoCB, another data attribute or
+  another association. A GoEna write reads the transport's `HardwareAddr`
+  before it takes the GoCB's lock. The `ServerOptions.Clock` that stamps a
+  new state runs under the publisher's lock, with the same reach as the
+  `Transport`.
 - The server's MMS domain is the logical device's IEC 61850-8-1 name, and
   so is the gocbRef it publishes (`IED1LD0/LLN0$GO$gcb1`): LDevice@ldName
   when the SCL has one, else the IED name followed by the instance. Before

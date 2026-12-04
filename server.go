@@ -528,6 +528,12 @@ func (s *Server) ValueStore() *servermodel.ValueStore {
 // server and have them trigger reports automatically.
 func (s *Server) SetValue(ctx context.Context, storeKey string, val *mms.Value) {
 	s.store.Set(storeKey, val)
+	s.notifyValueChanged(ctx, storeKey)
+}
+
+// notifyValueChanged notifies the report, journal, GOOSE and SV engines
+// of a change of the value under storeKey in the store.
+func (s *Server) notifyValueChanged(ctx context.Context, storeKey string) {
 	if s.reportEngine != nil {
 		s.reportEngine.NotifyValueChanged(ctx, storeKey)
 	}

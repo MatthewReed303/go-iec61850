@@ -219,10 +219,26 @@ type PublisherState struct {
 //
 // A Publisher is safe for concurrent use. Publish sends synchronously
 // for minimum latency; [Publisher.Run] drives retransmissions.
+//
+// The Transport, the Metrics and the Logger are called without any lock
+// of the publisher held: a frame is built under the publisher's lock and
+// sent after it is released, so [Publisher.State], [Publisher.Config]
+// and the state changes of other goroutines do not wait for a slow
+// transport or hook. The frames reach the transport one at a time, in the
+// order of their states and sequence numbers, and the Metrics and Logger
+// calls of a frame come before the next frame is sent. The Logger's
+// WithAttrs runs on first use, not in [NewPublisher].
+//
+// Now and Clock are called under the publisher's lock, Clock when a new
+// state is built: a slow Clock delays this publisher only, its State,
+// Config, Publish and SetEnabled calls and, in the server's GOOSE engine,
+// the Server.SetValue or MMS write that publishes to its GoCB, as a slow
+// Transport does.
 type Publisher struct {
 	t       Transport
-	logger  *slog.Logger
+	logs    lazyLogger // the logger, derived on first use
 	metrics Metrics
+	gocbRef string
 
 	mu       sync.Mutex
 	cfg      PublisherConfig
@@ -236,9 +252,17 @@ type Publisher struct {
 	enabled  bool
 	started  bool // a first state has been sent
 	sent     uint64
-	buf      []byte
+	spare    []byte // a frame buffer free for reuse
 	frame    Frame
 	fx       *fixedLength // non-nil for FixedOffs
+	tickets  uint64       // frames built; the next frame's ticket
+
+	// The frames are sent in the order of their tickets: turn is the
+	// ticket whose frame is sent next. sendMu guards turn only; no other
+	// lock is held while a frame is sent.
+	sendMu   sync.Mutex
+	sendCond sync.Cond
+	turn     uint64
 
 	wake      chan struct{}
 	closed    chan struct{}
@@ -257,17 +281,19 @@ func NewPublisher(t Transport, cfg PublisherConfig) (*Publisher, error) {
 	if cfg.Src.IsZero() {
 		cfg.Src = t.HardwareAddr()
 	}
-	logger := orDiscard(cfg.Logger).With("gocbRef", cfg.GocbRef)
+
 	p := &Publisher{
 		t:       t,
-		logger:  logger,
-		metrics: guardMetrics(cfg.Metrics, logger, nil),
+		logs:    lazyLogger{base: cfg.Logger, args: []any{"gocbRef", cfg.GocbRef}},
+		gocbRef: cfg.GocbRef,
 		cfg:     cfg,
 		stNum:   cfg.InitialStNum - 1,
 		enabled: true,
 		wake:    make(chan struct{}, 1),
 		closed:  make(chan struct{}),
 	}
+	p.metrics = guardMetricsLog(cfg.Metrics, p.log, nil)
+	p.sendCond.L = &p.sendMu
 	if cfg.FixedOffs {
 		p.fx = &fixedLength{types: cfg.MemberTypes}
 	}
@@ -308,21 +334,25 @@ func (p *Publisher) Publish(values []*mms.Value) error {
 	if err := p.checkOpen(); err != nil {
 		return err
 	}
-	vals := cloneValues(values)
+	return p.send(p.publish(cloneValues(values)))
+}
+
+// publish makes vals the new state under the lock and returns its frame.
+func (p *Publisher) publish(vals []*mms.Value) (outFrame, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.values != nil {
 		if len(vals) != len(p.values) {
-			return errValue("got %d values, dataset has %d members", len(vals), len(p.values))
+			return outFrame{}, errValue("got %d values, dataset has %d members", len(vals), len(p.values))
 		}
 		for i := range vals {
 			if !SameShape(vals[i], p.values[i]) {
-				return &EncodeError{Field: "values", Index: i, Err: errValue("type differs from dataset member")}
+				return outFrame{}, &EncodeError{Field: "values", Index: i, Err: errValue("type differs from dataset member")}
 			}
 		}
 	}
 	if _, err := p.fx.encodeAllData(vals); err != nil {
-		return err
+		return outFrame{}, err
 	}
 	p.values = vals
 	return p.newStateLocked()
@@ -334,41 +364,63 @@ func (p *Publisher) SetFlags(test, simulation, ndsCom bool) error {
 	if err := p.checkOpen(); err != nil {
 		return err
 	}
+	return p.send(p.setFlags(test, simulation, ndsCom))
+}
+
+func (p *Publisher) setFlags(test, simulation, ndsCom bool) (outFrame, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cfg.Test == test && p.cfg.Simulation == simulation && p.cfg.NdsCom == ndsCom {
-		return nil
+		return outFrame{}, nil
 	}
 	p.cfg.Test, p.cfg.Simulation, p.cfg.NdsCom = test, simulation, ndsCom
 	if !p.started {
-		return nil
+		return outFrame{}, nil
 	}
 	return p.newStateLocked()
 }
 
 // SetEnabled starts or stops transmission (GoEna). Re-enabling sends
 // the current values as a new state with stNum 1: enabling GoEna
-// restarts StNum at 1 (IEC 61850-7-2 18.2.3.6).
-func (p *Publisher) SetEnabled(enabled bool) error {
+// restarts StNum at 1 (IEC 61850-7-2 18.2.3.6). Disabling returns after
+// the frames built before it have been sent: no frame follows it.
+func (p *Publisher) SetEnabled(enabled bool) (err error) {
 	if err := p.checkOpen(); err != nil {
 		return err
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.enabled == enabled {
+	changed, built, f, ferr := p.setEnabled(enabled)
+	if !changed {
 		return nil
 	}
-	p.enabled = enabled
-	p.logger.Info("goose: publisher enabled changed", "enabled", enabled)
-	if enabled && p.values != nil {
-		p.stNum = 0 // newStateLocked makes it 1 (7-2 18.2.3.6)
-		return p.newStateLocked()
-	}
-	p.signal()
+	p.waitSent(built)
+	// Deferred: the frame keeps its turn even if the Logger does not
+	// return normally.
+	defer func() { err = p.send(f, ferr) }()
+	p.log().Info("goose: publisher enabled changed", "enabled", enabled)
 	return nil
 }
 
-func (p *Publisher) newStateLocked() error {
+// setEnabled changes enabled under the lock. It returns whether it
+// changed, the number of frames built before the change and the frame
+// of the new state, if any.
+func (p *Publisher) setEnabled(enabled bool) (changed bool, built uint64, f outFrame, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.enabled == enabled {
+		return false, 0, outFrame{}, nil
+	}
+	p.enabled = enabled
+	built = p.tickets
+	if enabled && p.values != nil {
+		p.stNum = 0 // newStateLocked makes it 1 (7-2 18.2.3.6)
+		f, err = p.newStateLocked()
+		return true, built, f, err
+	}
+	p.signal()
+	return true, built, outFrame{}, nil
+}
+
+func (p *Publisher) newStateLocked() (outFrame, error) {
 	p.stNum++
 	if p.stNum == 0 {
 		p.stNum = 1
@@ -384,9 +436,9 @@ func (p *Publisher) newStateLocked() error {
 	p.nextAt = now.Add(p.interval)
 	p.signal()
 	if !p.enabled {
-		return nil
+		return outFrame{}, nil
 	}
-	return p.sendLocked(false)
+	return p.buildLocked(false)
 }
 
 func (p *Publisher) signal() {
@@ -396,7 +448,18 @@ func (p *Publisher) signal() {
 	}
 }
 
-func (p *Publisher) sendLocked(retrans bool) error {
+// outFrame is a frame built under the publisher's lock and sent by
+// transmit after the lock is released. A nil buf sends nothing.
+type outFrame struct {
+	buf          []byte
+	ticket       uint64
+	stNum, sqNum uint32
+	retrans      bool
+}
+
+// buildLocked encodes the frame of the current state and gives it the
+// next ticket. Must be called with p.mu held.
+func (p *Publisher) buildLocked(retrans bool) (outFrame, error) {
 	c := &p.cfg
 	p.frame = Frame{
 		Dst: c.Dst, Src: c.Src, VLAN: c.VLAN, AppID: c.AppID, Simulation: c.Simulation,
@@ -415,34 +478,91 @@ func (p *Publisher) sendLocked(retrans bool) error {
 			AllData:           p.values,
 		},
 	}
-	var err error
-	p.buf, err = appendFrame(p.buf[:0], &p.frame, p.fx)
+	buf, err := appendFrame(p.spare[:0], &p.frame, p.fx)
+	p.spare = nil
+	if err != nil {
+		return outFrame{}, err
+	}
+	f := outFrame{buf: buf, ticket: p.tickets, stNum: p.stNum, sqNum: p.sqNum, retrans: retrans}
+	p.tickets++
+	return f, nil
+}
+
+// send transmits f, or returns err when building it failed.
+func (p *Publisher) send(f outFrame, err error) error {
 	if err != nil {
 		return err
 	}
-	if err := p.t.Send(p.buf); err != nil {
-		p.metrics.SendError(c.GocbRef, err)
-		p.logger.Warn("goose: send failed", "stNum", p.stNum, "sqNum", p.sqNum, "error", err)
+	return p.transmit(f)
+}
+
+// transmit sends f when its turn has come, with no lock held, then
+// reports it to the Metrics and the Logger and passes the turn on. The
+// turn is passed on also when the Transport, Metrics or Logger ends the
+// goroutine (runtime.Goexit) or panics, so later frames are not held up.
+func (p *Publisher) transmit(f outFrame) error {
+	if f.buf == nil {
+		return nil
+	}
+	p.sendMu.Lock()
+	for p.turn != f.ticket {
+		p.sendCond.Wait()
+	}
+	p.sendMu.Unlock()
+	defer p.done(f.buf)
+	if err := p.t.Send(f.buf); err != nil {
+		p.metrics.SendError(p.gocbRef, err)
+		p.log().Warn("goose: send failed", "stNum", f.stNum, "sqNum", f.sqNum, "error", err)
 		return err
 	}
+	p.mu.Lock()
 	p.sent++
-	p.metrics.FrameSent(c.GocbRef, retrans)
-	if p.logger.Enabled(context.Background(), slog.LevelDebug) {
-		p.logger.Debug("goose: sent", "stNum", p.stNum, "sqNum", p.sqNum, "retransmission", retrans)
+	p.mu.Unlock()
+	p.metrics.FrameSent(p.gocbRef, f.retrans)
+	if p.log().Enabled(context.Background(), slog.LevelDebug) {
+		p.log().Debug("goose: sent", "stNum", f.stNum, "sqNum", f.sqNum, "retransmission", f.retrans)
 	}
 	return nil
+}
+
+// done keeps buf for the next frame and passes the turn on.
+func (p *Publisher) done(buf []byte) {
+	p.mu.Lock()
+	p.spare = buf
+	p.mu.Unlock()
+	p.sendMu.Lock()
+	p.turn++
+	p.sendCond.Broadcast()
+	p.sendMu.Unlock()
+}
+
+// waitSent waits until the first n frames have been sent.
+func (p *Publisher) waitSent(n uint64) {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	for p.turn < n {
+		p.sendCond.Wait()
+	}
 }
 
 // retransmit sends the next retransmission if it is due and returns the
 // time of the following one (zero if nothing is scheduled).
 func (p *Publisher) retransmit(now time.Time) time.Time {
+	next, f := p.retransmission(now)
+	_ = p.transmit(f) // errors are logged and counted; keep the heartbeat going
+	return next
+}
+
+// retransmission advances sqNum under the lock when a retransmission is
+// due and returns its frame and the time of the following one.
+func (p *Publisher) retransmission(now time.Time) (time.Time, outFrame) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.started || !p.enabled {
-		return time.Time{}
+		return time.Time{}, outFrame{}
 	}
 	if now.Before(p.nextAt) {
-		return p.nextAt
+		return p.nextAt, outFrame{}
 	}
 	p.sqNum++
 	if p.sqNum == 0 {
@@ -453,22 +573,27 @@ func (p *Publisher) retransmit(now time.Time) time.Time {
 		p.interval = p.cfg.MaxTime
 	}
 	p.nextAt = now.Add(p.interval)
-	_ = p.sendLocked(true) // errors are logged and counted; keep the heartbeat going
-	return p.nextAt
+	f, _ := p.buildLocked(true) // the state's values were encodable when it was built
+	return p.nextAt, f
 }
 
 // sendInitial sends the initial state of Run. The lock is released by a
-// deferred call: the Now or Transport given in the configuration may end
-// the goroutine (runtime.Goexit), and a later Publish must not wait for
-// ever.
+// deferred call: the Now given in the configuration may end the
+// goroutine (runtime.Goexit), and a later Publish must not wait for
+// ever; transmit passes the turn on for the Transport.
 func (p *Publisher) sendInitial() {
+	if err := p.send(p.initialState()); err != nil {
+		p.log().Warn("goose: initial send failed", "error", err)
+	}
+}
+
+func (p *Publisher) initialState() (outFrame, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.started && p.values != nil {
-		if err := p.newStateLocked(); err != nil {
-			p.logger.Warn("goose: initial send failed", "error", err)
-		}
+		return p.newStateLocked()
 	}
+	return outFrame{}, nil
 }
 
 // Run drives retransmissions until ctx is done or the publisher is
@@ -580,3 +705,9 @@ func SameShape(a, b *mms.Value) bool {
 func talMillis(d time.Duration) uint32 {
 	return uint32(min(max(d/time.Millisecond, 0), math.MaxUint32))
 }
+
+// log returns the publisher's logger. It is derived from Config.Logger on
+// first use, never in NewPublisher: Logger.With runs the Handler's
+// WithAttrs, which is application code, and an engine creates
+// publishers under its control block lock.
+func (p *Publisher) log() *slog.Logger { return p.logs.get() }
