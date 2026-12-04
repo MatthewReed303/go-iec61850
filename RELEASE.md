@@ -1,5 +1,37 @@
 # go-iec61850 Releases
 
+## v1.28.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.27.0
+
+Moves to go-mms v1.16.0 (was v1.14.0), which includes the security fix for GHSA-ch8g-43r6-prr8 (silent connections could stop an `iso.Listener` from accepting; affected go-mms v1.2.0 to v1.15.0). No exported identifier of go-iec61850 is added, removed or changed (gorelease: v1.28.0, for the new requirement). Behaviours of the go-mms listener, client and server that go-iec61850 builds on change (see Breaking). See go-mms RELEASE.md, v1.15.0 and v1.16.0, and go-mms docs/upgrading.md.
+
+### Security
+
+- **GHSA-ch8g-43r6-prr8, fixed through go-mms v1.16.0.** A `transport/iso` `Listener` (used with `Server.ListenAndServe`) took its 64 handshake places when TCP accepted a connection, and its accept loop waited for a free place. Peers that opened connections and sent nothing could keep every other peer from associating until their handshake deadline. go-mms v1.15.0 and v1.16.0 refuse a connection beyond the handshake places at once, limit the places of one peer (one IPv4 address or IPv6 /64) to 8, count handshaken connections waiting for `Accept` apart, and give a place back at the handshake deadline also while a connection authorizer, a `tls.Config` callback or `WithSecurityEvents` still runs (go-mms RELEASE.md, v1.15.0 "Security" and v1.16.0).
+
+### Breaking
+
+No exported identifier changes. These behaviours come from go-mms and reach go-iec61850's `Client`, `Server` and the listeners given to `ListenAndServe` (go-mms RELEASE.md, v1.15.0 "Fixed" and "Changed", v1.16.0 "Breaking"). The listener changes have no option that restores the old behaviour: each would let one peer, or one blocked callback, take the listener's handshake places again.
+
+- **`iso.Listener` admission.** A connection beyond the 64 handshake places, or beyond the 8 places of one peer, is closed at once instead of waiting in the kernel backlog. IPv6 peers share the places of their /64. A connection holds its place for at most the handshake deadline (`iso.WithHandshakeTimeout`, 10 s by default), application code included; a late result of the callback is discarded. `iso.Listener.Close`, and so `Server.Shutdown` and the return of `ListenAndServe`, no longer wait for a connection authorizer or `tls.Config` callback that blocks.
+  - **Who notices:** a client host that opens more than 8 connections to one server at the same moment. The connections beyond 8 that are still in their handshake are closed by the server (the client sees a reset), so such a client should open them at most 8 at a time. Associations already open do not count: a host may hold as many as `ServerOptions.MaxConnections` allows.
+- **`Client.Close` and the bound of its context.** `Close` waits for go-mms's reader only within its context when application code that the reader runs (a `Metrics`, a receive-side `RawHook`, a `ReportDropObserver`, the `slog.Handler`) blocks. Before, it could wait without bound.
+- **`Server.Shutdown` and late callbacks.** No go-mms server callback is called after `Shutdown` returned or the association was aborted: the request's context is cancelled with cause `mms.ErrServerClosed` or `mms.ErrServerConnClosed`, and a multi-variable Read or Write stops before its next variable.
+- **The send-side `RawHook` of `DialOptions.MMS`** is called after the write instead of before it, with a copy of the payload it owns. A hook that calls `Abort` or `Close` no longer deadlocks. Concurrent requests may reach the hook in another order than the wire.
+
+### Dependencies
+
+- go-mms v1.16.0 (was v1.14.0).
+
+### Testing
+
+- `make check` passes on go-mms v1.16.0, covering the tests of the client, server, control, report, setting-group and lifecycle paths, with `-race`.
+- `TestResourceExhaust_ConcurrentConnections` dialled 20 clients from one address at once and now fails on the per-peer handshake bound. It now handshakes at most 8 at a time and runs its requests once all 20 are associated together.
+
+---
+
 ## v1.27.0
 
 **Date:** 2026-12-04
