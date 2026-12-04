@@ -300,7 +300,7 @@ func TestSpec_7_2_17_2_2_12_IntegrityNotDelayedByBufTm(t *testing.T) {
 	f.clk.Advance(20 * time.Millisecond)
 
 	f.rt.mu.Lock()
-	f.engine.integrityLocked(f.rt) // integrity period expired at 20 ms
+	f.engine.integrityLocked(f.rt, time.Now()) // integrity period expired at 20 ms
 	f.rt.mu.Unlock()
 
 	got := f.entries()

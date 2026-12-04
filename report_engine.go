@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-mms"
@@ -82,12 +83,29 @@ type ReportEngine struct {
 	// the calls that did not return normally; nil for an engine not made
 	// by EnableReports (only logs are lost).
 	cb *callbackGuard
+
+	// syncBuffer calls application ReportBuffers under rt.mu
+	// (ServerOptions.SynchronousReportBuffer); otherwise they are staged,
+	// stageLimit changes per RCB (ServerOptions.ReportBufferStage).
+	syncBuffer bool
+	stageLimit int
+	// stageOverflows counts the entries lost to a full stage
+	// (ServerStats.ReportBufferStageOverflows); nil counts nothing.
+	stageOverflows *atomic.Uint64
 }
 
 // rcbRuntime holds the live state for a single report control block.
 // All fields are guarded by mu.
+//
+// No application code runs while mu is held (see report_stage.go): an
+// application ReportBuffer is reached through stage and index, log
+// records wait in logs and times are taken before mu.
 type rcbRuntime struct {
 	mu sync.Mutex
+
+	// logs are the records made while mu is held, written after it is
+	// released (logLocked, unlockRCB).
+	logs []logRecord
 
 	ldName    string
 	lnName    string
@@ -131,7 +149,15 @@ type rcbRuntime struct {
 	// Entry queue, in creation order. A BRCB keeps transmitted entries
 	// (within the buffer's limits) for a later resync; a URCB drops an
 	// entry once it is sent.
+	//
+	// An application buffer (not a *MemoryReportBuffer) is staged unless
+	// ServerOptions.SynchronousReportBuffer is set: index holds the
+	// engine's view of its entries and stage the changes not yet applied;
+	// buf is then called only by drainLoop and through stage.fetch, never
+	// under mu. Without a stage both are nil and buf is called under mu.
 	buf         ReportBuffer
+	stage       *bufferStage
+	index       *entryIndex
 	entryID     uint64 // id of the newest entry created
 	lastSentID  uint64 // id of the last entry formatted and queued for transmission
 	pendingOvfl bool   // BufOvfl=TRUE goes into the next report
@@ -188,6 +214,10 @@ func (s *Server) EnableReports() *ReportEngine {
 		newBuffer: s.newReportBuffer,
 		minIntgPd: s.minIntgPd,
 		cb:        s.cb,
+
+		syncBuffer:     s.syncReportBuffer,
+		stageLimit:     s.reportBufferStage,
+		stageOverflows: &s.reportStageOverflows,
 	}
 	if engine.maxPDU <= 0 {
 		engine.maxPDU = defaultReportMaxPDU
@@ -215,8 +245,25 @@ func (s *Server) EnableReports() *ReportEngine {
 }
 
 // Stop shuts down the report engine, stopping all integrity timers
-// and delivery goroutines and disabling all RCBs.
+// and delivery goroutines and disabling all RCBs. The changes staged for
+// an application [ReportBuffer] are still applied.
+//
+// Stop waits for the engine's goroutines at most closeTaskBudget (5 s):
+// a goroutine held by application code that does not return (a
+// ReportBuffer, the Logger's handler) is left to end once that code
+// returns, and Stop logs that it stopped waiting.
 func (re *ReportEngine) Stop() {
+	ctx, cancel := context.WithTimeout(context.Background(), closeTaskBudget)
+	defer cancel()
+	if err := re.stop(ctx); err != nil && re.logger != nil {
+		re.logger.Warn("iec61850: report engine stop did not wait for its goroutines", "error", err)
+	}
+}
+
+// stop is Stop with the wait for the goroutines bounded by ctx; it
+// returns ctx's error when it stopped waiting. Only the first call
+// stops and waits.
+func (re *ReportEngine) stop(ctx context.Context) (err error) {
 	re.stopOnce.Do(func() {
 		if re.stopLife != nil {
 			re.stopLife()
@@ -227,8 +274,18 @@ func (re *ReportEngine) Stop() {
 			rt.stopIntegrityLocked()
 			rt.stopAggLocked()
 		})
-		re.wg.Wait()
+		done := make(chan struct{})
+		go func() {
+			re.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
 	})
+	return err
 }
 
 // stopped reports whether Stop has been called.
@@ -294,6 +351,11 @@ func (re *ReportEngine) registerRCBRuntime(ldName, lnName string, rpt *servermod
 	if rt.buf == nil {
 		rt.buf = NewMemoryReportBuffer(defaultRCBBufMax, 0)
 	}
+	if _, own := rt.buf.(*MemoryReportBuffer); !own && !re.syncBuffer {
+		// The entries the buffer holds are read now, before rt.mu.
+		rt.stage = newBufferStage(rt.buf, re.stageLimit)
+		rt.index = indexBuffer(rt.buf)
+	}
 
 	rt.mu.Lock()
 	re.loadConfigLocked(rt)
@@ -306,9 +368,13 @@ func (re *ReportEngine) registerRCBRuntime(ldName, lnName string, rpt *servermod
 		}
 		re.restartIntegrityLocked(rt)
 	}
-	rt.mu.Unlock()
+	re.unlockRCB(rt)
 
 	re.rcbs[key] = rt
+	if rt.stage != nil {
+		re.wg.Add(1)
+		go re.drainLoop(rt)
+	}
 }
 
 // sk returns the store key of RCB attribute suffix.
@@ -361,16 +427,17 @@ func (re *ReportEngine) loadConfigLocked(rt *rcbRuntime) {
 // that persists them): new EntryIDs follow the newest one and GI entries
 // are not sent again. Caller holds rt.mu.
 func (re *ReportEngine) adoptBufferLocked(rt *rcbRuntime) {
-	if n, ok := rt.buf.Newest(); ok {
+	n, held := rt.bufNewestLocked()
+	if held {
 		rt.entryID = max(rt.entryID, n.ID)
 	}
-	for e, ok := rt.buf.After(0); ok; e, ok = rt.buf.After(e.ID) {
+	for e, _, ok := rt.bufAfterLocked(0); ok; e, _, ok = rt.bufAfterLocked(e.ID) {
 		if e.GI {
 			rt.markGISentLocked(e.ID)
 		}
 	}
 	rt.lastSentID = rt.entryID
-	if rt.buffered && rt.buf.Len() > 0 {
+	if rt.buffered && held {
 		re.publishNewestEntryLocked(rt)
 	}
 }
@@ -423,7 +490,7 @@ func (rt *rcbRuntime) giWasSentLocked(id uint64) bool {
 // (§17.2.2.13 Figure 28 "Delete pending GI information").
 func (rt *rcbRuntime) dropPendingGILocked() {
 	if rt.giPending != 0 {
-		rt.buf.Remove(rt.giPending)
+		rt.bufRemoveLocked(rt.giPending)
 		rt.giPending = 0
 	}
 }
@@ -540,7 +607,7 @@ func (re *ReportEngine) disableLocked(rt *rcbRuntime) {
 		rt.dropPendingGILocked()
 		re.publishNewestEntryLocked(rt)
 	} else {
-		rt.buf.Purge()
+		rt.bufPurgeLocked()
 		rt.giPending, rt.giSent = 0, nil
 		rt.stopIntegrityLocked()
 		rt.stopAggLocked()
@@ -570,28 +637,39 @@ func (re *ReportEngine) connLost(conn *mms.ServerConn) {
 		if rt.owner == conn || rt.enableConn == conn {
 			re.disableLocked(rt)
 			re.releaseLocked(rt)
-			re.logger.Info("iec61850: RCB released after association loss", "rcb", rt.rcbItemID)
+			rt.logLocked(slog.LevelInfo, "iec61850: RCB released after association loss", "rcb", rt.rcbItemID)
 		}
 	})
 }
 
-// eachRCB calls f for every RCB with its lock held. The locks are
-// released by deferred calls, so that application code f reaches (a
-// ReportBuffer, the Clock) that panics or calls runtime.Goexit leaves no
-// lock held.
+// eachRCB calls f for every RCB with its lock held, and writes the log
+// records f made once every lock is released. The locks are released by
+// deferred calls, so that a ReportBuffer called under them (with
+// ServerOptions.SynchronousReportBuffer) that panics or calls
+// runtime.Goexit leaves no lock held.
 func (re *ReportEngine) eachRCB(f func(rt *rcbRuntime)) {
-	re.mu.RLock()
-	defer re.mu.RUnlock()
-	for _, rt := range re.rcbs {
-		rt.locked(f)
-	}
+	var logs []logRecord
+	func() {
+		re.mu.RLock()
+		defer re.mu.RUnlock()
+		for _, rt := range re.rcbs {
+			logs = append(logs, rt.locked(f)...)
+		}
+	}()
+	re.emit(logs)
 }
 
-// locked calls f(rt) with rt.mu held, released by a deferred call.
-func (rt *rcbRuntime) locked(f func(rt *rcbRuntime)) {
+// locked calls f(rt) with rt.mu held, released by a deferred call, and
+// returns the log records f made, for the caller to write once it holds
+// no lock.
+func (rt *rcbRuntime) locked(f func(rt *rcbRuntime)) (logs []logRecord) {
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	defer func() {
+		logs = rt.takeLogsLocked()
+		rt.mu.Unlock()
+	}()
 	f(rt)
+	return nil
 }
 
 // reapClosedConns releases every RCB whose owner is no longer an active

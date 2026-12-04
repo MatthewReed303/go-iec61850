@@ -5,6 +5,7 @@ package iec61850
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/otfabric/go-mms"
@@ -73,9 +74,15 @@ func (re *ReportEngine) HandleRCBWrite(ctx context.Context, ldName, rcbItemID, s
 	if val == nil {
 		return rcbError(rcbErrType, rcbItemID, "%s: nil value", subfield)
 	}
+	// The TimeOfEntry of a GI entry is taken before rt.mu: the Clock is
+	// application code.
+	var now time.Time
+	if b, ok := val.Bool(); ok && b && subfield == "GI" {
+		now = clockOrSystem(re.clock).Now()
+	}
 
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	defer re.unlockRCB(rt)
 
 	// Ownership: a reserved control block accepts attribute writes from
 	// its owner only (IEC 61850-7-2 §17.2.1; URCB §17.2.4.5). An owner
@@ -108,7 +115,7 @@ func (re *ReportEngine) HandleRCBWrite(ctx context.Context, ldName, rcbItemID, s
 		return nil
 
 	case "GI":
-		return re.writeGILocked(rt, val)
+		return re.writeGILocked(rt, val, now)
 
 	case "Resv":
 		if rt.buffered {
@@ -214,7 +221,7 @@ func (re *ReportEngine) enableLocked(rt *rcbRuntime, sc *mms.ServerConn, gate *r
 		// §17.2.2.15: from disabled, reporting starts with the oldest
 		// entry; from resync, after the entry the client set.
 		oldestPred := rt.entryID
-		if o, ok := rt.buf.Oldest(); ok {
+		if o, ok := rt.bufOldestLocked(); ok {
 			oldestPred = o.ID - 1
 		}
 		switch {
@@ -235,7 +242,7 @@ func (re *ReportEngine) enableLocked(rt *rcbRuntime, sc *mms.ServerConn, gate *r
 		rt.resync = false
 	} else {
 		rt.prevValues = re.readMemberValues(rt)
-		rt.buf.Purge()
+		rt.bufPurgeLocked()
 		rt.giPending, rt.giSent = 0, nil
 		rt.lastSentID = rt.entryID
 		re.restartIntegrityLocked(rt)
@@ -251,13 +258,14 @@ func (re *ReportEngine) enableLocked(rt *rcbRuntime, sc *mms.ServerConn, gate *r
 		re.startSenderLocked(rt, sc)
 	}
 
-	re.logger.Info("iec61850: RCB enabled",
+	rt.logLocked(slog.LevelInfo, "iec61850: RCB enabled",
 		"rcb", rt.rcbItemID, "rptID", rt.rptID, "datSet", rt.datSet, "hasConn", sc != nil)
 	return nil
 }
 
-// writeGILocked handles a GI write (IEC 61850-7-2 §17.2.2.13 Figure 28).
-func (re *ReportEngine) writeGILocked(rt *rcbRuntime, val *mms.Value) error {
+// writeGILocked handles a GI write (IEC 61850-7-2 §17.2.2.13 Figure 28);
+// now stamps a GI entry.
+func (re *ReportEngine) writeGILocked(rt *rcbRuntime, val *mms.Value, now time.Time) error {
 	b, ok := val.Bool()
 	if !ok {
 		return rcbError(rcbErrType, rt.rcbItemID, "GI: expected boolean")
@@ -279,7 +287,7 @@ func (re *ReportEngine) writeGILocked(rt *rcbRuntime, val *mms.Value) error {
 	if !rt.trgOps.Has(TrgOpGI) {
 		return nil
 	}
-	re.queueGILocked(rt)
+	re.queueGILocked(rt, now)
 	return nil
 }
 
@@ -422,7 +430,7 @@ func maskRCBOptFlds(o OptFlds, buffered bool) OptFlds {
 // sent (IEC 61850-7-2 §17.2.2.14). EntryIDs keep counting, so an EntryID
 // from before the purge is unknown afterwards. Caller holds rt.mu.
 func (re *ReportEngine) purgeLocked(rt *rcbRuntime) {
-	rt.buf.Purge()
+	rt.bufPurgeLocked()
 	rt.giPending, rt.giSent = 0, nil
 	rt.lastSentID = rt.entryID
 	rt.pendingOvfl = false
@@ -436,15 +444,14 @@ func (re *ReportEngine) purgeLocked(rt *rcbRuntime) {
 // hasEntryLocked reports whether the entry with the given id is in the
 // buffer.
 func (rt *rcbRuntime) hasEntryLocked(id uint64) bool {
-	_, ok := rt.buf.Get(id)
-	return ok
+	return rt.bufHasLocked(id)
 }
 
 // publishNewestEntryLocked exposes the newest buffered entry in EntryID
 // and TimeOfEntry, which a disabled BRCB reads back (§17.2.2.15,
 // §17.2.2.16).
 func (re *ReportEngine) publishNewestEntryLocked(rt *rcbRuntime) {
-	e, ok := rt.buf.Newest()
+	e, ok := rt.bufNewestLocked()
 	if !ok {
 		re.store.Set(rt.sk("EntryID"), mms.NewOctetString(make([]byte, 8)))
 		re.store.Set(rt.sk("TimeOfEntry"), binaryTimeZero())

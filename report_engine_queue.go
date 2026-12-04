@@ -5,6 +5,7 @@ package iec61850
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/otfabric/go-mms"
@@ -164,7 +165,7 @@ func (re *ReportEngine) recordEventLocked(rt *rcbRuntime, inclusion []bool, reas
 		gen := rt.aggGen
 		rt.aggTimer = re.clk.AfterFunc(time.Duration(rt.bufTm)*time.Millisecond, func() {
 			rt.mu.Lock()
-			defer rt.mu.Unlock()
+			defer re.unlockRCB(rt)
 			if rt.aggGen == gen && rt.agg != nil && !re.stopped() {
 				re.flushAggLocked(rt)
 			}
@@ -201,19 +202,21 @@ func (rt *rcbRuntime) stopAggLocked() {
 }
 
 // queueGILocked queues a general-interrogation entry with the current
-// values of all members. A GI that is queued but not yet sent is deleted
-// first (§17.2.2.13 Figure 28 "Delete pending GI information"). Pending
-// events are queued before it ("Prior events reported").
-func (re *ReportEngine) queueGILocked(rt *rcbRuntime) {
+// values of all members, stamped now. A GI that is queued but not yet
+// sent is deleted first (§17.2.2.13 Figure 28 "Delete pending GI
+// information"). Pending events are queued before it ("Prior events
+// reported").
+func (re *ReportEngine) queueGILocked(rt *rcbRuntime, now time.Time) {
 	re.flushAggLocked(rt)
 	rt.dropPendingGILocked()
-	if id := re.appendEntryLocked(rt, re.snapshotEntryLocked(rt, ReasonGI, true)); id != 0 {
+	if id := re.appendEntryLocked(rt, re.snapshotEntryLocked(rt, ReasonGI, true, now)); id != 0 {
 		rt.giPending = id
 	}
 }
 
-// snapshotEntryLocked builds an entry with every member included.
-func (re *ReportEngine) snapshotEntryLocked(rt *rcbRuntime, reason ReasonCode, gi bool) ReportEntry {
+// snapshotEntryLocked builds an entry with every member included. Its
+// TimeOfEntry now is taken from the Clock before rt.mu.
+func (re *ReportEngine) snapshotEntryLocked(rt *rcbRuntime, reason ReasonCode, gi bool, now time.Time) ReportEntry {
 	n := len(rt.memberKeys)
 	inclusion := make([]bool, n)
 	reasons := make([]ReasonCode, n)
@@ -222,7 +225,7 @@ func (re *ReportEngine) snapshotEntryLocked(rt *rcbRuntime, reason ReasonCode, g
 		reasons[i] = reason
 	}
 	return ReportEntry{
-		TimeOfEntry: clockOrSystem(re.clock).Now(),
+		TimeOfEntry: now,
 		Values:      re.readMemberValues(rt),
 		Reasons:     reasons,
 		Inclusion:   inclusion,
@@ -234,11 +237,21 @@ func (re *ReportEngine) snapshotEntryLocked(rt *rcbRuntime, reason ReasonCode, g
 // buffer, which discards its oldest entries when it is full
 // (IEC 61850-7-2 §17.2.3.2.2.8). It returns the EntryID, or 0 when the
 // buffer could not keep e. Caller holds rt.mu.
+//
+// An entry that does not fit into the stage of an application buffer is
+// lost as one the buffer cannot store: the client learns of it through
+// BufOvfl, and it is counted (ServerStats.ReportBufferStageOverflows).
 func (re *ReportEngine) appendEntryLocked(rt *rcbRuntime, e ReportEntry) uint64 {
 	rt.entryID++
 	e.ID = rt.entryID
-	kept := true
-	for _, d := range rt.buf.Append(e) {
+	discarded, lost := re.bufAppendLocked(rt, e)
+	kept := !lost
+	if lost {
+		re.entryLostLocked(rt, e)
+		rt.logLocked(slog.LevelDebug, "iec61850: report buffer stage full, entry lost",
+			"rcb", rt.rcbItemID, "entry", e.ID)
+	}
+	for _, d := range discarded {
 		if d.ID == e.ID {
 			kept = false
 		}
@@ -259,6 +272,14 @@ func (re *ReportEngine) appendEntryLocked(rt *rcbRuntime, e ReportEntry) uint64 
 
 // discardedLocked accounts for an entry the buffer discarded.
 func (re *ReportEngine) discardedLocked(rt *rcbRuntime, d ReportEntry) {
+	re.entryLostLocked(rt, d)
+	rt.logLocked(slog.LevelDebug, "iec61850: report buffer full, oldest entry discarded",
+		"rcb", rt.rcbItemID, "entry", d.ID)
+}
+
+// entryLostLocked accounts for an entry that was created and is no
+// longer in the buffer without having been removed by the engine.
+func (re *ReportEngine) entryLostLocked(rt *rcbRuntime, d ReportEntry) {
 	rt.discarded = true
 	// Discarding an entry that was still waiting to be sent moves the
 	// send pointer, so only the next transmitted entry carries
@@ -271,8 +292,6 @@ func (re *ReportEngine) discardedLocked(rt *rcbRuntime, d ReportEntry) {
 	if rt.giPending == d.ID {
 		rt.giPending = 0
 	}
-	re.logger.Debug("iec61850: report buffer full, oldest entry discarded",
-		"rcb", rt.rcbItemID, "entry", d.ID)
 }
 
 // restartIntegrityLocked (re)starts the integrity timer for the current
@@ -324,12 +343,15 @@ func (re *ReportEngine) integrityTicks(rt *rcbRuntime, period time.Duration, sto
 	for {
 		select {
 		case <-t.C:
+			// TimeOfEntry is taken before rt.mu: the Clock is
+			// application code.
+			now := clockOrSystem(re.clock).Now()
 			current := true
-			rt.locked(func(rt *rcbRuntime) {
+			re.emit(rt.locked(func(rt *rcbRuntime) {
 				if current = rt.intgStop == stop; current {
-					re.integrityLocked(rt)
+					re.integrityLocked(rt, now)
 				}
-			})
+			}))
 			if !current {
 				return
 			}
@@ -362,16 +384,16 @@ func (re *ReportEngine) restart(what string, rt *rcbRuntime, loop func()) {
 	go loop()
 }
 
-// integrityLocked handles the expiry of the integrity period: an entry
-// with all members (§17.2.3.2.3.3). BufTm has no effect on it
+// integrityLocked handles the expiry of the integrity period at now: an
+// entry with all members (§17.2.3.2.3.3). BufTm has no effect on it
 // (§17.2.2.12); the pending BufTm entry is queued first, so the events
 // keep their time order (§17.2.3.2.3.5).
-func (re *ReportEngine) integrityLocked(rt *rcbRuntime) {
+func (re *ReportEngine) integrityLocked(rt *rcbRuntime, now time.Time) {
 	if !rt.monitoringLocked() {
 		return
 	}
 	re.flushAggLocked(rt)
-	re.appendEntryLocked(rt, re.snapshotEntryLocked(rt, ReasonIntegrity, false))
+	re.appendEntryLocked(rt, re.snapshotEntryLocked(rt, ReasonIntegrity, false, now))
 }
 
 // startSenderLocked starts the delivery goroutine of a new enable
@@ -479,71 +501,25 @@ func (re *ReportEngine) sendReports(rt *rcbRuntime, conn *mms.ServerConn, gate *
 // nextReport formats the next entry of the session for transmission and
 // returns its InformationReport value lists (more than one when
 // segmented); ok is false when there is nothing to send.
+//
+// The entry is taken under rt.mu (takeEntry) and formatted after it is
+// released. The values of an entry of a staged application buffer that
+// was already applied are read from the buffer with no lock held, and
+// the entry is taken again.
 func (re *ReportEngine) nextReport(rt *rcbRuntime, stop chan struct{}) ([][]*mms.Value, bool) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	var f *fetchedEntry
 	for {
-		if rt.sendStop != stop || !rt.enabled {
-			return nil, false
-		}
-		e, ok := rt.buf.After(rt.lastSentID)
-		for ok && e.GI && rt.giWasSentLocked(e.ID) {
-			e, ok = rt.buf.After(e.ID)
-		}
+		p, need, ok := re.takeEntry(rt, stop, f)
 		if !ok {
 			return nil, false
 		}
-		rt.lastSentID = e.ID
-		if e.GI {
-			rt.markGISentLocked(e.ID)
+		if need != 0 {
+			e, found := rt.stage.fetch(need)
+			f = &fetchedEntry{id: need, e: e, found: found}
+			continue
 		}
-		if !rt.buffered {
-			// A URCB has no buffer: once formatted the entry is gone.
-			rt.buf.Remove(e.ID)
-			delete(rt.giSent, e.ID)
-		}
-		entryID := encodeEntryID(e.ID)
-
-		bufOvfl := false
-		if rt.buffered && rt.pendingOvfl {
-			bufOvfl = true
-			rt.pendingOvfl = false
-		}
-
-		p := reportParams{
-			clock:       re.clock,
-			rptID:       rt.rptID,
-			optFlds:     maskRCBOptFlds(rt.optFlds, rt.buffered),
-			seqNum:      rt.seqNum,
-			confRev:     rt.confRev,
-			datSet:      rt.datSet,
-			bufOvfl:     bufOvfl,
-			timeOfEntry: e.TimeOfEntry,
-			inclusion:   e.Inclusion,
-			dataRefs:    rt.memberKeys,
-			reasons:     e.Reasons,
-			values:      e.Values,
-		}
-		if rt.buffered {
-			p.entryID = entryID
-		}
+		f = nil
 		segments := formatReport(p, re.maxPDU)
-
-		// §17.2.2.10: SqNum increments once the report is formatted and
-		// queued; INT8U for a URCB (§17.2.5.2), INT16U for a BRCB, rolling
-		// over to 0 (Figure 27).
-		mod := uint32(1 << 16)
-		if !rt.buffered {
-			mod = 1 << 8
-		}
-		rt.seqNum = (rt.seqNum + 1) % mod
-		re.store.Set(rt.sk("SqNum"), mms.NewUnsigned(uint64(rt.seqNum)))
-		if rt.buffered {
-			// §17.2.2.15: while enabled EntryID is the last one formatted
-			// and queued for transmission; §17.2.2.16 its TimeOfEntry.
-			re.store.Set(rt.sk("EntryID"), mms.NewOctetString(entryID))
-			re.store.Set(rt.sk("TimeOfEntry"), mms.NewBinaryTime(e.TimeOfEntry.UnixMilli()))
-		}
 		if segments == nil {
 			re.logger.Warn("iec61850: report member exceeds the PDU size, report dropped",
 				"rcb", rt.rcbItemID, "maxPDU", re.maxPDU)
@@ -551,4 +527,105 @@ func (re *ReportEngine) nextReport(rt *rcbRuntime, stop chan struct{}) ([][]*mms
 		}
 		return segments, true
 	}
+}
+
+// fetchedEntry is an entry read from a staged buffer for takeEntry;
+// found is false when the buffer no longer held it.
+type fetchedEntry struct {
+	id    uint64
+	e     ReportEntry
+	found bool
+}
+
+// takeEntry takes the next entry of the session to send and returns
+// the parameters of its report. When the entry's values must first be
+// read from a staged buffer it returns its ID as need instead; the
+// caller reads it and passes it back as f. ok is false when there is
+// nothing to send.
+func (re *ReportEngine) takeEntry(rt *rcbRuntime, stop chan struct{}, f *fetchedEntry) (p reportParams, need uint64, ok bool) {
+	rt.mu.Lock()
+	defer re.unlockRCB(rt)
+	if rt.sendStop != stop || !rt.enabled {
+		return p, 0, false
+	}
+	for {
+		e, full, ok := rt.bufAfterLocked(rt.lastSentID)
+		for ok && e.GI && rt.giWasSentLocked(e.ID) {
+			e, full, ok = rt.bufAfterLocked(e.ID)
+		}
+		if !ok {
+			return p, 0, false
+		}
+		if !full {
+			if f == nil || f.id != e.ID {
+				return p, e.ID, true
+			}
+			if !f.found {
+				// The buffer no longer holds the entry (it discarded it,
+				// or the call did not return normally): a loss.
+				rt.index.remove(e.ID)
+				re.discardedLocked(rt, e)
+				f = nil
+				continue
+			}
+			e = f.e
+		}
+		return re.takeLocked(rt, e), 0, true
+	}
+}
+
+// takeLocked marks e as formatted and queued for transmission and
+// returns the parameters of its report. Caller holds rt.mu.
+func (re *ReportEngine) takeLocked(rt *rcbRuntime, e ReportEntry) reportParams {
+	rt.lastSentID = e.ID
+	if e.GI {
+		rt.markGISentLocked(e.ID)
+	}
+	if !rt.buffered {
+		// A URCB has no buffer: once formatted the entry is gone.
+		rt.bufRemoveLocked(e.ID)
+		delete(rt.giSent, e.ID)
+	}
+	entryID := encodeEntryID(e.ID)
+
+	bufOvfl := false
+	if rt.buffered && rt.pendingOvfl {
+		bufOvfl = true
+		rt.pendingOvfl = false
+	}
+
+	p := reportParams{
+		clock:       re.clock,
+		rptID:       rt.rptID,
+		optFlds:     maskRCBOptFlds(rt.optFlds, rt.buffered),
+		seqNum:      rt.seqNum,
+		confRev:     rt.confRev,
+		datSet:      rt.datSet,
+		bufOvfl:     bufOvfl,
+		timeOfEntry: e.TimeOfEntry,
+		inclusion:   e.Inclusion,
+		dataRefs:    rt.memberKeys,
+		reasons:     e.Reasons,
+		values:      e.Values,
+	}
+	if rt.buffered {
+		p.entryID = entryID
+	}
+
+	// §17.2.2.10: SqNum increments once the report is formatted and
+	// queued; INT8U for a URCB (§17.2.5.2), INT16U for a BRCB, rolling
+	// over to 0 (Figure 27).
+	mod := uint32(1 << 16)
+	if !rt.buffered {
+		mod = 1 << 8
+	}
+	rt.seqNum = (rt.seqNum + 1) % mod
+	re.store.Set(rt.sk("SqNum"), mms.NewUnsigned(uint64(rt.seqNum)))
+	if rt.buffered {
+		// §17.2.2.15: while enabled EntryID is the last one formatted
+		// and queued for transmission; §17.2.2.16 its TimeOfEntry.
+		re.store.Set(rt.sk("EntryID"), mms.NewOctetString(entryID))
+		re.store.Set(rt.sk("TimeOfEntry"), mms.NewBinaryTime(e.TimeOfEntry.UnixMilli()))
+	}
+	return p
 }
