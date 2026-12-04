@@ -62,15 +62,103 @@ func (e *SettingGroupEngine) callReserved(ctx context.Context, rt *sgcbRuntime, 
 		return fmt.Errorf("iec61850: %s: setting group engine stopped: %w", name, ErrWriteTemporarilyUnavailable)
 	}
 	rt.op = name
+	after := rt.takeAfter()
 	rt.mu.Unlock()
 	defer func() {
 		rt.mu.Lock()
+		rt.waitIdleLocked()
 		rt.op = ""
 		if err == nil && rt.stopped {
 			err = fmt.Errorf("iec61850: %s: setting group engine stopped while the callback ran: %w", name, ErrWriteTemporarilyUnavailable)
 		}
 	}()
+	e.runAfter(ctx, after)
 	return e.callSGHandler(ctx, name, fn, rt.ldName, sg)
+}
+
+// sgAfter is work an SGCB operation leaves for after rt.mu is released:
+// the change of an FC=SG attribute (key) to val, as Server.SetValue
+// makes it, or a Debug log.
+type sgAfter struct {
+	key  string
+	val  *mms.Value
+	msg  string
+	args []any
+}
+
+// debugLocked logs msg at Debug level once rt.mu is released. Must be
+// called with rt.mu held.
+func (rt *sgcbRuntime) debugLocked(msg string, args ...any) {
+	rt.after = append(rt.after, sgAfter{msg: msg, args: args})
+}
+
+// takeAfter returns and clears the work left for after rt.mu is
+// released. Must be called with rt.mu held.
+func (rt *sgcbRuntime) takeAfter() []sgAfter {
+	after := rt.after
+	rt.after = nil
+	return after
+}
+
+// unlock releases rt.mu, then changes the FC=SG attributes the operation
+// left, in order, and then logs what it left, so the reports, logs, GOOSE,
+// SV and the Logger they reach run with no SGCB lock held. While the
+// attributes change, the SGCB is applying: the operations that change it
+// or its values wait for the end (waitIdleLocked), without rt.mu, so the
+// values change one after the other, each notified, and the operations
+// follow each other as when the values changed under rt.mu.
+func (e *SettingGroupEngine) unlock(ctx context.Context, rt *sgcbRuntime) {
+	var changes, logs []sgAfter
+	for _, a := range rt.takeAfter() {
+		if a.key != "" {
+			changes = append(changes, a)
+		} else {
+			logs = append(logs, a)
+		}
+	}
+	if changes != nil {
+		// Only an operation that waited for the SGCB to be idle changes
+		// FC=SG attributes: no other one is applying.
+		rt.applying = true
+	}
+	rt.mu.Unlock()
+	if changes != nil {
+		e.apply(ctx, rt, changes)
+	}
+	e.runAfter(ctx, logs)
+}
+
+// apply changes the FC=SG attributes and notifies them, as Server.SetValue
+// does, and then ends the applying state, also when a notification ends
+// the goroutine.
+func (e *SettingGroupEngine) apply(ctx context.Context, rt *sgcbRuntime, changes []sgAfter) {
+	defer func() {
+		rt.mu.Lock()
+		rt.applying = false
+		rt.idle.Broadcast()
+		rt.mu.Unlock()
+	}()
+	e.runAfter(ctx, changes)
+}
+
+func (e *SettingGroupEngine) runAfter(ctx context.Context, after []sgAfter) {
+	for _, a := range after {
+		if a.key != "" {
+			e.store.Set(a.key, a.val)
+			e.notifyLive(ctx, a.key)
+		} else {
+			e.logger.Debug(a.msg, a.args...)
+		}
+	}
+}
+
+// waitIdleLocked waits until no changed active settings are being
+// applied. Must be called with rt.mu held, before the caller reads or
+// changes the SGCB's state (Wait releases rt.mu).
+func (rt *sgcbRuntime) waitIdleLocked() {
+	for rt.applying {
+		rt.idle.Wait()
+	}
 }
 
 // settleLocked applies a ResvTms expiry that was deferred while a
@@ -79,7 +167,7 @@ func (e *SettingGroupEngine) callReserved(ctx context.Context, rt *sgcbRuntime, 
 // liveOwnerLocked releases it). Must be called with rt.mu held.
 func (e *SettingGroupEngine) settleLocked(rt *sgcbRuntime) {
 	if rt.op == "" && rt.expired {
-		e.logger.Debug("iec61850: edit SG released: ResvTms expired", "ld", rt.ldName)
+		rt.debugLocked("iec61850: edit SG released: ResvTms expired", "ld", rt.ldName)
 		e.releaseEditLocked(rt)
 	}
 }
@@ -159,6 +247,13 @@ type sgcbRuntime struct {
 	settings []servermodel.Setting
 	index    map[string]int // SG and SE store key -> settings index
 	banks    [][]*mms.Value
+
+	// after is what the operation holding mu does once it has released
+	// it (unlock, callReserved). applying is set while unlock changes
+	// FC=SG attributes without mu; idle (on mu) is signalled when it ends.
+	after    []sgAfter
+	applying bool
+	idle     sync.Cond
 }
 
 // SettingGroupEngine manages server-side setting group control
@@ -177,8 +272,14 @@ type sgcbRuntime struct {
 // The banks start with the SCL values per group (Val sGroup, IEC
 // 61850-6) or the attribute's value, and are kept in memory; see
 // [SettingGroupEngine.SetSettingGroupValue] to restore persisted values.
-// A change of an active setting goes through [Server.SetValue], so data
-// change reports, logs and GOOSE follow it.
+// A change of an active setting is made as [Server.SetValue] makes it, so
+// data change reports, logs, GOOSE and SV follow it. These changes and the
+// engine's Logger run without the SGCB's lock, before the write or call
+// that changed the settings returns. The SGCB writes, FC=SE writes,
+// [SettingGroupEngine.SettingGroupValue] and
+// [SettingGroupEngine.SetSettingGroupValue] of the logical device wait
+// for them; the reads of FC=SE attributes, [SettingGroupEngine.GetActiveSettingGroup]
+// and [SettingGroupEngine.GetEditSettingGroup] do not.
 type SettingGroupEngine struct {
 	mu     sync.RWMutex
 	sgcbs  map[string]*sgcbRuntime // key: ldName
@@ -188,9 +289,11 @@ type SettingGroupEngine struct {
 		Error(string, ...any)
 	}
 
-	// setLive changes an active (FC=SG) setting with notification of
-	// reports, logs and GOOSE; nil stores without notification.
-	setLive func(ctx context.Context, key string, val *mms.Value)
+	// notifyLive notifies reports, logs, GOOSE and SV of a changed
+	// active (FC=SG) setting, as Server.SetValue does; unlock calls it
+	// after rt.mu is released. Nil changes settings under rt.mu without
+	// notification.
+	notifyLive func(ctx context.Context, key string)
 
 	// cb logs (with the stack) and counts a handler call that did not
 	// return normally; nil logs it with logger.
@@ -241,6 +344,7 @@ func (e *SettingGroupEngine) registerSGCB(ldName string, sg *servermodel.Setting
 		index:    make(map[string]int, 2*len(settings)),
 		banks:    make([][]*mms.Value, sg.NumOfSGs),
 	}
+	rt.idle.L = &rt.mu
 	for g := range rt.banks {
 		rt.banks[g] = make([]*mms.Value, len(settings))
 	}
@@ -300,9 +404,10 @@ func (e *SettingGroupEngine) groupValueLocked(rt *sgcbRuntime, g uint8, i int) *
 }
 
 // setActiveLocked changes the FC=SG attribute of settings[i] to v when
-// it differs, notifying reports, logs and GOOSE. Must be called with
-// rt.mu held.
-func (e *SettingGroupEngine) setActiveLocked(ctx context.Context, rt *sgcbRuntime, i int, v *mms.Value) {
+// it differs. With notification (notifyLive) the change is made, and
+// reports, logs, GOOSE and SV notified, once rt.mu is released (unlock).
+// Must be called with rt.mu held.
+func (e *SettingGroupEngine) setActiveLocked(rt *sgcbRuntime, i int, v *mms.Value) {
 	st := rt.settings[i]
 	if st.SGKey == "" {
 		rt.banks[rt.actSG-1][i] = v
@@ -311,8 +416,8 @@ func (e *SettingGroupEngine) setActiveLocked(ctx context.Context, rt *sgcbRuntim
 	if cur := e.store.Get(st.SGKey); cur != nil && cur.Equal(v) {
 		return
 	}
-	if e.setLive != nil {
-		e.setLive(ctx, st.SGKey, v)
+	if e.notifyLive != nil {
+		rt.after = append(rt.after, sgAfter{key: st.SGKey, val: v})
 		return
 	}
 	e.store.Set(st.SGKey, v)
@@ -408,8 +513,9 @@ func (e *SettingGroupEngine) handleActSGWrite(ctx context.Context, rt *sgcbRunti
 	}
 
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	defer e.unlock(ctx, rt)
 	defer e.settleLocked(rt)
+	rt.waitIdleLocked()
 
 	// IEC 61850-7-2 16.3.2: ActSG 1..NumOfSG; out of range is
 	// parameter-value-inconsistent -> object-value-invalid (8-1 Table 23).
@@ -427,10 +533,10 @@ func (e *SettingGroupEngine) handleActSGWrite(ctx context.Context, rt *sgcbRunti
 			return fmt.Errorf("iec61850: ActSG write rejected: %w", err)
 		}
 	}
-	e.activateLocked(ctx, rt, newSG, before)
+	e.activateLocked(rt, newSG, before)
 	e.syncSGCBToStore(rt, true)
 
-	e.logger.Debug("iec61850: active SG changed", "ld", rt.ldName, "actSG", newSG)
+	rt.debugLocked("iec61850: active SG changed", "ld", rt.ldName, "actSG", newSG)
 	return nil
 }
 
@@ -441,7 +547,7 @@ func (e *SettingGroupEngine) handleActSGWrite(ctx context.Context, rt *sgcbRunti
 // or nil: a value set while the callback ran is the new group's value (how
 // applications kept their own groups before v1.18.0). Must be called
 // with rt.mu held.
-func (e *SettingGroupEngine) activateLocked(ctx context.Context, rt *sgcbRuntime, newSG uint8, before []*mms.Value) {
+func (e *SettingGroupEngine) activateLocked(rt *sgcbRuntime, newSG uint8, before []*mms.Value) {
 	old := rt.actSG
 	for i, st := range rt.settings {
 		if st.SGKey == "" {
@@ -459,7 +565,7 @@ func (e *SettingGroupEngine) activateLocked(ctx context.Context, rt *sgcbRuntime
 	}
 	rt.actSG = newSG
 	for i := range rt.settings {
-		e.setActiveLocked(ctx, rt, i, rt.banks[newSG-1][i])
+		e.setActiveLocked(rt, i, rt.banks[newSG-1][i])
 	}
 }
 
@@ -469,7 +575,7 @@ func (e *SettingGroupEngine) activateLocked(ctx context.Context, rt *sgcbRuntime
 // waits for settleLocked. Must be called with rt.mu held.
 func (e *SettingGroupEngine) liveOwnerLocked(rt *sgcbRuntime) *mms.ServerConn {
 	if rt.op == "" && rt.editSG != 0 && rt.owner != nil && e.connActive != nil && !e.connActive(rt.owner) {
-		e.logger.Debug("iec61850: edit SG released: association lost", "ld", rt.ldName)
+		rt.debugLocked("iec61850: edit SG released: association lost", "ld", rt.ldName)
 		e.releaseEditLocked(rt)
 	}
 	return rt.owner
@@ -504,8 +610,9 @@ func (e *SettingGroupEngine) handleEditSGWrite(ctx context.Context, rt *sgcbRunt
 	sc := mms.ServerConnFromContext(ctx)
 
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	defer e.unlock(ctx, rt)
 	defer e.settleLocked(rt)
+	rt.waitIdleLocked()
 
 	if err := busyLocked(rt, "EditSG"); err != nil {
 		return err
@@ -521,7 +628,7 @@ func (e *SettingGroupEngine) handleEditSGWrite(ctx context.Context, rt *sgcbRunt
 	if editSG == 0 {
 		// SelectEditSG with 0 cancels the edit (7-2 16.3.3.1).
 		e.releaseEditLocked(rt)
-		e.logger.Debug("iec61850: edit SG released", "ld", rt.ldName)
+		rt.debugLocked("iec61850: edit SG released", "ld", rt.ldName)
 		return nil
 	}
 
@@ -551,7 +658,7 @@ func (e *SettingGroupEngine) handleEditSGWrite(ctx context.Context, rt *sgcbRunt
 	e.armReservationLocked(rt)
 	e.syncSGCBToStore(rt, false)
 
-	e.logger.Debug("iec61850: edit SG selected", "ld", rt.ldName, "editSG", editSG)
+	rt.debugLocked("iec61850: edit SG selected", "ld", rt.ldName, "editSG", editSG)
 	return nil
 }
 
@@ -572,7 +679,7 @@ func (e *SettingGroupEngine) armReservationLocked(rt *sgcbRuntime) {
 	gen := rt.resvGen
 	rt.resvTime = time.AfterFunc(time.Duration(rt.resvTms)*time.Second, func() {
 		rt.mu.Lock()
-		defer rt.mu.Unlock()
+		defer e.unlock(context.Background(), rt)
 		if rt.resvGen != gen || rt.editSG == 0 {
 			return
 		}
@@ -583,7 +690,7 @@ func (e *SettingGroupEngine) armReservationLocked(rt *sgcbRuntime) {
 			rt.expired = true
 			return
 		}
-		e.logger.Debug("iec61850: edit SG released: ResvTms expired", "ld", rt.ldName)
+		rt.debugLocked("iec61850: edit SG released: ResvTms expired", "ld", rt.ldName)
 		e.releaseEditLocked(rt)
 	})
 }
@@ -599,8 +706,9 @@ func (e *SettingGroupEngine) handleCnfEditWrite(ctx context.Context, rt *sgcbRun
 	sc := mms.ServerConnFromContext(ctx)
 
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	defer e.unlock(ctx, rt)
 	defer e.settleLocked(rt)
+	rt.waitIdleLocked()
 
 	if err := busyLocked(rt, "CnfEdit"); err != nil {
 		return err
@@ -634,14 +742,14 @@ func (e *SettingGroupEngine) handleCnfEditWrite(ctx context.Context, rt *sgcbRun
 		}
 		v := e.stored(st.SEKey, st)
 		if confirmedSG == rt.actSG {
-			e.setActiveLocked(ctx, rt, i, v)
+			e.setActiveLocked(rt, i, v)
 		} else {
 			rt.banks[confirmedSG-1][i] = v
 		}
 	}
 	e.releaseEditLocked(rt)
 
-	e.logger.Debug("iec61850: edit confirmed", "ld", rt.ldName, "sg", confirmedSG)
+	rt.debugLocked("iec61850: edit confirmed", "ld", rt.ldName, "sg", confirmedSG)
 	return nil
 }
 
@@ -665,7 +773,10 @@ func (e *SettingGroupEngine) checkEditAccess(ctx context.Context, storeKey strin
 	}
 	sc := mms.ServerConnFromContext(ctx)
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	defer e.unlock(ctx, rt)
+	if write {
+		rt.waitIdleLocked()
+	}
 	owner := e.liveOwnerLocked(rt)
 	if rt.editSG == 0 {
 		return &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
@@ -779,7 +890,7 @@ func (s *Server) EnableSettingGroups(handler SettingGroupHandler) {
 	}
 
 	engine.connActive = func(sc *mms.ServerConn) bool { return s.mms == nil || s.isConnActive(sc) }
-	engine.setLive = s.SetValue
+	engine.notifyLive = s.notifyValueChanged
 	s.sgEngine = engine
 	s.store.SetEditGuard(engine.checkEditAccess)
 	s.installWriteInterceptor()
@@ -905,6 +1016,7 @@ func (e *SettingGroupEngine) SettingGroupValue(key string, group uint8) (*mms.Va
 	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	rt.waitIdleLocked()
 	return e.groupValueLocked(rt, group, i), nil
 }
 
@@ -929,9 +1041,10 @@ func (e *SettingGroupEngine) SetSettingGroupValue(ctx context.Context, key strin
 		return fmt.Errorf("iec61850: setting %q: %w: %w", key, ErrTypeMismatch, err)
 	}
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
+	defer e.unlock(ctx, rt)
+	rt.waitIdleLocked()
 	if group == rt.actSG {
-		e.setActiveLocked(ctx, rt, i, val)
+		e.setActiveLocked(rt, i, val)
 		return nil
 	}
 	rt.banks[group-1][i] = val

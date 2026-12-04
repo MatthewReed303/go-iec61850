@@ -103,6 +103,14 @@ Lifecycle:
   returned. When its context ends or an accept error is not temporary, it
   first ends the associations it serves; a temporary accept error is
   retried after a pause of 5 ms doubling up to 1 s.
+- The GOOSE and SV publishers and engines and the setting group engine
+  call the `Transport`, the `Metrics` and the `Logger` with none of their
+  locks held. A GOOSE publisher builds a frame under its lock and sends it
+  after, in the order of the frames' tickets; the GOOSE engine publishes
+  a GoCB's states in order under a lock of that GoCB that only publishing
+  takes. The setting group engine changes the FC=SG attributes of an
+  activation or a confirmed edit, as `SetValue` does, after the SGCB's
+  lock is released, while the SGCB's writes wait for it.
 - Application code (hooks, providers, handlers, `Metrics`, and what a
   variable read or write reaches) runs under a recover on the connection
   goroutines: a call that does not return normally is logged with its
