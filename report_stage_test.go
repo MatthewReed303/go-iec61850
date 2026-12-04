@@ -463,3 +463,56 @@ func TestReportEngine_EmitWithoutLogger(t *testing.T) {
 		t.Error("records kept after they were taken")
 	}
 }
+
+// A GI entry not yet sent is removed from the buffer by the next GI
+// (§17.2.2.13 Figure 28), and PurgeBuf empties it (§17.2.2.14), both
+// through the stage.
+func TestReportBufferStage_GIRemovalAndPurge(t *testing.T) {
+	buf := &appBuffer{NewMemoryReportBuffer(0, 0)}
+	srv, engine, rt := stagedServer(t, buf, ServerOptions{})
+	ctx := context.Background()
+	srv.SetValue(ctx, specModKey, mms.NewInteger(1))
+	// Enabled locally: nothing is sent, so the GI stays pending.
+	write := func(attr string, v bool) {
+		t.Helper()
+		if err := engine.HandleRCBWrite(ctx, "LD1", specBRCB, attr, mms.NewBoolean(v)); err != nil {
+			t.Fatalf("%s: %v", attr, err)
+		}
+	}
+	write("RptEna", true)
+	write("GI", true)
+	write("GI", true)
+	waitStageApplied(t, rt)
+	ids := func() []uint64 {
+		rt.stage.callMu.Lock()
+		defer rt.stage.callMu.Unlock()
+		var ids []uint64
+		for _, e := range buf.Entries() {
+			ids = append(ids, e.ID)
+		}
+		return ids
+	}
+	if got := fmt.Sprint(ids()); got != "[1 3]" {
+		t.Errorf("entries %s, want [1 3]: the first GI is removed", got)
+	}
+	write("RptEna", false)
+	write("PurgeBuf", true)
+	waitStageApplied(t, rt)
+	if got := ids(); len(got) != 0 {
+		t.Errorf("entries %v after PurgeBuf", got)
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if _, ok := rt.index.newest(); ok {
+		t.Error("index not empty after PurgeBuf")
+	}
+}
+
+// fetch answers from the stage while an append waits.
+func TestBufferStage_FetchStaged(t *testing.T) {
+	s := newBufferStage(panicBuffer{}, 0)
+	s.pushAppend(entryOf(7, 7))
+	if e, ok := s.fetch(7); !ok || e.ID != 7 {
+		t.Errorf("fetch = %d, %v", e.ID, ok)
+	}
+}

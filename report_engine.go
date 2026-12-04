@@ -248,7 +248,8 @@ func (s *Server) EnableReports() *ReportEngine {
 // and delivery goroutines and disabling all RCBs. The changes staged for
 // an application [ReportBuffer] are still applied.
 //
-// Stop waits for the engine's goroutines at most closeTaskBudget (5 s):
+// Stop waits for the engine's goroutines at most 5 seconds (since
+// v1.29.0; [Server.Close] within its own bound of 5 seconds):
 // a goroutine held by application code that does not return (a
 // ReportBuffer, the Logger's handler) is left to end once that code
 // returns, and Stop logs that it stopped waiting.

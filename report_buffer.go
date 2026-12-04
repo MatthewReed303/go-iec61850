@@ -64,14 +64,41 @@ func (e ReportEntry) EncodedSize() int {
 // creation order: the queue of a URCB and the buffer of a BRCB
 // (IEC 61850-7-2 §17.2.2.15, §17.2.3.2.3.6).
 //
-// The report engine owns the buffer: it calls the methods with the RCB's
-// lock held, one buffer per RCB, so an implementation need not be safe
-// for concurrent use. It assigns the entry IDs, keeps track of what was
-// sent and sets BufOvfl from the entries [ReportBuffer.Append]
-// discards.
+// The report engine owns the buffer, one buffer per RCB, and calls its
+// methods one at a time, so an implementation need not be safe for
+// concurrent use. It assigns the entry IDs, keeps track of what was sent
+// and sets BufOvfl from the entries [ReportBuffer.Append] discards.
 //
 // The default is [NewMemoryReportBuffer] with 1000 entries and no byte
 // limit; [ServerOptions.NewReportBuffer] installs another one.
+//
+// Since v1.29.0 the engine calls a buffer of the application (any
+// buffer that is not a [*MemoryReportBuffer]) with none of its locks
+// held, on goroutines of its own:
+//
+//   - Append, Remove and Purge are staged: the engine queues them per
+//     RCB, at most [ServerOptions.ReportBufferStage], and one goroutine
+//     per RCB applies them in the order they were made. Entries discarded
+//     by Append are accounted for when it returns.
+//   - The delivery goroutine reads an entry with Get once it has been
+//     applied; before, it is delivered from the stage.
+//   - [Server.EnableReports] reads the entries the buffer already holds
+//     with After.
+//
+// A slow or blocked buffer therefore delays only its own RCB: the
+// delivery of entries already in the buffer, and the application of the
+// stage. An entry created while the stage is full is lost and counted
+// ([ServerStats.ReportBufferStageOverflows]); the client learns of the
+// loss through BufOvfl. The engine keeps the ID, TimeOfEntry and GI flag
+// of every entry of an application buffer to answer resynchronisation
+// and EntryID without calling it. [Server.Close] waits for a buffer
+// call at most its bound, and the changes still staged when the engine
+// stops are applied by then if the buffer allows.
+// [ServerOptions.SynchronousReportBuffer] restores the calls under the
+// RCB's lock of releases before v1.29.0, and with them the issue that a
+// blocked buffer blocks the server.
+//
+// A [*MemoryReportBuffer] is called directly, with the RCB's lock held.
 //
 // An implementation that cannot keep an entry (a full disk, for a
 // persistent one) returns it from Append as discarded, so the client
@@ -113,7 +140,8 @@ const defaultRCBBufMax = 1000
 // [ReportEntry.EncodedSize] in octets. It does not survive a restart.
 //
 // A MemoryReportBuffer is not safe for concurrent use; the report engine
-// serialises its calls.
+// serialises its calls. It is the library's own code: the engine calls
+// it directly, under the RCB's lock.
 type MemoryReportBuffer struct {
 	entries    []ReportEntry
 	bytes      int

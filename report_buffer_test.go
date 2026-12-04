@@ -236,6 +236,13 @@ func TestReportBuffer_UnstorableEntrySetsBufOvfl(t *testing.T) {
 			waitStageApplied(t, rt)
 			lb.full.Store(true)
 			srv.SetValue(ctx, specModKey, mms.NewInteger(2))
+			waitStageApplied(t, rt)
+			// Disabled: EntryID shows the newest entry the buffer kept.
+			waitFor(t, func() bool {
+				v := srv.store.Get(rt.sk("EntryID"))
+				b, _ := v.OctetString()
+				return decodeEntryID(b) == 1
+			})
 			if err := engine.HandleRCBWrite(ctx, "LD1", specBRCB, "RptEna", mms.NewBoolean(true)); err != nil {
 				t.Fatal(err)
 			}

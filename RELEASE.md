@@ -1,5 +1,49 @@
 # go-iec61850 Releases
 
+## v1.29.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.28.0
+
+Policy 1.8 fix (CONC-R01, CONC-R02) for one security advisory: the report engine runs no application code while it holds its locks (IEC-3). The release is minor because of the new `ServerOptions.ReportBufferStage`, `ServerOptions.SynchronousReportBuffer`, `DefaultReportBufferStage` and `ServerStats.ReportBufferStageOverflows` (gorelease: v1.29.0), and because an application `ReportBuffer` is now called differently (see Changed; the previous behaviour is restored by an option, docs/upgrading.md). It builds on go-mms v1.16.0, as v1.28.0.
+
+This release closes IEC-3 (GHSA-vcjr-h4f7-2x9g).
+
+### Security
+
+- **GHSA-vcjr-h4f7-2x9g: application code no longer runs under the report engine's locks (IEC-3).**
+  - **Before:** the methods of a `ReportBuffer` ran with the RCB's lock held, and with the engine's lock over all RCBs held when a value changed, when the engine stopped and when an association ended. The `Logger` wrote three records under the same locks (`RCB enabled`, `RCB released after association loss`, `report buffer full, oldest entry discarded`), and the `Clock` stamped GI and integrity entries under them. A buffer whose `Append` waited (a slow disk or remote store), or a log handler that blocked, blocked `Server.SetValue` of every key and the GOOSE and SV notification after it, the value writes and controls of every association, RptEna and GI writes, the end of associations, report delivery, `ReportEngine.Stop` and `Server.Close`.
+  - **Now:**
+    - An application `ReportBuffer` (any buffer that is not a `*MemoryReportBuffer`) is staged. Under the lock, the engine records the change in its own index of the buffer's entries (ID, TimeOfEntry, GI flag) and queues it, at most `ServerOptions.ReportBufferStage` changes per BRCB (default 1000). One goroutine per BRCB applies `Append`, `Remove` and `Purge` in the order they were made, with no lock of the engine held. The delivery goroutine sends an entry from the stage while it waits, and reads it with `Get` once applied.
+    - An entry created while the stage is full is lost. As an entry the buffer cannot store, it gives BufOvfl=TRUE in the next report (IEC 61850-7-2 §17.2.3.2.2.8), and it is counted in `ServerStats.ReportBufferStageOverflows` and logged at debug level (`iec61850: report buffer stage full, entry lost`). An entry the buffer no longer has when it is to be sent is a loss in the same way.
+    - The engine's log records are written after its locks are released, and the `Clock` is read before they are taken.
+    - `ReportEngine.Stop` and `Server.Close` wait for the engine's goroutines at most 5 seconds; `Server.Shutdown` within its context, returning the context's error. A goroutine held by a buffer or log handler that does not return ends once the call returns, after applying what is still staged. `Close` logs `iec61850: close stopped waiting for the report engine` (Warn, field `error`) when it gives up.
+  - A buffer, log handler or clock that blocks now holds up only its own call: the RCB whose buffer it is, or the request that logged.
+  - `*MemoryReportBuffer`, the default, is library code and is called as before.
+
+### Changed
+
+- **An application `ReportBuffer` is called on the engine's goroutines, not under the RCB's lock.**
+  - **Before:** each method ran on the goroutine that changed the value or wrote the RCB, with the RCB's lock held; `Oldest`, `Newest` and `Len` were called too.
+  - **Now:** `Append`, `Remove` and `Purge` run on the BRCB's stage goroutine, `Get` on its delivery goroutine and `After` in `Server.EnableReports`; one call at a time, as before.
+  - **Who notices:** a buffer that relies on the lock or on the caller's goroutine, or expects `Append` to have returned when `SetValue` returns; an application whose buffer cannot keep up with more than `ReportBufferStage` changes (entries are lost with BufOvfl instead of the server blocking).
+  - **To keep the previous behaviour:** set `ServerOptions.SynchronousReportBuffer`. It brings back the issue above: a buffer call that blocks blocks the server. See docs/upgrading.md.
+
+### Added
+
+- `ServerOptions.ReportBufferStage` and `DefaultReportBufferStage` (1000).
+- `ServerOptions.SynchronousReportBuffer`.
+- `ServerStats.ReportBufferStageOverflows`.
+- docs/upgrading.md: behaviour changes between minor releases and how to restore them.
+
+### Tests
+
+- `report_engine_isolation_test.go`: while a `ReportBuffer`'s `Append` (`TestReportBuffer_BlockingAppendLeavesServerResponsive`), a log handler on each of the three records (`TestReportEngine_BlockingLogHandlerLeavesServerResponsive`) or the `Clock` stamping a GI entry (`TestReportEngine_BlockingClockOnGILeavesServerResponsive`) does not return, `SetValue` of another key and a value write of another association return within 2 s and `Close` within its bound. Each fails at v1.28.0 (all five cases also at v1.27.0).
+- `report_stage_test.go`: overflow of the stage sets BufOvfl and is counted (`TestReportBufferStage_OverflowSetsBufOvfl`); entries reach the buffer and the client in creation order (`TestReportBufferStage_KeepsOrder`); delivery while `Append` waits (`TestReportBufferStage_DeliversWhileAppendWaits`), resync to and replay of applied entries read with `Get` (`TestReportBufferStage_ReplaysAppliedEntries`), an entry gone from the buffer (`TestReportBufferStage_EntryGoneFromBufferSetsBufOvfl`), GI removal and PurgeBuf (`TestReportBufferStage_GIRemovalAndPurge`); `SynchronousReportBuffer` calls the buffer on the caller's goroutine under the RCB's lock, the default on neither (`TestReportBuffer_SynchronousRestoresCallsUnderLock`); `Stop` and `Close` take exactly their bound with a blocked buffer and leave no goroutine once it returns (`TestReportEngine_StopBoundedWithBlockedBuffer`, synctest); the stage and index (`TestBufferStage_RemoveAndPurge`, `TestBufferStage_FetchStaged`, `TestEntryIndex`).
+- `TestReportBuffer_UnstorableEntrySetsBufOvfl` and `TestReportBuffer_AdoptsExistingEntries` run staged and synchronous; `TestReportBuffer_PanicAndGoexit` waits for the stage goroutine's panic and Goexit.
+
+---
+
 ## v1.28.0
 
 **Date:** 2026-12-04

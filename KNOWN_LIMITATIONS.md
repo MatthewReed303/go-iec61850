@@ -81,6 +81,11 @@ from a peer stack is listed in [INTEROP.md](INTEROP.md) and
     restart; EntryIDs restart at 1. No persistent `ReportBuffer` ships;
     one supplied through `ServerOptions.NewReportBuffer` is continued
     after a restart.
+  - An application `ReportBuffer` is staged (since v1.29.0): changes not
+    yet applied when the process ends are lost, entries created while
+    `ServerOptions.ReportBufferStage` changes wait are lost (BufOvfl),
+    and the engine keeps the ID, time and GI flag of every entry the
+    buffer holds in memory.
   - BufTm treats FC=MX members like FC=ST: a second change of a member
     within BufTm sends the pending report. The alternative the standard
     allows for MX, replacing the value in the pending report, is not

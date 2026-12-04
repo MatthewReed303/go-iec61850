@@ -852,6 +852,7 @@ go-iec61850/
 ├── SV.md                       Sampled Values guide
 ├── TESTING.md                  Test tiers, coverage policy, fuzz regressions
 ├── docs/FEATURE-STATUS.md      Test and independent evidence per feature
+├── docs/upgrading.md           Behaviour changes and how to restore them
 └── RELEASE.md                  Changelog
 ```
 
@@ -935,6 +936,7 @@ CI runs them as root. Releases are cut by the `release.yml` workflow;
 | [COMPATIBILITY.md](COMPATIBILITY.md) | Versioning policy, supported platforms, per-stack matrix |
 | [INTEROP.md](INTEROP.md) | Interoperability tests and service matrix |
 | [docs/FEATURE-STATUS.md](docs/FEATURE-STATUS.md) | Each feature: how it is tested, which independent stacks exchanged it |
+| [docs/upgrading.md](docs/upgrading.md) | Behaviour changes between minor releases and the options that restore them |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Package layers, goroutines and ownership, platform backends |
 | [TESTING.md](TESTING.md) | Test tiers, prerequisites, coverage policy, fuzz regressions |
 | [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) | Unsupported features and constraints |
