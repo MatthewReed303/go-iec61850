@@ -5,6 +5,7 @@ package sv
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -52,6 +53,15 @@ func TestSpec_9_2_RefrTmQuality(t *testing.T) {
 	})
 
 	t.Run("clock", func(t *testing.T) {
+		// In a synctest bubble no time passes between the Clock's
+		// reading (off Run's goroutine) and the frame, so refrTm is the
+		// Clock's time exactly.
+		synctest.Test(t, func(t *testing.T) { refrTmClock(t, recv, stamp) })
+	})
+}
+
+func refrTmClock(t *testing.T, recv func(*testing.T, PublisherConfig) *Frame, stamp time.Time) {
+	{
 		pc := pubConfig()
 		pc.RefrTm = true
 		pc.NoASDU = 2
@@ -66,5 +76,5 @@ func TestSpec_9_2_RefrTmQuality(t *testing.T) {
 		if d := a1.RefrTm.Sub(a0.RefrTm); d < 249*time.Microsecond || d > 251*time.Microsecond {
 			t.Errorf("refrTm spacing %v, want 250µs", d)
 		}
-	})
+	}
 }

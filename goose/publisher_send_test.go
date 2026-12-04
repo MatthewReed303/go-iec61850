@@ -148,10 +148,12 @@ func TestPublisherHookOutsideLock(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
-			select {
-			case err := <-second:
-				t.Fatalf("the second Publish returned (%v) before the first frame was sent", err)
-			default:
+			if hook == "transport" {
+				select {
+				case err := <-second:
+					t.Fatalf("the second Publish returned (%v) before the first frame was sent", err)
+				default:
+				}
 			}
 
 			g.open()
@@ -403,6 +405,9 @@ func TestPublisherLoggerOnFirstUse(t *testing.T) {
 		if err := p.Publish(cfg.Values); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := p.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	if n := h.withs.Load(); n != 1 {
 		t.Fatalf("WithAttrs called %d times, want 1", n)

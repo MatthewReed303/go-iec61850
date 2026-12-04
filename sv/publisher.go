@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-iec61850/internal/stamp"
 	"github.com/otfabric/go-mms"
 )
 
@@ -84,7 +85,7 @@ type PublisherConfig struct {
 	// with AlignSecond, smpCnt 0 falls on the second), else 65536.
 	SmpCntWrap int
 
-	// AlignSecond starts the schedule at the next full second (of Now)
+	// AlignSecond starts the schedule at the next full second (of the host clock)
 	// with smpCnt 0, as synchronized merging units do.
 	AlignSecond bool
 
@@ -109,27 +110,48 @@ type PublisherConfig struct {
 	// [DefaultMaxBurst] frames); samples beyond it are skipped.
 	MaxBurst int
 
-	// Now is the clock (default time.Now) that paces the samples and,
-	// without Clock, stamps refrTm. Tests may substitute it.
+	// Now, when non-nil and Clock is nil, is the source of refrTm, with
+	// TimeQuality, read as Clock is. The samples are paced on the host
+	// clock (time.Now, whose monotonic reading a step of the wall clock
+	// does not change) whatever Now returns. Before v1.32.0 Now paced the
+	// samples and was called on Run's goroutine.
 	Now func() time.Time
 
 	// TimeQuality is the TimeQuality octet of refrTm without Clock.
 	// Zero uses [DefaultTimeQuality] (clock not synchronised).
 	TimeQuality uint8
 
-	// Clock, when non-nil, stamps refrTm: it is called once per frame
-	// and returns the time of the frame's last sample and its
-	// TimeQuality octet; earlier samples of the frame are stamped one
-	// sample period apart before it. The sample schedule keeps using
-	// Now, so a step of Clock does not change the sample rate. The
-	// server's SV engine sets it from ServerOptions.Clock.
+	// Clock, when non-nil, is the source of refrTm: the time and
+	// TimeQuality octet it returns stamp the frame's last sample, and
+	// earlier samples of the frame are stamped one sample period apart
+	// before it. The sample schedule stays on the host clock, so a step
+	// of Clock does not change the sample rate. The server's SV engine
+	// sets it from ServerOptions.Clock.
+	//
+	// Clock is never called by Run, nor under a lock: the publisher
+	// reads it on a goroutine of its own, at most one call at a time,
+	// whenever its last reading is older than 100 ms when a frame is
+	// stamped. A refrTm is that reading advanced by the host's monotonic
+	// clock since it was taken. When no reading is available (the first
+	// frame waits at most 10 ms for the first one) or the last one is
+	// older than 10 s (a Clock that blocks), refrTm is the host time with
+	// TimeQuality and ClockNotSynchronized set. Before v1.32.0 Clock was
+	// called on Run's goroutine for every frame.
 	Clock func() (t time.Time, quality uint8)
 
-	// Logger receives diagnostics; nil disables logging.
+	// Logger receives diagnostics; nil disables logging. Its records are
+	// delivered off Run's goroutine (see [ObservationStats]).
 	Logger *slog.Logger
 
-	// Metrics receives counters; nil disables metrics.
+	// Metrics receives counters; nil disables metrics. Its calls are
+	// delivered off Run's goroutine (see [Metrics]); [PublisherState]
+	// counts the same frames without application code.
 	Metrics Metrics
+
+	// ObservationQueue is the number of Metrics calls queued for the
+	// goroutine that makes them; zero means [DefaultObservationQueue].
+	// Negative values are invalid.
+	ObservationQueue int
 }
 
 // SampleInfo describes the sample a [PublisherConfig].Source produces.
@@ -166,13 +188,14 @@ type PublisherState struct {
 // Create it with [NewPublisher], then call [Publisher.Run]. Update,
 // UpdateSample and the Set methods are safe for concurrent use.
 type Publisher struct {
-	t       Transport
-	cfg     PublisherConfig
-	period  float64    // ns per sample
-	wrap    uint64     // smpCnt modulus, 1..65536
-	noASDU  uint64     // samples per frame, 1..65535 (cfg.NoASDU)
-	logs    lazyLogger // the logger, derived on first use
-	metrics Metrics
+	t      Transport
+	cfg    PublisherConfig
+	period float64 // ns per sample
+	wrap   uint64  // smpCnt modulus, 1..65536
+	noASDU uint64  // samples per frame, 1..65535 (cfg.NoASDU)
+	obs    *observer
+	logger *slog.Logger   // queued, with the svID attribute
+	clock  *stamp.Sampler // nil without PublisherConfig.Clock
 
 	mu       sync.Mutex
 	sample   []byte
@@ -247,8 +270,11 @@ func NewPublisher(t Transport, cfg PublisherConfig) (*Publisher, error) {
 	if cfg.MaxBurst <= 0 {
 		cfg.MaxBurst = DefaultMaxBurst
 	}
-	if cfg.Now == nil {
-		cfg.Now = time.Now
+	if cfg.ObservationQueue < 0 {
+		return nil, configErr("ObservationQueue", "negative")
+	}
+	if cfg.ObservationQueue == 0 {
+		cfg.ObservationQueue = DefaultObservationQueue
 	}
 	if cfg.TimeQuality == 0 {
 		cfg.TimeQuality = DefaultTimeQuality
@@ -276,24 +302,25 @@ func NewPublisher(t Transport, cfg PublisherConfig) (*Publisher, error) {
 
 	p := &Publisher{
 		t: t, cfg: cfg, period: 1e9 / rate, wrap: uint64(wrap), noASDU: uint64(noASDU),
-		logs:   lazyLogger{base: cfg.Logger, args: []any{"svID", cfg.SvID}},
 		sample: sample, enabled: !cfg.Disabled, smpSynch: cfg.SmpSynch, sim: cfg.Simulation,
 		wake: make(chan struct{}, 1), closed: make(chan struct{}),
 	}
-	p.metrics = guardMetricsLog(cfg.Metrics, p.log, nil)
+	p.obs = newObserver(cfg.Metrics, cfg.Logger, cfg.ObservationQueue, nil)
+	p.logger = p.obs.log.With("svID", cfg.SvID) // no application code: see ObservationStats
 	p.asdus = make([]ASDU, cfg.NoASDU)
 	p.offs = make([]int, cfg.NoASDU+1)
 	p.buf = make([]byte, 0, MaxPayload+32)
 	// Check that a frame fits before Run. Neither the Source nor the
 	// Clock is called here: a refrTm has the same size whatever its value.
 	p.cur = append(p.cur[:0], sample...)
-	src, clock := p.cfg.Source, p.cfg.Clock
-	p.cfg.Source, p.cfg.Clock = nil, nil
+	src := p.cfg.Source
+	p.cfg.Source = nil
 	_, err := p.encodeAt(nil, 0, time.Unix(0, 0), 0, cfg.SmpSynch, cfg.Simulation)
-	p.cfg.Source, p.cfg.Clock = src, clock
+	p.cfg.Source = src
 	if err != nil {
 		return nil, err
 	}
+	p.clock = stampSource(cfg.Clock, cfg.Now, cfg.TimeQuality)
 	return p, nil
 }
 
@@ -371,7 +398,7 @@ func ReservedSmpSynch(s uint8) bool { return s == 3 || s == 4 || s == 255 }
 // state is left unchanged.
 func (p *Publisher) SetSmpSynch(s uint8) {
 	if ReservedSmpSynch(s) {
-		p.log().Warn("sv: reserved smpSynch value ignored (9-2 Table 14)", "smpSynch", s)
+		p.logger.Warn("sv: reserved smpSynch value ignored (9-2 Table 14)", "smpSynch", s)
 		return
 	}
 	p.mu.Lock()
@@ -405,10 +432,27 @@ func (p *Publisher) poke() {
 }
 
 // Close stops Run. It does not close the transport.
+//
+// Close does not wait for the Metrics calls and log records already
+// queued: they are still delivered (use [Publisher.FlushObservations] to
+// wait for them), and later ones are dropped and counted.
 func (p *Publisher) Close() error {
-	p.closeMu.Do(func() { close(p.closed) })
+	p.closeMu.Do(func() {
+		close(p.closed)
+		p.obs.shut()
+	})
 	return nil
 }
+
+// ObservationStats returns the counts of the publisher's Metrics calls
+// and log records.
+func (p *Publisher) ObservationStats() ObservationStats { return p.obs.stats() }
+
+// FlushObservations waits until the Metrics calls and log records queued
+// before the call have been delivered or dropped, or until ctx is done,
+// and then returns ctx's error. Called from a Metrics method or the
+// Logger's handler, it does not wait for its own queue.
+func (p *Publisher) FlushObservations(ctx context.Context) error { return p.obs.flush(ctx) }
 
 // Run sends the stream until ctx is done (returning nil) or the
 // publisher is closed (returning nil). Transport errors are counted and
@@ -438,7 +482,7 @@ func (p *Publisher) Run(ctx context.Context) error {
 			case <-p.wake:
 			}
 		}
-		t0 := p.cfg.Now()
+		t0 := time.Now()
 		if p.cfg.AlignSecond {
 			t0 = t0.Truncate(time.Second).Add(time.Second)
 			p.mu.Lock()
@@ -448,7 +492,7 @@ func (p *Publisher) Run(ctx context.Context) error {
 		var k uint64 // next sample index relative to t0
 		for p.isEnabled() {
 			due := p.at(t0, k+p.noASDU-1)
-			if d := due.Sub(p.cfg.Now()); d > 0 {
+			if d := time.Until(due); d > 0 {
 				timer.Reset(d)
 				select {
 				case <-ctx.Done():
@@ -470,7 +514,7 @@ func (p *Publisher) Run(ctx context.Context) error {
 				default:
 				}
 			}
-			now := p.cfg.Now()
+			now := time.Now()
 			for n := 0; n < p.cfg.MaxBurst; n++ {
 				last := k + p.noASDU - 1
 				if p.at(t0, last).After(now) {
@@ -493,7 +537,7 @@ func (p *Publisher) Run(ctx context.Context) error {
 				p.nextCnt = nextSmpCnt(uint64(p.nextCnt)+skip, p.wrap)
 				p.mu.Unlock()
 				k += skip
-				p.log().Warn("sv: publisher behind schedule, samples skipped", "skipped", skip)
+				p.logger.Warn("sv: publisher behind schedule, samples skipped", "skipped", skip)
 			}
 		}
 	}
@@ -538,19 +582,19 @@ func (p *Publisher) sendFrame(t0 time.Time, k uint64) error {
 	p.buf, err = p.encodeAt(p.buf[:0], cnt, t0, k, synch, sim)
 	if err != nil {
 		p.sendErrs.Add(1)
-		p.metrics.SendError(p.cfg.SvID, err)
-		p.log().Warn("sv: encode failed", "error", err)
+		p.obs.sendError(p.cfg.SvID, err)
+		p.logger.Warn("sv: encode failed", "error", err)
 		return err
 	}
 	if err := p.t.Send(p.buf); err != nil {
 		p.sendErrs.Add(1)
-		p.metrics.SendError(p.cfg.SvID, err)
-		p.log().Debug("sv: send failed", "error", err)
+		p.obs.sendError(p.cfg.SvID, err)
+		p.logger.Debug("sv: send failed", "error", err)
 		return err
 	}
 	p.frames.Add(1)
 	p.samples.Add(p.noASDU)
-	p.metrics.FrameSent(p.cfg.SvID, p.cfg.NoASDU)
+	p.obs.frameSent(p.cfg.SvID, p.cfg.NoASDU)
 	return nil
 }
 
@@ -566,11 +610,12 @@ func (p *Publisher) encodeAt(dst []byte, cnt uint16, t0 time.Time, k uint64, syn
 	if p.cfg.Source != nil {
 		p.src = p.src[:0]
 	}
-	// refrTm: the schedule time, or Clock's time of the last sample.
+	// refrTm: the schedule time, or the Clock's time of the last
+	// sample (read off this goroutine: see PublisherConfig.Clock).
 	var wall, last time.Time
 	tq := p.cfg.TimeQuality
-	if p.cfg.RefrTm && p.cfg.Clock != nil {
-		wall, tq = p.cfg.Clock()
+	if p.cfg.RefrTm && p.clock != nil {
+		wall, tq = p.clock.Now(time.Now(), true)
 		last = p.at(t0, k+p.noASDU-1)
 	}
 	for i := range n {
@@ -580,7 +625,7 @@ func (p *Publisher) encodeAt(dst []byte, cnt uint16, t0 time.Time, k uint64, syn
 		*a = ASDU{SvID: p.cfg.SvID, DatSet: p.cfg.DatSet, SmpCnt: c, ConfRev: p.cfg.ConfRev, SmpSynch: synch, Sample: p.cur}
 		if p.cfg.RefrTm {
 			a.RefrTm, a.RefrTmQuality, a.HasRefrTm = ti, tq, true
-			if p.cfg.Clock != nil {
+			if p.clock != nil {
 				a.RefrTm = wall.Add(ti.Sub(last))
 			}
 		}
@@ -607,9 +652,3 @@ func (p *Publisher) encodeAt(dst []byte, cnt uint16, t0 time.Time, k uint64, syn
 	}
 	return AppendFrame(dst, &f)
 }
-
-// log returns the publisher's logger. It is derived from Config.Logger on
-// first use, never in NewPublisher: Logger.With runs the Handler's
-// WithAttrs, which is application code, and an engine creates
-// publishers under its control block lock.
-func (p *Publisher) log() *slog.Logger { return p.logs.get() }

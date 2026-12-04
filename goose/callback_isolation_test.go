@@ -103,9 +103,14 @@ func TestSubscription_ObservationsNotUnderLock(t *testing.T) {
 	}
 	sub.mu.Unlock()
 	sub.expire(key, gen)
+	if err := s.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	metrics.check(t, "Metrics")
 	logs.check(t, "Logger")
-	clock.check(t, "clock")
+	if h := clock.held.Load(); h != 0 {
+		t.Errorf("%d clock calls made under the subscription's lock", h)
+	}
 	if c := sub.Counters(); c.StreamsRefused != 1 {
 		t.Errorf("StreamsRefused = %d, want 1", c.StreamsRefused)
 	}
@@ -322,6 +327,9 @@ func TestObservations_BeyondTheArray(t *testing.T) {
 		o.event(eventObservation{gocbRef: ref})
 	}
 	o.report(s)
+	if err := s.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Equal(m.refs, want) {
 		t.Errorf("reported %v, want %v", m.refs, want)
 	}

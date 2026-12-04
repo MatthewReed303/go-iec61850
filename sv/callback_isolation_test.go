@@ -56,6 +56,9 @@ func TestSubscription_EventMetricsNotUnderLock(t *testing.T) {
 	for _, cnt := range []uint16{0, 5, 9} { // a new stream, then gaps: events beyond the queue of 1
 		s.HandleFrame(frameWith(t, nil, cnt))
 	}
+	if err := s.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if m.n.Load() < 2 {
 		t.Fatalf("%d Event calls, want at least 2", m.n.Load())
 	}

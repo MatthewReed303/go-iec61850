@@ -110,6 +110,9 @@ func TestMetrics_CallbackRecovered(t *testing.T) {
 		t.Errorf("%d events queued, want 3", n)
 	}
 	// Per frame: FrameReceived, and Event for each event queued.
+	if err := s.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if got := s.CallbacksRecovered(); got != 5 {
 		t.Errorf("CallbacksRecovered = %d, want 5", got)
 	}

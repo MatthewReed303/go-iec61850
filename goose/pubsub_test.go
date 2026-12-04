@@ -551,6 +551,9 @@ func TestSubscriberFiltersAndSimulation(t *testing.T) {
 	if evs := h.drain(); len(evs) != 0 {
 		t.Fatalf("filtered frames produced %v", kinds(evs))
 	}
+	if err := h.s.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	m.mu.Lock()
 	if m.dropped["filtered"] != 4 || m.dropped["simulation"] != 1 {
 		t.Errorf("dropped = %v", m.dropped)
@@ -590,6 +593,9 @@ func TestSubscriberOnlyStateChangesAndOverflow(t *testing.T) {
 	h.seq(2, 0) // dropped (queue full)
 	if s := h.sub.Supervision()[0]; s.DroppedEvents != 1 || s.Messages != 3 || s.StateChanges != 2 {
 		t.Errorf("supervision %+v", s)
+	}
+	if err := h.s.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	m.mu.Lock()
 	if m.droppedEvents != 1 {

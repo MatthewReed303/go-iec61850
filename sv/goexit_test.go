@@ -7,43 +7,65 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-// A Now that calls runtime.Goexit in a timeout check ends the
-// supervision goroutine: it is counted, a new one supervises on, and Run
-// returns when its context ends.
-func TestSupervision_Goexit(t *testing.T) {
-	var calls atomic.Int32
-	s, err := NewSubscriber(NewHub().NewPort(MAC{}), SubscriberConfig{
-		SupervisionInterval: time.Millisecond,
-		Now: func() time.Time {
-			if calls.Add(1) == 1 {
-				runtime.Goexit()
-			}
-			return time.Now()
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- s.Run(ctx) }()
-	deadline := time.After(5 * time.Second)
-	for calls.Load() < 3 {
-		select {
-		case <-deadline:
-			t.Fatal("supervision stopped after the Goexit")
-		case <-time.After(time.Millisecond):
+// A Metrics.Event that calls runtime.Goexit for a timeout ends only the
+// goroutine that delivers the observations: it is counted, the next
+// observation is delivered on a new goroutine, supervision goes on, and
+// Run returns when its context ends.
+func TestSupervision_MetricsGoexit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &goexitTimeouts{}
+		hub := NewHub()
+		port, tx := hub.NewPort(MAC{}), hub.NewPort(MAC{2, 0, 0, 0, 0, 9})
+		s, err := NewSubscriber(port, SubscriberConfig{SupervisionInterval: time.Millisecond, Metrics: m})
+		if err != nil {
+			t.Fatal(err)
 		}
+		sub, err := s.Subscribe(SubscriptionConfig{Timeout: 10 * time.Millisecond})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- s.Run(ctx) }()
+		synctest.Wait()
+		for range 2 { // two timeouts of the stream
+			if err := tx.Send(frameWith(t, nil, 1)); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if err := s.FlushObservations(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if st := sub.Stats(); len(st) != 1 || st[0].Timeouts != 2 {
+			t.Errorf("stats %+v, want two timeouts", st)
+		}
+		if n := m.calls.Load(); n != 2 {
+			t.Errorf("%d timeout calls, want 2", n)
+		}
+		if s.CallbacksRecovered() != 2 || s.ObservationStats().Exited != 2 {
+			t.Errorf("CallbacksRecovered = %d, ObservationStats %+v; want 2 exits", s.CallbacksRecovered(), s.ObservationStats())
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run = %v", err)
+		}
+		_ = s.Close()
+	})
+}
+
+type goexitTimeouts struct {
+	NopMetrics
+	calls atomic.Int32
+}
+
+func (m *goexitTimeouts) Event(_ string, kind EventKind, _ bool) {
+	if kind == EventTimeout {
+		m.calls.Add(1)
+		runtime.Goexit()
 	}
-	if s.CallbacksRecovered() != 1 {
-		t.Errorf("CallbacksRecovered = %d, want 1", s.CallbacksRecovered())
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Errorf("Run = %v", err)
-	}
-	_ = s.Close()
 }

@@ -156,7 +156,6 @@ func TestGoldenPublisher(t *testing.T) {
 		SmpRate: 80, SmpMod: SmpPerPeriod, NoASDU: 2, SmpSynch: SmpSynchLocal,
 		RefrTm: true, SendSmpRate: true, SendSmpMod: true, GmIdentity: &gm,
 		Layout: LELayout, Sample: s.Append(nil), TimeQuality: 0x0a,
-		Now: func() time.Time { return t0 },
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -3,6 +3,7 @@
 package sv
 
 import (
+	"context"
 	"runtime"
 	"testing"
 	"time"
@@ -52,4 +53,9 @@ func handleSync(t testing.TB, s *Subscriber, raw []byte) {
 	t.Helper()
 	s.HandleFrame(raw)
 	waitASDUs(t, s)
+	// The Metrics calls of the frame are delivered (off the receiving
+	// goroutine) before the test reads them.
+	if err := s.FlushObservations(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }

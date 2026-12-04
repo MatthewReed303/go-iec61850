@@ -54,6 +54,12 @@ func TestMaxStreams_Boundaries(t *testing.T) {
 				if got := sub.Counters().StreamsRefused; got != refused {
 					t.Errorf("StreamsRefused = %d, want %d", got, refused)
 				}
+				if err := s.FlushObservations(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if c := s.Counters(); c.DroppedStreams != refused {
+					t.Errorf("Counters().DroppedStreams = %d, want %d", c.DroppedStreams, refused)
+				}
 				m.mu.Lock()
 				defer m.mu.Unlock()
 				if got := m.dropped["streams"]; got != int(refused) {

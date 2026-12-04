@@ -78,6 +78,9 @@ func TestPublisherLoggerOnFirstUse(t *testing.T) {
 	}
 	p.SetSmpSynch(3)
 	p.SetSmpSynch(255)
+	if err := p.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if !h.logged("sv: reserved smpSynch value ignored (9-2 Table 14) svID=MU01") {
 		t.Errorf("records %q", *h.records)
 	}
