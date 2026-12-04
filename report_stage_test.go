@@ -390,10 +390,11 @@ func (b *lockProbeBuffer) Append(e ReportEntry) []ReportEntry {
 	return b.MemoryReportBuffer.Append(e)
 }
 
-// By default an application buffer is called on the engine's goroutine
-// with no lock held; SynchronousReportBuffer restores the calls on the
-// goroutine of SetValue with the RCB's lock held.
-func TestReportBuffer_SynchronousRestoresCallsUnderLock(t *testing.T) {
+// An application buffer is called on the engine's goroutine with no lock
+// held, also with SynchronousReportBuffer set: since v1.32.0 no option
+// restores the calls on the goroutine of SetValue with the RCB's lock
+// held (ADR-0021).
+func TestReportBuffer_SynchronousOptionIgnored(t *testing.T) {
 	for _, synchronous := range []bool{false, true} {
 		t.Run(fmt.Sprintf("synchronous=%v", synchronous), func(t *testing.T) {
 			buf := &lockProbeBuffer{MemoryReportBuffer: NewMemoryReportBuffer(0, 0), appended: make(chan struct{}, 1)}
@@ -406,9 +407,9 @@ func TestReportBuffer_SynchronousRestoresCallsUnderLock(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("Append was not called")
 			}
-			if buf.sameG.Load() != synchronous || buf.locked.Load() != synchronous {
-				t.Errorf("on the caller's goroutine %v, under the RCB's lock %v; want %v",
-					buf.sameG.Load(), buf.locked.Load(), synchronous)
+			if buf.sameG.Load() || buf.locked.Load() {
+				t.Errorf("SynchronousReportBuffer %v: on the caller's goroutine %v, under the RCB's lock %v; want neither",
+					synchronous, buf.sameG.Load(), buf.locked.Load())
 			}
 		})
 	}

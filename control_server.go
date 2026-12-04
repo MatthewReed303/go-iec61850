@@ -1504,7 +1504,7 @@ func (s *Server) defaultOperate(ctx context.Context, reg *controlRegistration, r
 	}
 	s.controlSetValue(ctx, stKey("stVal"), val)
 	if s.hasST(reg, "t") {
-		s.controlSetValue(ctx, stKey("t"), stampUTC(s.clock))
+		s.controlSetValue(ctx, stKey("t"), stampUTC(s.engineClock()))
 	}
 	if s.hasST(reg, "ctlNum") {
 		s.controlSetValue(ctx, stKey("ctlNum"), mms.NewUnsigned(uint64(req.CtlNum)))

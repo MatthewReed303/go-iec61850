@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-mms"
@@ -116,7 +117,15 @@ func TestSpec_7_2_18_2_1_3_ConfRevZero(t *testing.T) {
 // TestSpec_8_1_A3_ServerFixedOffs: a GSEControl with fixedOffs="true"
 // is published with the fixed-length encoding: frame lengths do not
 // change with the values (GSE-11).
+//
+// It runs in a bubble: the first state's T waits (at most 10 ms of the
+// bubble's clock) for the server clock's first reading, so it carries
+// the configured TimeQuality however busy the host is.
 func TestSpec_8_1_A3_ServerFixedOffs(t *testing.T) {
+	synctest.Test(t, testServerFixedOffs)
+}
+
+func testServerFixedOffs(t *testing.T) {
 	srv := gooseServerFromCID(t, `<GSEControl name="gcbAll"`, `<GSEControl fixedOffs="true" name="gcbAll"`)
 	hub := goose.NewHub()
 	rx := hub.NewPort(goose.MAC{})

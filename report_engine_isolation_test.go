@@ -262,8 +262,9 @@ func TestReportEngine_BlockingLogHandlerLeavesServerResponsive(t *testing.T) {
 	}
 }
 
-// A Clock whose Now does not return when a GI entry is stamped holds up
-// only the GI write.
+// A Clock whose Now does not return holds no report work: the server's
+// sampler reads it (since v1.32.0; before, it held up the GI write that
+// stamped an entry). The GI write returns while Now is held.
 func TestReportEngine_BlockingClockOnGILeavesServerResponsive(t *testing.T) {
 	clk := &blockingClock{entered: make(chan struct{}), release: make(chan struct{})}
 	srv := isolationServer(t, ServerOptions{Clock: clk})
@@ -275,12 +276,20 @@ func TestReportEngine_BlockingClockOnGILeavesServerResponsive(t *testing.T) {
 
 	calls := &isolationCalls{t: t}
 	clk.armed.Store(true)
+	// The last reading ages past its refresh: the GI entry's stamp asks
+	// the sampler for a new one.
+	time.Sleep(200 * time.Millisecond)
+	wrote := make(chan struct{})
 	calls.start(func() {
-		// Close may disable the RCB before the GI write goes on: the
-		// write's answer is not what is checked.
+		defer close(wrote)
 		_ = rawWrite(owner, specBRCB+"$GI", mms.NewBoolean(true))
 	})
 	awaitEntered(t, clk.entered, "Clock.Now")
+	select {
+	case <-wrote:
+	case <-time.After(5 * time.Second):
+		t.Error("the GI write waits for the Clock")
+	}
 
 	checkServerResponsive(calls, srv, other)
 	calls.finish(clk.release)

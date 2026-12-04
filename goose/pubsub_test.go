@@ -325,8 +325,17 @@ func TestPublisherSendErrorsKeepHeartbeat(t *testing.T) {
 	if n < 3 {
 		t.Errorf("only %d send attempts", n)
 	}
-	if err := p.Publish(c.Values); err == nil {
-		t.Error("Publish did not report send error")
+	// Publish does not wait for the Transport: the error is counted.
+	before := p.State().SendErrors
+	if err := p.Publish(c.Values); err != nil {
+		t.Errorf("Publish = %v", err)
+	}
+	flushSends(t, p)
+	if st := p.State(); st.SendErrors != before+1 || st.Sent != 0 {
+		t.Errorf("state %+v, want one more send error (%d before)", st, before)
+	}
+	if err := p.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

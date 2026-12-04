@@ -16,6 +16,7 @@ import (
 	"github.com/otfabric/go-mms"
 
 	"github.com/otfabric/go-iec61850/internal/goid"
+	"github.com/otfabric/go-iec61850/internal/obs"
 	"github.com/otfabric/go-iec61850/internal/servermodel"
 	"github.com/otfabric/go-iec61850/scl"
 )
@@ -61,6 +62,7 @@ import (
 // the MMS read/write callbacks. Call [Server.Close] for orderly
 // shutdown of runtime engines when the server is no longer needed.
 type Server struct {
+	logs   *obs.Logs
 	logger *slog.Logger
 	model  *servermodel.Model
 	store  *servermodel.ValueStore
@@ -80,7 +82,6 @@ type Server struct {
 	reportEngine       *ReportEngine
 	reportMaxPDU       int // MMS MaxPDUSize bounding one InformationReport
 	newReportBuffer    func(ldName, rcbItemID string) ReportBuffer
-	syncReportBuffer   bool   // ServerOptions.SynchronousReportBuffer
 	reportBufferStage  int    // ServerOptions.ReportBufferStage
 	minIntgPd          uint32 // ms; ServerOptions.MinIntegrityPeriod, 0 = no minimum
 	sgEngine           *SettingGroupEngine
@@ -124,7 +125,8 @@ type Server struct {
 
 	// clock stamps protocol values (ServerOptions.Clock); nil is
 	// SystemClock. Timers never use it.
-	clock Clock
+	sampled lazySampledClock // engineClock
+	clock   Clock
 
 	// sec is the Authorizer and the SecurityEvents observer.
 	sec *serverSecurity
@@ -163,16 +165,31 @@ type servedConn struct {
 // ([mms.ErrCallbackExited]); a control it held is released and OnDisconnect
 // is called. On a goroutine of the server's own (a CommandTermination's
 // OnExecute, a time activated operate, the report and log engines, the
-// GOOSE and SV publishers) it ends that one piece of work: a control's
-// execution ends with a negative CommandTermination, a report engine
-// loop is started again, a publisher stops. On these goroutines a Clock
-// or report buffer that panics is answered as the system clock and an
-// empty buffer (since v1.25.0); on a request it refuses the request.
+// SV publishers) it ends that one piece of work: a control's execution
+// ends with a negative CommandTermination, a report engine loop is
+// started again, an SV publisher stops. A GOOSE publisher's Transport is
+// called by a goroutine of the publisher: a call that ends it is counted
+// as a send error, and the next frame is sent (since v1.32.0). A report
+// buffer that panics is answered as an empty buffer (since v1.25.0).
+// The Clock is read by a goroutine of its own and never by a request or
+// an engine (since v1.32.0, see [ServerOptions].Clock): a Clock that
+// panics or calls runtime.Goexit is logged and counted, and the stamps
+// it would have given are the host time, flagged ClockNotSynchronized.
 type ServerOptions struct {
 	// Logger, when non-nil, enables structured logging. When
-	// [ServerOptions.MMS].Logger is also nil, this logger is passed
-	// through to the underlying [mms.Server]. ISO transport logging
-	// ([iso.WithLogger]) is independent and is not set from here.
+	// [ServerOptions.MMS].Logger is also nil, the server's logger is
+	// passed through to the underlying [mms.Server]. ISO transport
+	// logging ([iso.WithLogger]) is independent and is not set from here.
+	//
+	// The Logger's handler is called on a goroutine of the server, one
+	// record at a time, never on the goroutine that logs: a record is
+	// queued (at most 256), and one that finds the queue full is dropped
+	// and counted ([ServerStats].LogRecordsDropped). Enabled is answered
+	// from the handler's last answer for that level (a level it declined
+	// is asked again after a second). [Server.FlushLogs] waits for the
+	// queue. Before v1.32.0 the handler was called on the goroutine that
+	// logged: the goroutines of the associations, the engines and the
+	// accept loop.
 	Logger *slog.Logger
 
 	// Identity, when non-nil, registers the MMS Identify handler so
@@ -243,15 +260,18 @@ type ServerOptions struct {
 	// [DefaultReportBufferStage] (1000). Since v1.29.0.
 	ReportBufferStage int
 
-	// SynchronousReportBuffer, when true, calls a [ReportBuffer] that
-	// [ServerOptions.NewReportBuffer] returns directly, with the report
-	// engine's locks held, as releases before v1.29.0 did. It restores
-	// the previous behaviour, and with it the issue that v1.29.0 fixed:
-	// a buffer call that does not return then blocks [Server.SetValue]
-	// of every key, the value writes and controls of every association,
-	// report delivery, the end of associations, and [Server.Close]. Set
-	// it only for a buffer that returns at once and relies on being
-	// called on the goroutine that changes the value. Since v1.29.0.
+	// SynchronousReportBuffer is ignored: a [ReportBuffer] that
+	// [ServerOptions.NewReportBuffer] returns is always staged (see
+	// NewReportBuffer).
+	//
+	// Deprecated: from v1.29.0 to v1.31.0 it made the report engine call
+	// the buffer with its locks held, on the goroutine that changed the
+	// value, as releases before v1.29.0 did; a buffer call that did not
+	// return then blocked [Server.SetValue] of every key, the writes and
+	// controls of every association, report delivery and [Server.Close].
+	// No option restores that. A buffer that relied on being called on
+	// the goroutine of SetValue reads its context from the [ReportEntry]
+	// instead.
 	SynchronousReportBuffer bool
 
 	// Metrics, when non-nil, receives the MMS request and connection
@@ -272,6 +292,18 @@ type ServerOptions struct {
 	// "clock not synchronised". Timers (sboTimeout, operTm, IntgPd,
 	// BufTm, ResvTms) run on the monotonic clock and ignore it; see
 	// [Clock].
+	//
+	// The server's goroutines (the requests of the associations, the
+	// control model, the engines) do not call the Clock: it is read on a
+	// goroutine of the server, at most one call at a time, whenever its
+	// last reading is older than 100 ms when a stamp is needed, and a
+	// stamp is that reading advanced by the host's monotonic clock. When
+	// no reading is available (the first stamp waits at most 100 ms for
+	// the first one) or the last one is older than 10 s (a Clock that
+	// blocks), the stamp is the host time with ClockNotSynchronized and
+	// 10 bits of accuracy. A step of the Clock shows in the stamps within
+	// 100 ms. Before v1.32.0 the goroutine that stamped called Now and
+	// Quality.
 	Clock Clock
 
 	// MaxConnections bounds the connections [Server.ListenAndServe]
@@ -361,6 +393,12 @@ type ServerStats struct {
 	// the stage of an application [ReportBuffer] was full (see
 	// [ServerOptions.ReportBufferStage]). Since v1.29.0.
 	ReportBufferStageOverflows uint64
+
+	// LogRecordsDropped counts the log records of the server (and of the
+	// MMS server, when it uses the server's logger) that were not
+	// delivered to the Logger's handler because its queue was full
+	// (see [ServerOptions].Logger). Since v1.32.0.
+	LogRecordsDropped uint64
 }
 
 // Stats returns the counters of the server. It is safe to call from any
@@ -374,8 +412,15 @@ func (s *Server) Stats() ServerStats {
 		ConnectionsRefused:         s.connsRefused.Load(),
 		CallbacksRecovered:         s.cb.count(),
 		ReportBufferStageOverflows: s.reportStageOverflows.Load(),
+		LogRecordsDropped:          s.logs.Stats().Dropped,
 	}
 }
+
+// FlushLogs waits until the log records of the server queued before the
+// call have been delivered to the Logger's handler (or dropped), or
+// until ctx is done, and then returns ctx's error. Called from the
+// handler, it does not wait for its own queue. Since v1.32.0.
+func (s *Server) FlushLogs(ctx context.Context) error { return s.logs.Flush(ctx) }
 
 // NewServer creates an IEC 61850 server from the given data model.
 //
@@ -391,10 +436,11 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 		return nil, fmt.Errorf("iec61850: model validation failed (%d errors): %w", len(errs), errors.Join(errs...))
 	}
 
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.New(discardHandler{})
-	}
+	// The server's records reach the application's handler on a
+	// goroutine of their own: no request, worker or engine goroutine
+	// waits for the handler (CONC-R02).
+	logs := obs.NewLogs(opts.Logger, nil)
+	logger := logs.Logger()
 
 	mmsOpts := opts.MMS
 	if mmsOpts.Logger == nil {
@@ -459,6 +505,7 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 	}
 
 	s := &Server{
+		logs:               logs,
 		logger:             logger,
 		model:              model,
 		store:              vs,
@@ -471,7 +518,6 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 		reportMaxPDU:       mmsOpts.MMS.MaxPDUSize,
 		clock:              clockOrSystem(opts.Clock),
 		newReportBuffer:    opts.NewReportBuffer,
-		syncReportBuffer:   opts.SynchronousReportBuffer,
 		reportBufferStage:  opts.ReportBufferStage,
 		minIntgPd:          minIntgPdMillis(opts.MinIntegrityPeriod),
 		maxConns:           maxConns,
@@ -493,13 +539,15 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 	return s, nil
 }
 
-// engineClock is the server's Clock under the guard, for the report,
-// journal, setting group, GOOSE and SV engines: their goroutines have no
-// request to refuse, so a Now or Quality that panics is logged, counted
-// and answered by [SystemClock]. On a request's goroutine the clock is
-// used as it is, and the request is refused (see [ServerOptions]).
+// engineClock is the server's Clock as the server's goroutines use it:
+// the report, journal, setting group, GOOSE and SV engines, the control
+// model and the requests of the associations. ServerOptions.Clock is read
+// by a sampler under the guard (a Now or Quality that panics is logged,
+// counted and answered by [SystemClock]); see sampledClock. Before
+// v1.32.0 these goroutines called the Clock themselves, and on a
+// request's goroutine a Clock that panicked refused the request.
 func (s *Server) engineClock() Clock {
-	return clockOrSystem(guardClock(s.clock, s.cb))
+	return s.sampled.get(clockOrSystem(guardClock(s.clock, s.cb)))
 }
 
 // Model returns the server's data model. The returned pointer is
@@ -538,7 +586,7 @@ func (s *Server) notifyValueChanged(ctx context.Context, storeKey string) {
 		s.reportEngine.NotifyValueChanged(ctx, storeKey)
 	}
 	if s.journalEngine != nil {
-		s.journalEngine.LogValueWrite(ctx, storeKey, clockOrSystem(s.clock).Now())
+		s.journalEngine.LogValueWrite(ctx, storeKey, s.engineClock().Now())
 	}
 	if s.gooseEngine != nil {
 		s.gooseEngine.notify(storeKey)
@@ -634,7 +682,7 @@ func (s *Server) installWriteInterceptor() {
 		// A client write is logged like a local one (IEC 61850-7-2
 		// §17.3.4: the log is triggered as reporting is).
 		if s.journalEngine != nil {
-			s.journalEngine.LogValueWrite(ctx, storeKey, clockOrSystem(s.clock).Now())
+			s.journalEngine.LogValueWrite(ctx, storeKey, s.engineClock().Now())
 		}
 		if s.reportEngine != nil {
 			s.reportEngine.NotifyValueChanged(ctx, storeKey)
@@ -757,11 +805,24 @@ func (s *Server) close(ctx context.Context) error {
 			}
 		}
 	}
+	// The publishers' goroutines are waited for within ctx: an SV
+	// publisher's Transport or Source that does not return is abandoned
+	// (before v1.32.0 Close waited for it without a bound).
 	if s.gooseEngine != nil {
-		s.gooseEngine.Stop()
+		if gerr := s.gooseEngine.stop(ctx); gerr != nil {
+			s.logger.Warn("iec61850: close stopped waiting for the GOOSE publishers", "error", gerr)
+			if err == nil {
+				err = gerr
+			}
+		}
 	}
 	if s.svEngine != nil {
-		s.svEngine.Stop()
+		if serr := s.svEngine.stop(ctx); serr != nil {
+			s.logger.Warn("iec61850: close stopped waiting for the SV publishers", "error", serr)
+			if err == nil {
+				err = serr
+			}
+		}
 	}
 	if s.journalEngine != nil {
 		s.journalEngine.stop()

@@ -34,7 +34,7 @@ func TestMaxStreams_Boundaries(t *testing.T) {
 		for _, n := range []int{c.limit - 1, c.limit, c.limit + 1} {
 			t.Run(fmt.Sprintf("MaxStreams=%d/streams=%d", c.maxStreams, n), func(t *testing.T) {
 				m := &countMetrics{}
-				s, err := NewSubscriber(nil, SubscriberConfig{Metrics: m})
+				s, err := NewSubscriber(nil, SubscriberConfig{Metrics: m, ObservationQueue: DefaultObservationQueue + 8*n})
 				if err != nil {
 					t.Fatal(err)
 				}

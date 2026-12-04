@@ -12,6 +12,8 @@ import (
 
 	"github.com/otfabric/go-mms"
 	"github.com/otfabric/go-mms/transport/iso"
+
+	"github.com/otfabric/go-iec61850/internal/obs"
 )
 
 // clientState tracks the connection lifecycle.
@@ -43,7 +45,8 @@ const (
 type Client struct {
 	mu     sync.RWMutex
 	state  clientState
-	logger *slog.Logger
+	logs   *obs.Logs
+	logger *slog.Logger // logs.Logger()
 	opts   ClientOptions
 	cache  *modelCache // nil when CacheNone
 
@@ -105,10 +108,8 @@ func dialMMSOptions(opts DialOptions, logger *slog.Logger) mms.DialOptions {
 // The context controls the connection timeout. The caller must call
 // [Client.Close] when done.
 func Dial(ctx context.Context, addr string, opts DialOptions) (*Client, error) {
-	logger := opts.Logger
-	if logger == nil {
-		logger = discardLogger()
-	}
+	logs := obs.NewLogs(opts.Logger, nil)
+	logger := logs.Logger()
 
 	logger.Info("iec61850: dialing", "addr", addr)
 
@@ -155,6 +156,7 @@ func Dial(ctx context.Context, addr string, opts DialOptions) (*Client, error) {
 	}
 
 	c := &Client{
+		logs:       logs,
 		logger:     logger,
 		mmsClient:  mmsClient,
 		ownsClient: true,
@@ -185,10 +187,7 @@ func NewClient(mmsClient *mms.Client, opts ClientOptions) (*Client, error) {
 		return nil, fmt.Errorf("iec61850: new client: nil mms client")
 	}
 
-	logger := opts.Logger
-	if logger == nil {
-		logger = discardLogger()
-	}
+	logs := obs.NewLogs(opts.Logger, nil)
 
 	var cache *modelCache
 	if opts.Cache != CacheNone {
@@ -196,7 +195,8 @@ func NewClient(mmsClient *mms.Client, opts ClientOptions) (*Client, error) {
 	}
 
 	return &Client{
-		logger:     logger,
+		logs:       logs,
+		logger:     logs.Logger(),
 		mmsClient:  mmsClient,
 		ownsClient: false,
 		opts:       opts,
@@ -204,6 +204,12 @@ func NewClient(mmsClient *mms.Client, opts ClientOptions) (*Client, error) {
 		iedName:    opts.IEDName,
 	}, nil
 }
+
+// FlushLogs waits until the log records of the client queued before the
+// call have been delivered to the Logger's handler (or dropped), or
+// until ctx is done, and then returns ctx's error (see
+// [ClientOptions].Logger). Since v1.32.0.
+func (c *Client) FlushLogs(ctx context.Context) error { return c.logs.Flush(ctx) }
 
 // Close performs a graceful shutdown of the IEC 61850 client.
 //

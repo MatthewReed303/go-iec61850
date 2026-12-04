@@ -3,9 +3,12 @@
 package iec61850
 
 import (
+	"sync"
 	"time"
 
 	"github.com/otfabric/go-mms"
+
+	"github.com/otfabric/go-iec61850/internal/stamp"
 )
 
 // Clock is the source of the protocol timestamps the client and server
@@ -99,17 +102,75 @@ func clockOrSystem(c Clock) Clock {
 // stampUTC is a UtcTime of c's current time and quality (IEC 61850-8-1
 // 8.1.3.7). A nil c is [SystemClock].
 func stampUTC(c Clock) *mms.Value {
-	c = clockOrSystem(c)
-	t := c.Now()
-	return mms.NewUTCTimeWithQuality(t, encodeTimeQuality(c.Quality()))
+	t, q := stampOf(clockOrSystem(c))
+	return mms.NewUTCTimeWithQuality(t, q)
 }
 
 // stampFunc adapts c to the func() (time.Time, uint8) of the goose and
 // sv publishers.
 func stampFunc(c Clock) func() (time.Time, uint8) {
 	c = clockOrSystem(c)
-	return func() (time.Time, uint8) {
-		t := c.Now()
-		return t, encodeTimeQuality(c.Quality())
+	return func() (time.Time, uint8) { return stampOf(c) }
+}
+
+// stampOf returns c's time and TimeQuality octet, from one reading when
+// c is a sampledClock.
+func stampOf(c Clock) (time.Time, uint8) {
+	if sc, ok := c.(sampledClock); ok {
+		return sc.stamp()
 	}
+	t := c.Now()
+	return t, encodeTimeQuality(c.Quality())
+}
+
+// serverClockFirstWait bounds how long the server's first stamp waits for
+// the first reading of ServerOptions.Clock.
+const serverClockFirstWait = 100 * time.Millisecond
+
+// sampledClock is the server's Clock as its goroutines use it: a
+// [stamp.Sampler] of ServerOptions.Clock (under the guard). Now and
+// Quality call no application code: the Clock is read on the sampler's
+// goroutine, at most one call at a time, when the last reading is older
+// than 100 ms; a stamp is that reading advanced by the host's monotonic
+// clock, and without a reading of the last 10 s (a Clock that blocks) it
+// is the host time, flagged ClockNotSynchronized.
+type sampledClock struct{ s *stamp.Sampler }
+
+func newSampledClock(c Clock) sampledClock {
+	read := stampFunc(c)
+	return sampledClock{s: stamp.NewWait(read, encodeTimeQuality(systemClockQuality), serverClockFirstWait)}
+}
+
+func (c sampledClock) stamp() (time.Time, uint8) { return c.s.Now(time.Now(), true) }
+
+func (c sampledClock) Now() time.Time {
+	t, _ := c.stamp()
+	return t
+}
+
+func (c sampledClock) Quality() TimeQuality {
+	_, q := c.stamp()
+	return decodeTimeQuality(q)
+}
+
+// decodeTimeQuality is the TimeQuality of a UtcTime quality octet.
+func decodeTimeQuality(qb uint8) TimeQuality {
+	return TimeQuality{
+		LeapSecondKnown:      qb&0x80 != 0,
+		ClockFailure:         qb&0x40 != 0,
+		ClockNotSynchronized: qb&0x20 != 0,
+		TimeAccuracy:         int(qb & 0x1F),
+	}
+}
+
+// lazySampledClock builds the sampledClock of a server on first use, from
+// the Clock it has then.
+type lazySampledClock struct {
+	once sync.Once
+	c    sampledClock
+}
+
+func (l *lazySampledClock) get(c Clock) sampledClock {
+	l.once.Do(func() { l.c = newSampledClock(c) })
+	return l.c
 }

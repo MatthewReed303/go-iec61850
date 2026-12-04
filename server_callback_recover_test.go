@@ -516,10 +516,11 @@ func (c *armedClock) Now() time.Time {
 
 func (c *armedClock) Quality() TimeQuality { return TimeQuality{} }
 
-// A variable write that reaches application code that does not return
-// normally (here the Clock, which stamps the journal entry of the write)
-// is answered with object-access-denied; the next write and the other
-// associations are served.
+// A Clock that does not return normally holds no write: it stamps the
+// journal entry of the write, but the server's sampler calls it (since
+// v1.32.0; before, the write called it and was answered with
+// object-access-denied). The call is counted and logged once, and every
+// write and the other associations are served.
 func TestServer_WriteThatDoesNotReturn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := &armedClock{}
@@ -539,11 +540,14 @@ func TestServer_WriteThatDoesNotReturn(t *testing.T) {
 			return err
 		}
 		clk.armed.Store(true)
+		// The last reading ages past its refresh: the write's stamp asks
+		// the sampler for a new one.
+		time.Sleep(200 * time.Millisecond)
 		err = write(a, 2)
+		synctest.Wait()
 		clk.armed.Store(false)
-		var dae *mms.DataAccessError
-		if !errors.As(err, &dae) || dae.Code != mms.DataAccessErrorObjectAccessDenied {
-			t.Fatalf("write whose Clock did not return normally = %v, want object-access-denied", err)
+		if err != nil {
+			t.Fatalf("write whose Clock did not return normally = %v, want nil", err)
 		}
 		if err := write(a, 3); err != nil {
 			t.Errorf("next write: %v", err)
@@ -554,7 +558,10 @@ func TestServer_WriteThatDoesNotReturn(t *testing.T) {
 		if err := readMod(ctx, b); err != nil {
 			t.Errorf("another association: read: %v", err)
 		}
-		wantRecovered(t, srv, logs, "Write")
+		if err := srv.FlushLogs(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wantRecovered(t, srv, logs, "Clock.Now")
 	})
 }
 

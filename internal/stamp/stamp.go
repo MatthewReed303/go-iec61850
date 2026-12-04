@@ -28,8 +28,8 @@ const (
 	// MaxAge is the age past which a reading is not used.
 	MaxAge = 10 * time.Second
 
-	// FirstWait bounds how long the first timestamp of a Sampler waits
-	// for the clock's first reading.
+	// FirstWait bounds how long the first timestamp of a Sampler made by
+	// New waits for the clock's first reading.
 	FirstWait = 10 * time.Millisecond
 
 	// NotSynchronized is the ClockNotSynchronized bit of the TimeQuality
@@ -39,9 +39,10 @@ const (
 
 // Sampler reads an application clock off the callers' goroutines.
 type Sampler struct {
-	clock    func() (time.Time, uint8)
-	fallback uint8
-	readFn   func()
+	clock     func() (time.Time, uint8)
+	fallback  uint8
+	firstWait time.Duration
+	readFn    func()
 
 	cur      atomic.Pointer[reading]
 	inflight atomic.Bool
@@ -65,10 +66,17 @@ func NewTime(now func() time.Time) *Sampler {
 
 // New returns a Sampler of clock; fallback is the TimeQuality octet of
 // the host time when no recent reading is available (NotSynchronized is
-// added to it).
+// added to it). The first reading is started at once, on the Sampler's
+// goroutine.
 func New(clock func() (time.Time, uint8), fallback uint8) *Sampler {
-	s := &Sampler{clock: clock, fallback: fallback | NotSynchronized, first: make(chan struct{})}
+	return NewWait(clock, fallback, FirstWait)
+}
+
+// NewWait is New with firstWait in place of FirstWait.
+func NewWait(clock func() (time.Time, uint8), fallback uint8, firstWait time.Duration) *Sampler {
+	s := &Sampler{clock: clock, fallback: fallback | NotSynchronized, firstWait: firstWait, first: make(chan struct{})}
 	s.readFn = s.read
+	s.refresh()
 	return s
 }
 
@@ -78,7 +86,7 @@ func (s *Sampler) Stats() (reads, failed uint64) { return s.reads.Load(), s.fail
 
 // Now returns the timestamp for the host time now (from time.Now) and
 // its TimeQuality octet. It never calls the clock. With wait, the first
-// such call of the Sampler waits at most FirstWait for the clock's first
+// such call of the Sampler waits at most its first wait for the clock's first
 // reading; without, a call before the first reading returns the host
 // time.
 func (s *Sampler) Now(now time.Time, wait bool) (time.Time, uint8) {
@@ -86,7 +94,7 @@ func (s *Sampler) Now(now time.Time, wait bool) (time.Time, uint8) {
 	if r == nil {
 		s.refresh()
 		if wait && !s.waited.Swap(true) {
-			t := time.NewTimer(FirstWait)
+			t := time.NewTimer(s.firstWait)
 			select {
 			case <-s.first:
 			case <-t.C:

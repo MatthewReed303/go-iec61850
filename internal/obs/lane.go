@@ -125,6 +125,14 @@ func (q *Lane[T]) Full() bool {
 	return q.closed || q.n == q.size
 }
 
+// Len returns the number of observations queued and not yet taken by
+// the goroutine.
+func (q *Lane[T]) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.n
+}
+
 // Drop counts one observation dropped before it reached the lane.
 func (q *Lane[T]) Drop() { q.dropped.Add(1) }
 

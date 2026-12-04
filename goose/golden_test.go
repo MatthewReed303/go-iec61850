@@ -227,6 +227,7 @@ func TestGoldenPublisher(t *testing.T) {
 				if err := p.SetFlags(true, true, false); err != nil {
 					t.Fatal(err)
 				}
+				synctest.Wait() // the sender goroutine has sent the queued frames
 				if len(tr.frames) != 4 {
 					t.Fatalf("%d frames sent, want 4", len(tr.frames))
 				}

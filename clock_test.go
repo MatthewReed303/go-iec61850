@@ -58,6 +58,15 @@ const clockQualityOctet = 0x94
 
 func newStepClock() *stepClock { return &stepClock{t: clockStamp, q: clockQuality} }
 
+// runningClock is base advanced by the host time since start, with
+// clockQuality.
+type runningClock struct {
+	base, start time.Time
+}
+
+func (c *runningClock) Now() time.Time       { return c.base.Add(time.Since(c.start)) }
+func (c *runningClock) Quality() TimeQuality { return clockQuality }
+
 func checkStamp(t *testing.T, what string, v *mms.Value, want time.Time) {
 	t.Helper()
 	ts, err := DecodeTimestamp(v)
@@ -288,7 +297,14 @@ func TestSpec_7_2_16_LActTmFromClock(t *testing.T) {
 // TestSpec_8_1_GOOSE_TFromClock: the server's GOOSE T is the server
 // clock's time with its quality; GOOSEOptions.TimeQuality overrides the
 // quality only (IEC 61850-8-1 Table 55 t).
+//
+// The bubble's host clock advances only when every goroutine waits, so
+// T (the clock's reading advanced by the host time since) is exact.
 func TestSpec_8_1_GOOSE_TFromClock(t *testing.T) {
+	synctest.Test(t, testGOOSETFromClock)
+}
+
+func testGOOSETFromClock(t *testing.T) {
 	for _, c := range []struct {
 		tq, want uint8
 	}{{0, clockQualityOctet}, {0x0a, 0x0a}} {
@@ -317,8 +333,12 @@ func TestSpec_8_1_GOOSE_TFromClock(t *testing.T) {
 
 // TestSpec_9_2_SV_RefrTmFromClock: the server's SV refrTm is the server
 // clock's time of the frame's last sample, with its quality (IEC
-// 61850-9-2 Table 14).
+// 61850-9-2 Table 14). It runs in a bubble, as the GOOSE test.
 func TestSpec_9_2_SV_RefrTmFromClock(t *testing.T) {
+	synctest.Test(t, testSVRefrTmFromClock)
+}
+
+func testSVRefrTmFromClock(t *testing.T) {
 	raw, err := os.ReadFile("sv/testdata/mu-9-2le.icd")
 	if err != nil {
 		t.Fatal(err)
@@ -331,7 +351,11 @@ func TestSpec_9_2_SV_RefrTmFromClock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := NewServer(model, ServerOptions{Clock: newStepClock()})
+	// The clock runs with the host time, from clockStamp: refrTm (the
+	// clock's last reading advanced by the host time since) is its time
+	// when the frame is encoded, which in the bubble is when it arrives.
+	clk := &runningClock{base: clockStamp, start: time.Now()}
+	srv, err := NewServer(model, ServerOptions{Clock: clk})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,8 +381,9 @@ func TestSpec_9_2_SV_RefrTmFromClock(t *testing.T) {
 			continue // MSVCB01/03 send no refrTm
 		}
 		last := as[len(as)-1]
-		if !last.RefrTm.Equal(clockStamp) || last.RefrTmQuality != clockQualityOctet {
-			t.Errorf("refrTm %v q %#x, want %v q %#x", last.RefrTm, last.RefrTmQuality, clockStamp, clockQualityOctet)
+		// UtcTime carries 2^-24 s (about 60 ns) fractions.
+		if want := clk.Now(); last.RefrTm.Sub(want).Abs() > 60*time.Nanosecond || last.RefrTmQuality != clockQualityOctet {
+			t.Errorf("refrTm %v q %#x, want %v q %#x", last.RefrTm, last.RefrTmQuality, want, clockQualityOctet)
 		}
 		if !as[0].RefrTm.Before(last.RefrTm) {
 			t.Errorf("first refrTm %v not before last %v", as[0].RefrTm, last.RefrTm)

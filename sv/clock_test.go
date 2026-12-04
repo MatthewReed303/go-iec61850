@@ -65,11 +65,16 @@ func refrTmClock(t *testing.T, recv func(*testing.T, PublisherConfig) *Frame, st
 		pc := pubConfig()
 		pc.RefrTm = true
 		pc.NoASDU = 2
-		pc.Clock = func() (time.Time, uint8) { return stamp, 0x94 }
+		// The Clock runs with the bubble's host time from stamp: refrTm
+		// (its last reading advanced by the host time since) is its time
+		// when the frame is encoded, which is when it arrives.
+		start := time.Now()
+		pc.Clock = func() (time.Time, uint8) { return stamp.Add(time.Since(start)), 0x94 }
 		f := recv(t, pc)
+		want := stamp.Add(time.Since(start))
 		a0, a1 := f.PDU.ASDUs[0], f.PDU.ASDUs[1]
-		if !a1.RefrTm.Equal(stamp) || a1.RefrTmQuality != 0x94 || a0.RefrTmQuality != 0x94 {
-			t.Errorf("last refrTm %v q %#x, want %v q 0x94", a1.RefrTm, a1.RefrTmQuality, stamp)
+		if a1.RefrTm.Sub(want).Abs() > 60*time.Nanosecond || a1.RefrTmQuality != 0x94 || a0.RefrTmQuality != 0x94 {
+			t.Errorf("last refrTm %v q %#x, want %v q 0x94", a1.RefrTm, a1.RefrTmQuality, want)
 		}
 		// 4000 samples/s: 250 µs apart (UtcTime fraction resolution
 		// is 2^-24 s).

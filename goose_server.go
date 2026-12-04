@@ -16,6 +16,7 @@ import (
 	"github.com/otfabric/go-mms"
 
 	"github.com/otfabric/go-iec61850/goose"
+	"github.com/otfabric/go-iec61850/internal/obs"
 	"github.com/otfabric/go-iec61850/internal/servermodel"
 )
 
@@ -68,16 +69,21 @@ type GOOSEOptions struct {
 // cannot be resolved has NdsCom TRUE and cannot be enabled. A GoCB with
 // FixedOffs TRUE publishes the fixed-length encoding of 8-1 Annex A.3.
 //
-// The Transport, the Metrics and the Logger are called without any lock
-// of the engine or of a GoCB held: a slow transport or hook delays only
-// the frames of the GoCB it is sending for, and the [Server.SetValue] or
-// MMS write that published them, never another GoCB, another data
-// attribute or another association. The ServerOptions.Clock stamping a
-// new state is called under the lock of that GoCB's publisher
-// ([goose.Publisher]), with the same reach.
+// The Transport, the Metrics, the Logger and the ServerOptions.Clock
+// stamping a new state are called only by goroutines of the GoCB's
+// publisher ([goose.Publisher]), never by [Server.SetValue], an MMS write
+// or a control's Operate that publishes a new state, and without any
+// lock of the engine or of a GoCB held: a slow transport or hook delays
+// only the frames of that GoCB (which are queued, and dropped and
+// counted once the queue is full), never a SetValue, an MMS request or
+// another GoCB. The transport's HardwareAddr is read once, by
+// [Server.EnableGOOSE]. Before v1.32.0 the goroutine that published a
+// state sent its frame, under a lock of the GoCB that the next state of
+// that GoCB waited for.
 type GOOSEEngine struct {
 	s       *Server
 	t       goose.Transport
+	src     goose.MAC // t.HardwareAddr(), read by EnableGOOSE
 	logger  *slog.Logger
 	metrics goose.Metrics
 	tq      uint8
@@ -118,13 +124,15 @@ func (s *Server) EnableGOOSE(opts GOOSEOptions) (*GOOSEEngine, error) {
 	if s.gooseEngine != nil {
 		return nil, fmt.Errorf("%w: already enabled", ErrGOOSE)
 	}
-	logger := opts.Logger
-	if logger == nil {
-		logger = s.logger
+	logger := s.logger
+	if opts.Logger != nil {
+		// Queued as the server's: the engine logs on the goroutines of
+		// SetValue and of MMS writes.
+		logger = obs.NewLogs(opts.Logger, nil).Logger()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &GOOSEEngine{
-		s: s, t: opts.Transport, logger: logger, metrics: opts.Metrics, tq: opts.TimeQuality,
+		s: s, t: opts.Transport, src: opts.Transport.HardwareAddr(), logger: logger, metrics: opts.Metrics, tq: opts.TimeQuality,
 		ctx: ctx, cancel: cancel, gocbs: map[string]*gocbRuntime{},
 	}
 	for i := range s.model.LogicalDevices {
@@ -215,9 +223,20 @@ func (e *GOOSEEngine) SetEnabled(ref string, enabled bool) error {
 }
 
 // Stop stops all publishers. It is idempotent; [Server.Close] calls it.
+// It waits at most 5 seconds for the publishers' goroutines (see
+// [Server.Close]); their Transport, Metrics and Logger calls are not
+// waited for.
 func (e *GOOSEEngine) Stop() {
+	ctx, cancel := context.WithTimeout(context.Background(), closeTaskBudget)
+	defer cancel()
+	_ = e.stop(ctx)
+}
+
+// stop stops all publishers and waits for their goroutines until ctx
+// ends; it then returns ctx's error.
+func (e *GOOSEEngine) stop(ctx context.Context) error {
 	e.cancel()
-	e.wg.Wait()
+	return waitGroupContext(ctx, &e.wg)
 }
 
 func (rt *gocbRuntime) ref() string { return rt.prefix }
@@ -295,14 +314,8 @@ func (rt *gocbRuntime) readValues() []*mms.Value {
 }
 
 // setEnabled implements GoEna. It logs the change after mu is released.
-// Enabling reads the transport address before taking mu: HardwareAddr
-// is application code.
 func (rt *gocbRuntime) setEnabled(on bool) error {
-	var src goose.MAC
-	if on {
-		src = rt.e.t.HardwareAddr()
-	}
-	members, changed, err := rt.enable(on, src)
+	members, changed, err := rt.enable(on, rt.e.src)
 	switch {
 	case !changed:
 	case on:
@@ -315,7 +328,7 @@ func (rt *gocbRuntime) setEnabled(on bool) error {
 
 // enable sets GoEna under mu. It returns whether GoEna changed and the
 // number of dataset members of an enabled GoCB. src is the transport
-// address read by the caller: the publisher it creates calls no
+// address read by EnableGOOSE: the publisher it creates calls no
 // application code (Transport, Logger) under mu.
 func (rt *gocbRuntime) enable(on bool, src goose.MAC) (members int, changed bool, err error) {
 	rt.mu.Lock()
@@ -428,28 +441,35 @@ func (rt *gocbRuntime) tracks(storeKey string) bool {
 }
 
 // publishChange publishes a new state when the member values differ
-// from the last published ones. pubMu keeps the states in the order the
-// values were read; mu is held only to read and record them, so the
-// Transport, Metrics and Logger run with no GoCB lock held.
+// from the last published ones; it logs a failure after the locks are
+// released.
 func (rt *gocbRuntime) publishChange(storeKey string) {
+	// ErrClosed: GoEna was set to false meanwhile.
+	if err := rt.publishLocked(storeKey); err != nil && !errors.Is(err, goose.ErrClosed) {
+		rt.e.logger.Warn("iec61850: GOOSE publish failed", "gocbRef", rt.ref(), "error", err)
+	}
+}
+
+// publishLocked publishes under pubMu, which keeps the states in the
+// order the values were read; mu is held only to read and record them.
+// Publish only builds and queues the frame (goose.Publisher): no
+// application code runs under pubMu.
+func (rt *gocbRuntime) publishLocked(storeKey string) error {
 	rt.pubMu.Lock()
 	defer rt.pubMu.Unlock()
 	pub, vals := rt.changedValues(storeKey)
 	if pub == nil {
-		return
+		return nil
 	}
 	if err := pub.Publish(vals); err != nil {
-		// ErrClosed: GoEna was set to false meanwhile.
-		if !errors.Is(err, goose.ErrClosed) {
-			rt.e.logger.Warn("iec61850: GOOSE publish failed", "gocbRef", rt.ref(), "error", err)
-		}
-		return
+		return err
 	}
 	rt.mu.Lock()
 	if rt.pub == pub {
 		rt.last = vals
 	}
 	rt.mu.Unlock()
+	return nil
 }
 
 // changedValues returns the publisher and the member values when the
@@ -544,12 +564,29 @@ func goosePublisherClock(clk Clock, tq uint8) func() (time.Time, uint8) {
 }
 
 // addrTransport is a Transport whose HardwareAddr returns an address
-// read before: a publisher created under a control block lock does not
-// call the application's HardwareAddr there. The GOOSE and SV transport
-// types are the same type (l2.Transport).
+// read before (by EnableGOOSE or EnableSV): a publisher created under a
+// control block lock, on the goroutine of an MMS write, does not call
+// the application's HardwareAddr. The GOOSE and SV transport types are
+// the same type (l2.Transport).
 type addrTransport struct {
 	goose.Transport
 	mac goose.MAC
 }
 
 func (t addrTransport) HardwareAddr() goose.MAC { return t.mac }
+
+// waitGroupContext waits for wg until ctx ends; it then returns ctx's
+// error. The goroutines still running are not stopped.
+func waitGroupContext(ctx context.Context, wg *sync.WaitGroup) error {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}

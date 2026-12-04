@@ -182,8 +182,18 @@ type Config struct {
 	// the queue of OnReject.
 	Logger *slog.Logger
 
-	// Now returns the current time; nil uses [time.Now]. For tests.
+	// Now is not called.
+	//
+	// Deprecated: since v1.32.0 the transport measures the replay reset
+	// interval (ReplayResetAfter) and the key lifetimes (KeyRefresh) on
+	// the host's monotonic clock, so that its receive goroutine calls no
+	// application code; before, it called Now there. Tests control time
+	// with testing/synctest.
 	Now func() time.Time
+
+	// now is the clock of the replay windows and of the key cache; nil
+	// uses time.Now. Tests of this package set it.
+	now func() time.Time
 }
 
 // Stats counts transport activity. A frame is counted in Received
@@ -330,8 +340,8 @@ func Open(cfg Config) (*Transport, error) {
 	if cfg.FrameDst.IsZero() {
 		cfg.FrameDst = l2.Broadcast
 	}
-	if cfg.Now == nil {
-		cfg.Now = time.Now
+	if cfg.now == nil {
+		cfg.now = time.Now
 	}
 	if cfg.KeyRefresh == 0 {
 		cfg.KeyRefresh = DefaultKeyRefresh
@@ -379,7 +389,7 @@ func Open(cfg Config) (*Transport, error) {
 		t.guard.held = func(id uint32) bool { _, ok := k.LookupKey(id); return ok }
 		t.guard.forgetUnheld = true
 	default:
-		t.keyCache = newKeyCache(k, cfg.KeyRefresh, cfg.Now, keyLookupShare(cfg.KeyLookupsPerSource))
+		t.keyCache = newKeyCache(k, cfg.KeyRefresh, cfg.now, keyLookupShare(cfg.KeyLookupsPerSource))
 		t.verifyKeys = t.keyCache
 		t.guard.held = t.keyCache.holds
 		t.resolver = &worker{done: make(chan struct{})}
@@ -784,7 +794,7 @@ func (t *Transport) handle(b []byte, from netip.AddrPort) {
 		if !t.cfg.SingleSenderPerKey {
 			k.stream = streamOf(s.Payloads)
 		}
-		switch t.guard.accept(k, s.Number, t.cfg.Now()) {
+		switch t.guard.accept(k, s.Number, t.cfg.now()) {
 		case accepted:
 		case replayed:
 			err = fmt.Errorf("%w: SPDU number %d from %v", ErrReplay, s.Number, from)

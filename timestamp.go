@@ -100,15 +100,7 @@ func DecodeTimestamp(v *mms.Value) (Timestamp, error) {
 		}
 	}
 
-	qb := v.UTCTimeQuality()
-	tq := TimeQuality{
-		LeapSecondKnown:      qb&0x80 != 0,
-		ClockFailure:         qb&0x40 != 0,
-		ClockNotSynchronized: qb&0x20 != 0,
-		TimeAccuracy:         int(qb & 0x1F),
-	}
-
-	return Timestamp{Time: t, Quality: tq}, nil
+	return Timestamp{Time: t, Quality: decodeTimeQuality(v.UTCTimeQuality())}, nil
 }
 
 // EncodeTimestamp encodes an IEC 61850 timestamp as an MMS UTCTime

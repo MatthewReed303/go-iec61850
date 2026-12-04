@@ -432,16 +432,28 @@ func (t *goexitSend) Send(frame []byte) error {
 	return t.Transport.Send(frame)
 }
 
-// A GOOSE or SV publisher whose transport calls runtime.Goexit stops, is
-// closed and is counted; the server closes.
+// A GOOSE publisher whose transport calls runtime.Goexit counts the frame
+// as a send error and goes on (its frames are sent by a goroutine of the
+// publisher since v1.32.0); an SV publisher's stops, is closed and is
+// counted. The servers close.
 func TestGoexit_Publishers(t *testing.T) {
 	gsrv := gooseServerFromCID(t)
 	gt := &goexitSend{Transport: goose.NewHub().NewPort(goose.MAC{})}
 	gt.armed.Store(true)
-	if _, err := gsrv.EnableGOOSE(GOOSEOptions{Transport: gt}); err != nil {
+	ge, err := gsrv.EnableGOOSE(GOOSEOptions{Transport: gt})
+	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return gsrv.Stats().CallbacksRecovered == 1 })
+	sendErrors := func() (n uint64) {
+		for _, ref := range ge.ControlBlocks() {
+			if p, _ := ge.Publisher(ref); p != nil {
+				st := p.State()
+				n += st.SendErrors
+			}
+		}
+		return n
+	}
+	waitFor(t, func() bool { return sendErrors() == 1 })
 	gsrv.Close()
 
 	raw, err := os.ReadFile("sv/testdata/mu-9-2le.icd")
