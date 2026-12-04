@@ -684,11 +684,29 @@ func parseSGCBStoreKey(itemID string) (subfield string, ok bool) {
 // safe to call multiple times and safe concurrently with requests of open
 // associations and with [Server.SetValue].
 //
+// Close cancels the background tasks of controls (OnExecute, a
+// time-activated operate and its checks, the travel of a normal-security
+// operate) and waits for them for at most 5 seconds. A task that ignores
+// its context past that is abandoned: Close goes on, the task stays
+// counted, the control's result is discarded and its CommandTermination is
+// not sent. Close may be called from OnExecute and the other background
+// callbacks: it does not wait for the task it is called on.
+//
 // Note: Close does not close the underlying MMS server or any active
 // connections. Use context cancellation to stop [Server.Serve] or
 // [Server.ListenAndServe].
 func (s *Server) Close() {
-	s.bg.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), closeTaskBudget)
+	defer cancel()
+	if err := s.close(ctx); err != nil {
+		s.logger.Warn("iec61850: close stopped waiting for background control tasks", "error", err, "abandoned", s.bg.abandoned.Load())
+	}
+}
+
+// close is Close with the wait for the background tasks bounded by ctx;
+// it returns ctx's error when it stopped waiting.
+func (s *Server) close(ctx context.Context) error {
+	err := s.bg.stop(ctx)
 	s.stopControls()
 	if s.reportEngine != nil {
 		s.reportEngine.Stop()
@@ -710,6 +728,7 @@ func (s *Server) Close() {
 	// clearing them raced with those reads.
 	s.enginesClosed.Store(true)
 	s.logger.Info("iec61850: server closed")
+	return err
 }
 
 // Shutdown stops the server gracefully: it closes the listeners of
@@ -729,7 +748,11 @@ func (s *Server) Close() {
 // [Server.Serve] on goroutines of its own are the caller's to wait for.
 //
 // Shutdown may be called from OnConnect or OnDisconnect: it does not wait
-// for the connection goroutine it is called on.
+// for the connection goroutine it is called on. It may be called from
+// OnExecute and the other background callbacks of controls: it does not
+// wait for the task it is called on. It waits for the other background
+// tasks within ctx, as for Close; a task still running when ctx ends is
+// abandoned and counted, and Shutdown returns ctx's error.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopping.Store(true)
 	s.lnMu.Lock()
@@ -747,7 +770,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if werr := s.waitServedConns(ctx); err == nil {
 		err = werr
 	}
-	s.Close()
+	if cerr := s.close(ctx); err == nil {
+		err = cerr
+	}
 	return err
 }
 

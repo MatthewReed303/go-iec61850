@@ -138,6 +138,23 @@ func TestServerCommandTerminationStopsOnClose(t *testing.T) {
 	}
 }
 
+// waitIdle waits until no tracked task runs (tests only).
+func (b *backgroundTasks) waitIdle() {
+	for {
+		b.mu.Lock()
+		var t *backgroundTask
+		for x := range b.running {
+			t = x
+			break
+		}
+		b.mu.Unlock()
+		if t == nil {
+			return
+		}
+		<-t.done
+	}
+}
+
 func TestBackgroundTasks(t *testing.T) {
 	var b backgroundTasks
 	started := make(chan struct{})
@@ -150,16 +167,18 @@ func TestBackgroundTasks(t *testing.T) {
 		t.Fatal("start on zero value failed")
 	}
 	<-started
-	b.stop()
+	if err := b.stop(context.Background()); err != nil {
+		t.Fatalf("stop = %v", err)
+	}
 	select {
 	case <-ended:
 	default:
 		t.Fatal("stop returned before the task ended")
 	}
-	b.stop() // idempotent
+	_ = b.stop(context.Background()) // idempotent
 	if b.start(func(context.Context) {}) {
 		t.Error("start after stop")
 	}
 	var unused backgroundTasks
-	unused.stop() // stop without any task
+	_ = unused.stop(context.Background()) // stop without any task
 }

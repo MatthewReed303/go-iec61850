@@ -4,6 +4,7 @@ package iec61850
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,10 +12,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-mms"
 
+	"github.com/otfabric/go-iec61850/internal/goid"
 	"github.com/otfabric/go-iec61850/internal/servermodel"
 )
 
@@ -564,15 +567,36 @@ const commandTerminationDelay = 100 * time.Millisecond
 // reading cannot hold the goroutine forever.
 const unsolicitedSendTimeout = 10 * time.Second
 
+// closeTaskBudget bounds how long [Server.Close] waits for the background
+// tasks (OnExecute, a time-activated operate and its checks, the travel of
+// a normal-security operate) after cancelling them. A task still running
+// then is abandoned: it stays counted, and its late result is discarded
+// (its CommandTermination send ends with the server's life).
+const closeTaskBudget = 5 * time.Second
+
 // backgroundTasks tracks goroutines a [Server] starts that outlive the
 // request that triggered them, so [Server.Close] can cancel and wait for
 // them. The zero value is ready to use.
 type backgroundTasks struct {
-	mu     sync.Mutex
-	ctx    context.Context
-	cancel context.CancelFunc
-	closed bool
-	wg     sync.WaitGroup
+	mu      sync.Mutex
+	ctx     context.Context
+	cancel  context.CancelFunc
+	closed  bool
+	running map[*backgroundTask]struct{}
+	started uint64 // tasks started so far; orders stop's waits
+	// abandoned counts the tasks that a stop stopped waiting for while
+	// they still ran.
+	abandoned atomic.Uint64
+}
+
+// backgroundTask is one tracked goroutine.
+type backgroundTask struct {
+	// goroutine identifies it, so that a stop called on it (Close from
+	// OnExecute) does not wait for itself. This reuses the transitional
+	// goroutine-identity check of waitServedConns, scoped to these tasks.
+	goroutine atomic.Uint64
+	seq       uint64        // start order
+	done      chan struct{} // closed when the goroutine returns
 }
 
 // start runs f in a tracked goroutine with a context that ends on stop.
@@ -586,21 +610,65 @@ func (b *backgroundTasks) start(f func(life context.Context)) bool {
 	if b.ctx == nil {
 		b.ctx, b.cancel = context.WithCancel(context.Background())
 	}
+	if b.running == nil {
+		b.running = make(map[*backgroundTask]struct{})
+	}
 	life := b.ctx
-	b.wg.Go(func() { f(life) })
+	b.started++
+	t := &backgroundTask{seq: b.started, done: make(chan struct{})}
+	b.running[t] = struct{}{}
+	go func() {
+		defer func() {
+			b.mu.Lock()
+			delete(b.running, t)
+			b.mu.Unlock()
+			close(t.done)
+		}()
+		t.goroutine.Store(goid.ID())
+		f(life)
+	}()
 	return true
 }
 
-// stop cancels every tracked goroutine and waits for them to return.
-// It is idempotent.
-func (b *backgroundTasks) stop() {
+// stop cancels every tracked goroutine and waits for them to return,
+// within ctx and except the goroutine it is called on, which returns
+// after its caller. When ctx ends first it returns ctx's error; the tasks
+// still running stay tracked and counted as abandoned. It is idempotent;
+// a later stop waits again.
+func (b *backgroundTasks) stop(ctx context.Context) error {
 	b.mu.Lock()
 	b.closed = true
 	if b.cancel != nil {
 		b.cancel()
 	}
+	tasks := make([]*backgroundTask, 0, len(b.running))
+	for t := range b.running {
+		tasks = append(tasks, t)
+	}
 	b.mu.Unlock()
-	b.wg.Wait()
+	slices.SortFunc(tasks, func(x, y *backgroundTask) int { return cmp.Compare(x.seq, y.seq) })
+	self := goid.ID()
+	var err error
+	for _, t := range tasks {
+		if t.goroutine.Load() == self {
+			continue
+		}
+		select {
+		case <-t.done:
+			continue
+		default:
+		}
+		if err == nil {
+			select {
+			case <-t.done:
+				continue
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+		b.abandoned.Add(1)
+	}
+	return err
 }
 
 // --- state machine -------------------------------------------------------
