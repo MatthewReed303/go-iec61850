@@ -199,8 +199,8 @@ func TestGoexit_OnConnectClosesTransport(t *testing.T) {
 // runtime.Goexit once when armed.
 type trapBuffer struct {
 	*MemoryReportBuffer
-	append, after atomic.Int32 // 1 Goexit, 2 panic
-	appends       atomic.Int32
+	append, get atomic.Int32 // 1 Goexit, 2 panic
+	appends     atomic.Int32
 }
 
 func trip(mode *atomic.Int32) {
@@ -218,14 +218,15 @@ func (b *trapBuffer) Append(e ReportEntry) []ReportEntry {
 	return b.MemoryReportBuffer.Append(e)
 }
 
-func (b *trapBuffer) After(id uint64) (ReportEntry, bool) {
-	trip(&b.after)
-	return b.MemoryReportBuffer.After(id)
+func (b *trapBuffer) Get(id uint64) (ReportEntry, bool) {
+	trip(&b.get)
+	return b.MemoryReportBuffer.Get(id)
 }
 
 // A ReportBuffer that panics is answered as an empty buffer and counted;
-// one that calls runtime.Goexit leaves no lock held. SetValue and Close
-// return, and the RCB's sender delivers on.
+// one that calls runtime.Goexit ends the goroutine that applies the
+// stage, and a new one takes over. SetValue and Close return, and the
+// RCB's sender delivers on.
 func TestReportBuffer_PanicAndGoexit(t *testing.T) {
 	buf := &trapBuffer{MemoryReportBuffer: NewMemoryReportBuffer(100, 0)}
 	srv, err := NewServer(specModel(), ServerOptions{NewReportBuffer: func(string, string) ReportBuffer { return buf }})
@@ -248,12 +249,14 @@ func TestReportBuffer_PanicAndGoexit(t *testing.T) {
 			t.Fatalf("SetValue(%d) blocked", v)
 		}
 	}
+	tripped := func() bool { return buf.append.Load() == 0 }
 	buf.append.Store(2)
 	set(2)
+	waitFor(t, tripped)
 	buf.append.Store(1)
 	set(3)
+	waitFor(t, tripped)
 	set(4)
-	buf.after.Store(1)
 	set(5)
 	deadline := time.After(5 * time.Second)
 	for got := false; !got; {

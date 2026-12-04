@@ -1318,6 +1318,12 @@ type ServerOptions struct {
     // NewReportBuffer returns the buffer of each BRCB ("LLN0$BR$brcb01");
     // nil (or a nil result): NewMemoryReportBuffer(1000, 0).
     NewReportBuffer func(ldName, rcbItemID string) ReportBuffer
+    // ReportBufferStage bounds the changes of an application ReportBuffer
+    // waiting to be applied, per BRCB; ≤ 0: DefaultReportBufferStage (1000).
+    ReportBufferStage int
+    // SynchronousReportBuffer calls an application ReportBuffer under the
+    // RCB's lock, as before v1.29.0; it brings back the blocking it caused.
+    SynchronousReportBuffer bool
     MMS          mms.ServerOptions // incl. AssociationTimeout
     Clock        Clock // stamps t, TimeOfEntry, journal, LActTm, GOOSE T, SV refrTm; nil: SystemClock
     MaxConnections int // served at once by ListenAndServe; 0: DefaultMaxConnections (1024)
@@ -1415,6 +1421,7 @@ type ServerStats struct {
     Connections        int    // served by ListenAndServe now
     ConnectionsRefused uint64 // closed at once because MaxConnections were served
     CallbacksRecovered uint64 // calls of application code that did not return normally
+    ReportBufferStageOverflows uint64 // report entries lost to a full ReportBufferStage (since v1.29.0)
 }
 ```
 
@@ -1511,7 +1518,7 @@ func (b *MemoryReportBuffer) Entries() []ReportEntry // copy, oldest first
 // plus the ReportBuffer methods
 ```
 
-Each BRCB has one `ReportBuffer`, called with the RCB's lock held. The engine assigns entry IDs, tracks what was sent and sets BufOvfl from the entries `Append` returns as discarded: an entry that was never sent and is discarded gives BufOvfl=TRUE in the next report (IEC 61850-7-2 §17.2.3.2.2.8). A buffer that cannot keep an entry returns that entry as discarded. A buffer that already holds entries when `EnableReports` runs is continued: EntryID reads its newest entry, new IDs follow it, and its GI entries are not sent again. URCBs keep their queue in memory.
+Each BRCB has one `ReportBuffer`. A `MemoryReportBuffer` is called with the RCB's lock held. Since v1.29.0 an application buffer is called with no lock of the engine held, on the engine's goroutines: `Append`, `Remove` and `Purge` are staged per RCB (at most `ServerOptions.ReportBufferStage`) and applied in order by one goroutine per RCB, entries are read back with `Get` for delivery, and `EnableReports` reads the entries already held with `After`. A slow buffer then delays only its own RCB; an entry created while the stage is full is lost, counted in `ServerStats.ReportBufferStageOverflows` and signalled by BufOvfl. `ServerOptions.SynchronousReportBuffer` restores the calls under the lock. The engine assigns entry IDs, tracks what was sent and sets BufOvfl from the entries `Append` returns as discarded: an entry that was never sent and is discarded gives BufOvfl=TRUE in the next report (IEC 61850-7-2 §17.2.3.2.2.8). A buffer that cannot keep an entry returns that entry as discarded. A buffer that already holds entries when `EnableReports` runs is continued: EntryID reads its newest entry, new IDs follow it, and its GI entries are not sent again. URCBs keep their queue in memory.
 
 The report engine follows IEC 61850-7-2 §17.2 per association:
 

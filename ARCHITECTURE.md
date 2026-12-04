@@ -64,6 +64,7 @@ notifies the report, journal, GOOSE and SV engines.
 | Integrity timer, one per RCB with integrity | enabling the RCB (a BRCB: its valid DatSet) | RCB disabled or engine stopped |
 | BufTm timer, one per pending report | first notification of a buffer time | expiry, purge, GI, integrity or engine stop |
 | Report delivery, one per enabled RCB with a client | RptEna=TRUE | RCB disabled, association lost or engine stopped |
+| Report buffer stage, one per BRCB with an application `ReportBuffer` | `EnableReports` | engine stopped and the stage applied |
 | GOOSE publisher, one per enabled GoCB | `GoEna` | GoCB disabled or engine stopped |
 | SV publisher, one per enabled MSVCB | `SvEna` | MSVCB disabled or engine stopped |
 | CommandTermination send | operate under enhanced security | sent or failed; not joined by `Close` |
@@ -82,8 +83,14 @@ Lifecycle:
   the report, GOOSE and SV engines and the setting group engine. It does
   not wait for a `SettingGroupHandler` callback that runs (callbacks run
   without the SGCB's lock, under its mutation reservation); such a
-  callback is counted as abandoned and its write changes nothing. It does
-  not close listeners or connections.
+  callback is counted as abandoned and its write changes nothing. It
+  waits for the report engine's goroutines within the same 5 s: one held
+  by an application `ReportBuffer` or log handler that does not return
+  ends once that call returns. The report engine runs no application
+  code under its locks (a `ReportBuffer` is staged, log records are
+  written after the locks, the `Clock` is read before them), so such a
+  call holds up only its own RCB or request. It does not close listeners
+  or connections.
 - `Shutdown(ctx)` closes the listeners, lets in-flight requests finish,
   concludes every association, waits for the connection goroutines of
   `ListenAndServe` (their `OnDisconnect` included) and then closes as

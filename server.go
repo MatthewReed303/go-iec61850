@@ -80,6 +80,8 @@ type Server struct {
 	reportEngine       *ReportEngine
 	reportMaxPDU       int // MMS MaxPDUSize bounding one InformationReport
 	newReportBuffer    func(ldName, rcbItemID string) ReportBuffer
+	syncReportBuffer   bool   // ServerOptions.SynchronousReportBuffer
+	reportBufferStage  int    // ServerOptions.ReportBufferStage
 	minIntgPd          uint32 // ms; ServerOptions.MinIntegrityPeriod, 0 = no minimum
 	sgEngine           *SettingGroupEngine
 	journalEngine      *JournalEngine
@@ -109,8 +111,9 @@ type Server struct {
 	// filled in).
 	maxConns int
 
-	// Counter of Stats.
-	connsRefused atomic.Uint64
+	// Counters of Stats.
+	connsRefused         atomic.Uint64
+	reportStageOverflows atomic.Uint64
 
 	// cb calls application code under a recover and counts the calls
 	// that did not return normally (ServerStats.CallbacksRecovered).
@@ -225,7 +228,31 @@ type ServerOptions struct {
 	// once per BRCB. A nil result, or a nil NewReportBuffer, uses
 	// [NewMemoryReportBuffer] with 1000 entries and no byte limit. URCBs
 	// always use the in-memory queue.
+	//
+	// A buffer that is not a [*MemoryReportBuffer] is staged: the report
+	// engine calls it on goroutines of its own with none of its locks
+	// held (see [ReportBuffer]), so that a slow or blocked buffer delays
+	// only its own RCB.
 	NewReportBuffer func(ldName, rcbItemID string) ReportBuffer
+
+	// ReportBufferStage bounds, per BRCB, the changes (appends, removals,
+	// purges) of a staged [ReportBuffer] that wait to be applied. An entry
+	// created while the stage is full is lost: like an entry the buffer
+	// cannot store, it sets BufOvfl in the next report, and it is counted
+	// in [ServerStats.ReportBufferStageOverflows]. Zero or less means
+	// [DefaultReportBufferStage] (1000). Since v1.29.0.
+	ReportBufferStage int
+
+	// SynchronousReportBuffer, when true, calls a [ReportBuffer] that
+	// [ServerOptions.NewReportBuffer] returns directly, with the report
+	// engine's locks held, as releases before v1.29.0 did. It restores
+	// the previous behaviour, and with it the issue that v1.29.0 fixed:
+	// a buffer call that does not return then blocks [Server.SetValue]
+	// of every key, the value writes and controls of every association,
+	// report delivery, the end of associations, and [Server.Close]. Set
+	// it only for a buffer that returns at once and relies on being
+	// called on the goroutine that changes the value. Since v1.29.0.
+	SynchronousReportBuffer bool
 
 	// Metrics, when non-nil, receives the MMS request and connection
 	// events of the server (see [mms.Metrics]). It is a convenience field
@@ -329,6 +356,11 @@ type ServerStats struct {
 	// providers, handlers, metrics) that did not return normally (see
 	// [ServerOptions]).
 	CallbacksRecovered uint64
+
+	// ReportBufferStageOverflows counts the report entries lost because
+	// the stage of an application [ReportBuffer] was full (see
+	// [ServerOptions.ReportBufferStage]). Since v1.29.0.
+	ReportBufferStageOverflows uint64
 }
 
 // Stats returns the counters of the server. It is safe to call from any
@@ -338,9 +370,10 @@ func (s *Server) Stats() ServerStats {
 	n := len(s.conns)
 	s.lnMu.Unlock()
 	return ServerStats{
-		Connections:        n,
-		ConnectionsRefused: s.connsRefused.Load(),
-		CallbacksRecovered: s.cb.count(),
+		Connections:                n,
+		ConnectionsRefused:         s.connsRefused.Load(),
+		CallbacksRecovered:         s.cb.count(),
+		ReportBufferStageOverflows: s.reportStageOverflows.Load(),
 	}
 }
 
@@ -438,6 +471,8 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 		reportMaxPDU:       mmsOpts.MMS.MaxPDUSize,
 		clock:              clockOrSystem(opts.Clock),
 		newReportBuffer:    opts.NewReportBuffer,
+		syncReportBuffer:   opts.SynchronousReportBuffer,
+		reportBufferStage:  opts.ReportBufferStage,
 		minIntgPd:          minIntgPdMillis(opts.MinIntegrityPeriod),
 		maxConns:           maxConns,
 		cb:                 cb,
@@ -709,7 +744,12 @@ func (s *Server) close(ctx context.Context) error {
 	err := s.bg.stop(ctx)
 	s.stopControls()
 	if s.reportEngine != nil {
-		s.reportEngine.Stop()
+		if rerr := s.reportEngine.stop(ctx); rerr != nil {
+			s.logger.Warn("iec61850: close stopped waiting for the report engine", "error", rerr)
+			if err == nil {
+				err = rerr
+			}
+		}
 	}
 	if s.gooseEngine != nil {
 		s.gooseEngine.Stop()

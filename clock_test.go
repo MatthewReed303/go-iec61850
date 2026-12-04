@@ -206,10 +206,13 @@ func TestSpec_7_2_17_2_2_16_TimeOfEntryFromClock(t *testing.T) {
 	// GI and integrity entries (snapshots) and an unset entry time.
 	clk.step(time.Minute)
 	rt := engine.rcbs["LD1/"+specBRCB]
+	if err := engine.HandleRCBWrite(ctx, "LD1", specBRCB, "GI", mms.NewBoolean(true)); err != nil {
+		t.Fatalf("GI: %v", err)
+	}
 	rt.mu.Lock()
-	snap := engine.snapshotEntryLocked(rt, ReasonGI, true)
+	snap, _ := rt.buf.Newest()
 	rt.mu.Unlock()
-	if !snap.TimeOfEntry.Equal(clockStamp.Add(time.Minute)) {
+	if !snap.GI || !snap.TimeOfEntry.Equal(clockStamp.Add(time.Minute)) {
 		t.Errorf("GI TimeOfEntry = %v", snap.TimeOfEntry)
 	}
 	vals := encodeReportValuesEx(reportParams{optFlds: OptFldTimeStamp, clock: clk})

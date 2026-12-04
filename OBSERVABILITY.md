@@ -150,7 +150,7 @@ when an association is established, rejected or ends. Embed
 
 | Snapshot | Counts |
 |----------|--------|
-| `Server.Stats()` | `Connections` served by `ListenAndServe` now, `ConnectionsRefused` beyond `MaxConnections`, `CallbacksRecovered` (server hooks, providers, handlers and metrics that did not return normally) |
+| `Server.Stats()` | `Connections` served by `ListenAndServe` now, `ConnectionsRefused` beyond `MaxConnections`, `CallbacksRecovered` (server hooks, providers, handlers and metrics that did not return normally), `ReportBufferStageOverflows` (report entries lost because the stage of an application `ReportBuffer` was full, `ServerOptions.ReportBufferStage`; each also sets BufOvfl and is logged at debug level, `iec61850: report buffer stage full, entry lost`; since v1.29.0) |
 | `ReportSubscription.Stats()` | `ReportsDropped` (queue full), `PartialReportsDropped` (segmented reports given up: `MaxSegmentBytes`, `SegmentTimeout`, 65536 segments, interrupted, more than 64 partial reports, segments that do not form one report), `CallbacksRecovered` (`OnOverflow`) |
 | `goose.Subscription.Counters()`, `sv.Subscription.Counters()` | `StreamsRefused` (beyond `MaxStreams`), `CallbacksRecovered` (`Handler`, `OnASDU`) |
 | `goose.Subscriber.CallbacksRecovered()`, `sv.Subscriber.CallbacksRecovered()` | `OnDecodeError` and `Metrics` calls that did not return normally |
@@ -168,14 +168,16 @@ the `callback`, the GOOSE and SV metrics guards the `hook`), and counted
 in the snapshots above. The request is answered with the
 service's error, or the frame is dropped; the connection, the
 subscription and the process go on. A `slog.Handler` given as `Logger`
-is called as it is.
+is called as it is. The report engine writes its records after it has
+released its locks (since v1.29.0), so a handler that blocks holds up
+only the goroutine that logs.
 
 A call that ends its goroutine with `runtime.Goexit` is logged and
 counted the same way (since v1.25.0). On an association's goroutine it
 ends that association (go-mms closes it); the controls it held are
 released and `OnDisconnect` is called. On the library's own goroutines
-the work is started again where it can be: the report engine's sender
-and integrity loops, the log integrity loop, the GOOSE and SV subscriber
+the work is started again where it can be: the report engine's sender,
+integrity and buffer stage loops, the log integrity loop, the GOOSE and SV subscriber
 event goroutines, the layer-2 demultiplexer's ports are closed (their
 subscribers see the transport end), and the `rsession` reader. A
 control's background execution ends with a negative CommandTermination;

@@ -135,6 +135,17 @@ support.
   moment is as the code left it. A call that ends its goroutine with
   `runtime.Goexit` is counted too; on an association's goroutine it ends
   that association, and a control it held is released.
+- **Application code that is slow** — the report engine calls no
+  application code while it holds its locks (since v1.29.0): an
+  application `ReportBuffer` is staged and called on the engine's
+  goroutines, log records are written after the locks are released and
+  the `Clock` is read before them. A buffer, log handler or clock that
+  blocks holds up only its own call: the RCB whose buffer it is, or the
+  request that logged. `ServerOptions.SynchronousReportBuffer` brings back
+  the calls of the buffer under the lock, and with them a buffer that
+  blocks the whole server; leave it off. Alert on
+  `ServerStats.ReportBufferStageOverflows`: report entries lost because
+  the buffer did not keep up.
 
 ## Decision points
 
@@ -234,6 +245,7 @@ nesting, value counts) are go-mms's:
 | Associations the server holds at once | `MaxConnections` (1024 by default), passed to go-mms as `MaxAssociations`, so every connection `ListenAndServe` serves can associate; connections given to `Server.Serve` count too. The AARQ of one more is answered with AARE rejected-transient (go-mms) | `ServerOptions.MMS.MaxAssociations` (`math.MaxInt` removes the bound) | `NewServer` (`server.go`), go-mms `Server` | `TestServer_MaxConnectionsBoundsAssociations` |
 | Pause after a temporary accept error | 5 ms doubling to 1 s, as `net/http`; reset by an accepted connection | none | `Server.ListenAndServe` | `TestServer_AcceptBackoff` |
 | BRCB buffer | 1000 entries, no byte limit; the oldest entry goes, `BufOvfl` | `ServerOptions.NewReportBuffer` (`NewMemoryReportBuffer(entries, bytes)`) | report engine | `TestMemoryReportBuffer_EntryLimit`, `TestMemoryReportBuffer_ByteLimit` |
+| Changes of an application BRCB buffer waiting to be applied | 1000 per BRCB; an entry created beyond it is lost, `BufOvfl`, `ServerStats.ReportBufferStageOverflows` | `ServerOptions.ReportBufferStage` | report engine | `TestReportBufferStage_OverflowSetsBufOvfl`, `TestBufferStage_RemoveAndPurge` |
 | Streams a GOOSE subscription supervises | 4096: the largest substations publish a few thousand GOOSE streams in all, which a subscription without filters sees. A frame of a new stream is dropped, `StreamsRefused`, `FrameDropped("streams")`; known streams go on | `goose.SubscriptionConfig.MaxStreams` | `goose.Subscriber` | `goose` `TestMaxStreams_Boundaries`, `TestMaxStreams_NewStreamAtLimitAllocatesNothing` |
 | Streams an SV subscription supervises | 4096: a process bus carries some hundreds of SV streams; the limit also bounds the supervision scan. As GOOSE | `sv.SubscriptionConfig.MaxStreams` | `sv.Subscriber` | `sv` `TestMaxStreams_Boundaries`, `TestMaxStreams_NewStreamAtLimitAllocatesNothing` |
 | GOOSE decoding | nesting depth 16, 4096 data elements (`goose.DefaultLimits`); `ErrLimitExceeded` | `goose.SubscriberConfig.Limits` | `goose.Decode`, subscriber | `TestDecodeLimits` |

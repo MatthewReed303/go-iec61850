@@ -5,6 +5,7 @@ package iec61850
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"slices"
 	"sync"
@@ -199,11 +200,11 @@ func TestSpec_7_2_17_2_3_2_2_8_ByteLimitSetsBufOvfl(t *testing.T) {
 // buffer on a full disk): it returns the new entry as discarded.
 type lossyBuffer struct {
 	*MemoryReportBuffer
-	full bool
+	full atomic.Bool
 }
 
 func (b *lossyBuffer) Append(e ReportEntry) []ReportEntry {
-	if b.full {
+	if b.full.Load() {
 		return []ReportEntry{e}
 	}
 	return b.MemoryReportBuffer.Append(e)
@@ -211,76 +212,144 @@ func (b *lossyBuffer) Append(e ReportEntry) []ReportEntry {
 
 // TestReportBuffer_UnstorableEntrySetsBufOvfl: an entry the buffer
 // cannot keep is a loss the client learns of through BufOvfl, and a GI
-// that cannot be stored is not left pending.
+// that cannot be stored is not left pending: once the stage is applied,
+// and at once with SynchronousReportBuffer.
 func TestReportBuffer_UnstorableEntrySetsBufOvfl(t *testing.T) {
-	lb := &lossyBuffer{MemoryReportBuffer: NewMemoryReportBuffer(0, 0)}
-	srv, err := NewServer(specModel(), ServerOptions{NewReportBuffer: func(string, string) ReportBuffer { return lb }})
-	if err != nil {
-		t.Fatal(err)
+	for _, synchronous := range []bool{false, true} {
+		t.Run(fmt.Sprintf("synchronous=%v", synchronous), func(t *testing.T) {
+			lb := &lossyBuffer{MemoryReportBuffer: NewMemoryReportBuffer(0, 0)}
+			srv, err := NewServer(specModel(), ServerOptions{
+				NewReportBuffer:         func(string, string) ReportBuffer { return lb },
+				SynchronousReportBuffer: synchronous,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine := srv.EnableReports()
+			t.Cleanup(srv.Close)
+			ctx := context.Background()
+			rt := engine.rcbs["LD1/"+specBRCB]
+			if (rt.stage == nil) != synchronous {
+				t.Fatalf("staged = %v with SynchronousReportBuffer %v", rt.stage != nil, synchronous)
+			}
+			srv.SetValue(ctx, specModKey, mms.NewInteger(1))
+			waitStageApplied(t, rt)
+			lb.full.Store(true)
+			srv.SetValue(ctx, specModKey, mms.NewInteger(2))
+			waitStageApplied(t, rt)
+			// Disabled: EntryID shows the newest entry the buffer kept.
+			waitFor(t, func() bool {
+				v := srv.store.Get(rt.sk("EntryID"))
+				b, _ := v.OctetString()
+				return decodeEntryID(b) == 1
+			})
+			if err := engine.HandleRCBWrite(ctx, "LD1", specBRCB, "RptEna", mms.NewBoolean(true)); err != nil {
+				t.Fatal(err)
+			}
+			if err := engine.HandleRCBWrite(ctx, "LD1", specBRCB, "GI", mms.NewBoolean(true)); err != nil {
+				t.Fatal(err)
+			}
+			waitStageApplied(t, rt)
+			check := func() bool {
+				rt.mu.Lock()
+				defer rt.mu.Unlock()
+				return rt.discarded && rt.giPending == 0
+			}
+			if synchronous && !check() {
+				t.Error("the losses are not accounted for when SetValue and the GI write return")
+			}
+			waitFor(t, check)
+			if n := bufferLen(rt); n != 1 {
+				t.Errorf("buffer holds %d entries, want 1", n)
+			}
+		})
 	}
-	engine := srv.EnableReports()
-	t.Cleanup(srv.Close)
-	ctx := context.Background()
-	rt := engine.rcbs["LD1/"+specBRCB]
-	srv.SetValue(ctx, specModKey, mms.NewInteger(1))
-	rt.mu.Lock()
-	lb.full = true
-	rt.mu.Unlock()
-	srv.SetValue(ctx, specModKey, mms.NewInteger(2))
-	if err := engine.HandleRCBWrite(ctx, "LD1", specBRCB, "RptEna", mms.NewBoolean(true)); err != nil {
-		t.Fatal(err)
+}
+
+// waitStageApplied waits until the stage of rt, if any, is empty and no
+// change is being applied.
+func waitStageApplied(t *testing.T, rt *rcbRuntime) {
+	t.Helper()
+	if rt.stage == nil {
+		return
 	}
-	if err := engine.HandleRCBWrite(ctx, "LD1", specBRCB, "GI", mms.NewBoolean(true)); err != nil {
-		t.Fatal(err)
+	waitFor(t, func() bool {
+		rt.stage.callMu.Lock()
+		defer rt.stage.callMu.Unlock()
+		return rt.stage.pending() == 0
+	})
+}
+
+// bufferLen returns the entries in the buffer of rt, read as the engine
+// calls it: under the stage's call lock, or under rt.mu.
+func bufferLen(rt *rcbRuntime) int {
+	if rt.stage != nil {
+		rt.stage.callMu.Lock()
+		defer rt.stage.callMu.Unlock()
+		return rt.buf.Len()
 	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	if !rt.discarded || rt.giPending != 0 || lb.Len() != 1 {
-		t.Errorf("discarded=%v giPending=%d len=%d, want true, 0, 1", rt.discarded, rt.giPending, lb.Len())
-	}
+	return rt.buf.Len()
 }
+
+// appBuffer is an application ReportBuffer: the engine stages it.
+type appBuffer struct{ *MemoryReportBuffer }
 
 // TestReportBuffer_AdoptsExistingEntries: a buffer that already holds
 // entries (a persistent one after a restart) is continued: EntryID and
 // TimeOfEntry show its newest entry, new IDs follow it, a resync to one
-// of its entries works and its GI entries are not replayed.
+// of its entries works and its GI entries are not replayed. The same for
+// the library's buffer, called under the lock, and an application one,
+// which is staged.
 func TestReportBuffer_AdoptsExistingEntries(t *testing.T) {
-	prev := NewMemoryReportBuffer(0, 0)
-	prev.Append(entryOf(41, 1))
-	gi := entryOf(42, 2)
-	gi.GI = true
-	gi.Reasons[0] = ReasonGI
-	prev.Append(gi)
-	prev.Append(entryOf(43, 3))
+	for _, staged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("staged=%v", staged), func(t *testing.T) {
+			prev := NewMemoryReportBuffer(0, 0)
+			prev.Append(entryOf(41, 1))
+			gi := entryOf(42, 2)
+			gi.GI = true
+			gi.Reasons[0] = ReasonGI
+			prev.Append(gi)
+			prev.Append(entryOf(43, 3))
+			var buf ReportBuffer = prev
+			if staged {
+				buf = appBuffer{prev}
+			}
 
-	srv, err := NewServer(specModel(), ServerOptions{NewReportBuffer: func(_, rcb string) ReportBuffer {
-		if rcb == specBRCB {
-			return prev
-		}
-		return nil
-	}})
-	if err != nil {
-		t.Fatal(err)
+			srv, err := NewServer(specModel(), ServerOptions{NewReportBuffer: func(_, rcb string) ReportBuffer {
+				if rcb == specBRCB {
+					return buf
+				}
+				return nil
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine := srv.EnableReports()
+			t.Cleanup(srv.Close)
+			if got := engine.rcbs["LD1/"+specBRCB].stage != nil; got != staged {
+				t.Fatalf("staged = %v", got)
+			}
+			ctx := context.Background()
+			c := dialLoopback(t, ctx, srv)
+			if id := decodeEntryID(octets(t, rawRead(t, c, specBRCB+"$EntryID"))); id != 43 {
+				t.Fatalf("EntryID after start = %d, want 43", id)
+			}
+			srv.SetValue(ctx, specModKey, mms.NewInteger(4))
+			if err := rawWrite(c, specBRCB+"$EntryID", mms.NewOctetString(encodeEntryID(41))); err != nil {
+				t.Fatalf("resync to an adopted entry: %v", err)
+			}
+			sub := subscribeRCB(t, c, "rpt_brcb01", specBRCB, true)
+			for _, want := range []uint64{43, 44} {
+				r := recvReport(t, sub)
+				if id := decodeEntryID(r.EntryID); id != want {
+					t.Errorf("EntryID = %d, want %d", id, want)
+				}
+			}
+			expectNoReport(t, sub, 200*time.Millisecond)
+		})
 	}
-	srv.EnableReports()
-	t.Cleanup(srv.Close)
-	ctx := context.Background()
-	c := dialLoopback(t, ctx, srv)
-	if id := decodeEntryID(octets(t, rawRead(t, c, specBRCB+"$EntryID"))); id != 43 {
-		t.Fatalf("EntryID after start = %d, want 43", id)
-	}
-	srv.SetValue(ctx, specModKey, mms.NewInteger(4))
-	if err := rawWrite(c, specBRCB+"$EntryID", mms.NewOctetString(encodeEntryID(41))); err != nil {
-		t.Fatalf("resync to an adopted entry: %v", err)
-	}
-	sub := subscribeRCB(t, c, "rpt_brcb01", specBRCB, true)
-	for _, want := range []uint64{43, 44} {
-		r := recvReport(t, sub)
-		if id := decodeEntryID(r.EntryID); id != want {
-			t.Errorf("EntryID = %d, want %d", id, want)
-		}
-	}
-	expectNoReport(t, sub, 200*time.Millisecond)
 }
 
 func octets(t *testing.T, v *mms.Value) []byte {
