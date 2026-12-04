@@ -162,11 +162,19 @@ func chaosRotation(t *testing.T, seed int64, n int) {
 	if int(st.Received)+int(st.Dropped) < len(authentic) {
 		t.Errorf("seed %d: %d authentic SPDUs, %d received, %d dropped", seed, len(authentic), st.Received, st.Dropped)
 	}
-	mu.Lock()
-	got := rejects
-	mu.Unlock()
-	if want := int(st.Malformed + st.Unsecured + st.UnknownKey + st.AuthFailed + st.Replayed); got != want {
-		t.Errorf("seed %d: OnReject called %d times, %d refusals counted", seed, got, want)
+	// OnReject runs on the observer: every refusal reaches it, unless
+	// the observer's queue was full (EventsDropped).
+	want := int(st.Malformed + st.Unsecured + st.UnknownKey + st.AuthFailed + st.Replayed)
+	reported := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return rejects + int(recv.Stats().EventsDropped)
+	}
+	for reported() < want && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := reported(); got != want {
+		t.Errorf("seed %d: OnReject called or dropped %d times, %d refusals counted", seed, got, want)
 	}
 	if st.Replayed == 0 || st.AuthFailed == 0 || st.UnknownKey == 0 || st.Unsecured == 0 || st.Malformed == 0 {
 		t.Errorf("seed %d: a hostile class was never exercised: %+v", seed, st)

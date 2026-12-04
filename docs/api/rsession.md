@@ -50,6 +50,12 @@ Only HMAC-SHA256 (80, 128 and 256 bits) is implemented: AES-GMAC and encryption 
 ## Constants
 
 ```go
+const DefaultKeyRefresh = time.Second
+```
+
+DefaultKeyRefresh is how often a [Transport](#type-transport) looks up again the keys of its [KeyProvider](#type-keyprovider) that it holds.
+
+```go
 const DefaultMaxSenders = 1024
 ```
 
@@ -237,7 +243,25 @@ type Config struct {
 
 	// Keys secures what is sent and verifies what is received. Nil
 	// requires Insecure.
+	//
+	// A [KeyRing] is used directly. The receive goroutine does not call
+	// any other provider: it verifies with the keys the transport holds,
+	// which a resolver goroutine looks up, one key ID at a time, when an
+	// SPDU arrives under a key ID the transport does not hold (that SPDU
+	// is refused as [ErrUnknownKey]; the next ones under that key verify
+	// once the provider has answered). A refresher goroutine looks up the
+	// held keys again every KeyRefresh: a key the provider no longer holds
+	// is refused from then on, and a key the provider has not confirmed
+	// for three KeyRefresh periods is refused as well. Key IDs waiting for
+	// the resolver are bounded; those that do not fit are not looked up
+	// and are counted in Stats.KeyLookupsDropped. CurrentKey is called by
+	// Send, on the caller's goroutine.
 	Keys KeyProvider
+
+	// KeyRefresh is how often the keys looked up from a provider other
+	// than a [KeyRing] are looked up again; zero means
+	// [DefaultKeyRefresh].
+	KeyRefresh time.Duration
 
 	// Insecure is the explicit opt-in to unsecured SPDUs: with Keys nil
 	// they are sent unsecured, and in any case unsecured SPDUs are
@@ -301,19 +325,22 @@ type Config struct {
 	HardwareAddr l2.MAC
 
 	// OnReject, when non-nil, is called with every refused datagram's
-	// sender and the reason, for a security event log. It runs on the
-	// receive goroutine and must not block. It may call
-	// [Transport.Close], which then returns without waiting for the
-	// receive goroutine: that goroutine ends when OnReject returns.
+	// sender and the reason, for a security event log. It runs on an
+	// observer goroutine, not the receive goroutine, in the order of the
+	// refusals: refusals wait for it in a bounded queue, and those that
+	// do not fit are counted in Stats.EventsDropped and not reported. A
+	// refusal is counted in Stats before it is queued. OnReject may call
+	// [Transport.Close], which does not wait for it.
 	//
-	// A call of OnReject or of the [KeyProvider] on the receive
-	// goroutine that does not return normally is recovered: it is
-	// logged at error level with its stack, the datagram is dropped and
-	// counted in Stats.CallbacksRecovered, and the transport goes on
-	// receiving.
+	// A call of OnReject or of the [KeyProvider] that does not return
+	// normally is recovered: it is logged at error level with its stack
+	// and counted in Stats.CallbacksRecovered, and the transport goes on.
 	OnReject func(from netip.AddrPort, err error)
 
-	// Logger receives transport diagnostics. Nil disables logging.
+	// Logger receives transport diagnostics. Nil disables logging. The
+	// diagnostics of the receive goroutine (the refusals, at debug level,
+	// and receive errors) are logged on the observer goroutine, through
+	// the queue of OnReject.
 	Logger *slog.Logger
 
 	// Now returns the current time; nil uses [time.Now]. For tests.
@@ -411,7 +438,7 @@ type KeyProvider interface {
 }
 ```
 
-KeyProvider supplies the keys of a [Transport](#type-transport). Implementations must be safe for concurrent use; they are called for every SPDU sent and received, so they should not block.
+KeyProvider supplies the keys of a [Transport](#type-transport). Implementations must be safe for concurrent use. CurrentKey is called for every SPDU sent, on the goroutine of [Transport.Send](#func-transport-send). LookupKey is called on the transport's own goroutines, never on its receive goroutine: for a key ID the transport does not hold yet, and again for the keys it holds every [Config](#type-config).KeyRefresh (see [Config](#type-config).Keys); it may do I/O, such as asking a key server, but a lookup that blocks holds the lookups after it. [Verify](#func-verify) calls LookupKey on its caller's goroutine.
 
 An application with its own key distribution (for example IEC 62351-9 GDOI) implements KeyProvider over it; [KeyRing](#type-keyring) is a static provider.
 
@@ -645,9 +672,24 @@ type Stats struct {
 	// is outside Config.AllowedSenders.
 	NotAllowed uint64
 
-	// CallbacksRecovered counts datagrams dropped because OnReject or
-	// the KeyProvider did not return normally on the receive goroutine.
+	// CallbacksRecovered counts calls of OnReject, the Logger's handler
+	// or the KeyProvider that did not return normally.
 	CallbacksRecovered uint64
+
+	// KeyLookupsDropped counts key IDs that were not looked up because
+	// the resolver's queue was full; their SPDUs are refused as
+	// UnknownKey.
+	KeyLookupsDropped uint64
+
+	// EventsDropped counts refusals and diagnostics that were not passed
+	// to OnReject and the Logger because the observer's queue was full.
+	// The refusals are counted all the same.
+	EventsDropped uint64
+
+	// CallbacksAbandoned counts the goroutines that ran application code
+	// (OnReject, the Logger, the KeyProvider) when Close was called:
+	// Close did not wait for them, and each ends when that code returns.
+	CallbacksAbandoned uint64
 }
 ```
 
@@ -663,11 +705,18 @@ type Transport struct {
 	// bits, 0 for none). One word, so that taking a number and marking
 	// the key used up are one CompareAndSwap.
 
+	// verifyKeys is what the receive goroutine verifies with: a KeyRing
+	// itself, or keyCache over another provider; nil without keys.
+
+	// events queues refusals and diagnostics for the observer; nil
+	// without OnReject and Logger.
+
+	// The workers that run application code; nil when not needed.
+
 	// allowed is Config.AllowedSenders with IPv4-mapped prefixes
 	// unmapped; empty accepts every sender.
 
-	// readID identifies the receive goroutine, which calls OnReject, so
-	// that a Close called from OnReject does not wait for itself.
+	// the receive goroutine
 
 	// queued, when non-nil, is called on the receive goroutine right
 	// after a frame was queued for Recv. Tests only: it lets a test act
@@ -696,7 +745,7 @@ func (t *Transport) Close() error
 
 Close implements [l2.Transport](https://pkg.go.dev/github.com/otfabric/go-iec61850/l2#Transport). Blocked Recv calls return ErrClosed; the socket is closed and the receive goroutine has ended when Close returns. Close is safe to call more than once and from multiple goroutines.
 
-Close may be called from [Config.OnReject](#func-config-onreject), which runs on the receive goroutine. It then returns without waiting for that goroutine, which ends when OnReject returns; a Close from another goroutine waits for that.
+Close does not wait for application code: an OnReject, Logger or KeyProvider call that runs when Close is called (also the one Close is called from) is counted in Stats.CallbacksAbandoned, and its goroutine ends when it returns, without calling application code again. Refusals still queued for OnReject are not reported.
 
 #### func (Transport) HardwareAddr
 

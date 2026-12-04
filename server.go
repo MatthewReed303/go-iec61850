@@ -721,7 +721,9 @@ func (s *Server) close(ctx context.Context) error {
 		s.journalEngine.stop()
 	}
 	if s.sgEngine != nil {
-		s.sgEngine.stop()
+		if n := s.sgEngine.stop(); n > 0 {
+			s.logger.Warn("iec61850: close did not wait for running setting group callbacks", "abandoned", n)
+		}
 	}
 	// The accessors report the journal and setting group engines as gone.
 	// The fields stay: requests of open associations still read them, and

@@ -309,12 +309,21 @@ sub, _ := goose.NewSubscriber(rx, goose.SubscriberConfig{})
   publisher is refused until the key changes, unless the receiver sets
   `ReplayResetAfter` or the publisher continues from a persisted
   `NextSPDUNumber` (`InitialSPDUNumber`). Refusals are counted in
-  `Transport.Stats` and reported to `Config.OnReject`, which runs on the
-  receive goroutine; it may call `Transport.Close`, which then returns
-  without waiting for that goroutine. A call of `OnReject` or of the
-  `KeyProvider` there that does not return normally is recovered,
-  logged with its stack and counted (`Stats.CallbacksRecovered`); the
-  datagram is dropped.
+  `Transport.Stats` and reported to `Config.OnReject` and the `Logger`,
+  which run on an observer goroutine through a bounded queue
+  (`Stats.EventsDropped`), never on the receive goroutine. A
+  `KeyProvider` other than `KeyRing` is not called on the receive
+  goroutine either: the transport verifies with the keys it holds, looks
+  up an unknown key ID on a resolver goroutine (that SPDU is refused;
+  `Stats.KeyLookupsDropped` when the lookup queue is full) and looks up
+  the held keys again every `Config.KeyRefresh`, refusing a key the
+  provider no longer holds or has not confirmed for three periods. A
+  blocking `OnReject`, `Logger` or `KeyProvider` does not hold the
+  authenticated streams. `Transport.Close`, also from these callbacks,
+  does not wait for them (`Stats.CallbacksAbandoned`). A call of
+  `OnReject` or of the `KeyProvider` that does not return normally is
+  recovered, logged with its stack and counted
+  (`Stats.CallbacksRecovered`).
 - **Keys** come from a `KeyProvider` (`CurrentKey` to send, `LookupKey` to
   verify); `KeyRing` is a static one that can hold the old and the new
   key during a change. Key distribution (IEC 62351-9 GDOI) is the

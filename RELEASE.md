@@ -1,29 +1,108 @@
 # go-iec61850 Releases
 
-## v1.25.3
+## v1.26.0
 
 **Date:** 2026-12-04
 **Previous release:** v1.25.2
 
-Policy 1.8 P0 fix IEC-2 (otfabric/engineering `audit/reviews/policy-1.8/go-iec61850.md`): `Server.Close` and `Server.Shutdown` no longer wait without bound for the background tasks of controls, nor for the task they are called on. No exported identifier changes. Still on go-mms v1.14.0.
+Policy 1.8 fixes (CONC-R01, CONC-R02; otfabric/engineering `audit/reviews/policy-1.8/go-iec61850.md`) for two security advisories and one lifecycle finding:
+- GHSA-mxrf-8692-6crq (IEC-1): `SettingGroupHandler` callbacks no longer run under the setting group control block's lock.
+- GHSA-j782-wcc7-8h59 (IEC-9): the `rsession` receive goroutine no longer runs `OnReject`, the `Logger` or a `KeyProvider` lookup.
+- IEC-2: `Server.Close` and `Server.Shutdown` no longer wait without bound for the background tasks of controls.
 
-This release closes IEC-2 with its transitional fix: the goroutine-identity check that `Shutdown` already uses for connection goroutines is reused, scoped to the background tasks. The target design of the review (a `Close` that accounts each `OnExecute` as an operation without goroutine identity, and a context-taking `Close`, which is new API for a minor) stays open, as do IEC-1 and IEC-3 to IEC-11. A `Shutdown` can still wait without bound for an application `ReportBuffer` under the report engine's locks (IEC-3). The repository stays on policy 1.7.
+The release is minor because of the new `rsession.Config.KeyRefresh` and `rsession.Stats` counters (gorelease: v1.26.0). It still builds on go-mms v1.14.0. v1.25.3 was not released; its changes (IEC-2) are part of this release.
+
+This release closes:
+- IEC-1 (GHSA-mxrf-8692-6crq);
+- IEC-9 for `rsession` (GHSA-j782-wcc7-8h59);
+- IEC-2, with its transitional fix: the goroutine-identity check that `Shutdown` already uses for connection goroutines is reused, scoped to the background tasks.
+
+These stay open:
+- the target design of IEC-2: a `Close` that accounts each `OnExecute` as an operation without goroutine identity, and a context-taking `Close`;
+- the layer-2 GOOSE and SV `OnDecodeError` on `Run` (the rest of IEC-9);
+- IEC-3 to IEC-8, IEC-10 and IEC-11. In particular, a `Shutdown` can still wait without bound for an application `ReportBuffer` under the report engine's locks (IEC-3).
+
+The repository stays on policy 1.7.
+
+### Security
+
+- **GHSA-mxrf-8692-6crq: `SettingGroupHandler` callbacks run without the SGCB's lock (IEC-1).**
+  - **Before:** `OnActiveSGChanged`, `OnEditSGSelected` and `OnConfirmEdit` were called with the lock of the logical device's SGCB held. The getters, the FC=SE edit guard, the ResvTms timer and `Server.Close` take the same lock. A callback that called `GetActiveSettingGroup`, `ChangeActiveSettingGroup` or `Server.Close`, or that blocked (for example a store that stopped responding in `OnConfirmEdit`), left them all waiting without bound.
+  - **Now:** the write validates under the lock, takes the SGCB's mutation reservation, calls the callback without the lock, and applies its result under the lock again.
+  - While a callback runs, the getters and the group values answer with the state before the change.
+  - `Server.Close` and `Server.Shutdown` do not wait for a running callback. They count it as abandoned and log `iec61850: close did not wait for running setting group callbacks`; when the callback returns, its write changes nothing.
+  - A callback that ends its goroutine leaves no lock or reservation held.
+- **GHSA-j782-wcc7-8h59: `rsession` runs no application code on the receive goroutine (IEC-9).**
+  - **Before:** `Config.OnReject`, the debug log of each refusal through `Config.Logger`, and `KeyProvider.LookupKey` ran on the goroutine that receives every datagram. A lookup that waited for a key server, or a log handler that blocked, held every R-GOOSE and R-SV stream of the transport.
+  - **Keys:** the receive goroutine now verifies with keys the transport holds:
+    - a `KeyRing` directly (library code);
+    - another provider through a cache, which a resolver goroutine fills one key ID at a time from a bounded queue, and a refresher goroutine renews every `Config.KeyRefresh` (default 1 s).
+  - An SPDU under a key ID the transport does not hold is refused as `ErrUnknownKey` while the ID is looked up; the next SPDUs under it verify once the provider holds it.
+  - Authentication and the replay window are unchanged, and nothing is accepted without a key the provider holds. A key the provider no longer holds is refused from the next refresh on, and one it has not confirmed for three refresh periods is refused too.
+  - Refusals and receive errors go to `OnReject` and the `Logger` on an observer goroutine, in order, through a bounded queue.
+  - `Transport.Close` does not wait for a running `OnReject`, `Logger` or `KeyProvider` call.
 
 ### Fixed
 
 - **`Server.Close` called from `OnExecute` never returned (IEC-2).** `Close` cancelled the background tasks of controls (`OnExecute`, a time-activated operate with its checks and `OnOperate`, the travel of a normal-security operate) and waited for all of them, including the one it was called on. It now skips the task it is called on, which returns after its caller. `Shutdown` from these callbacks returns the same way.
-- **`Server.Shutdown` overran its context while an `OnExecute` ignored cancellation (IEC-2).** After its bounded waits, `Shutdown` called `Close`, whose wait for the background tasks had no bound. `Shutdown` now waits for them within its context and returns the context's error, as its documentation says, with the task still tracked and counted as abandoned. `Close` waits for them for at most 5 seconds and logs `iec61850: close stopped waiting for background control tasks` (Warn, fields `error`, `abandoned`) when it gives up. An abandoned task's late result is discarded: its CommandTermination send ends with the server's life, as before.
+- **`Server.Shutdown` overran its context while an `OnExecute` ignored cancellation (IEC-2).** After its bounded waits, `Shutdown` called `Close`, whose wait for the background tasks had no bound.
+  - `Shutdown` now waits for them within its context and returns the context's error, as its documentation says, with the task still tracked and counted as abandoned.
+  - `Close` waits for them for at most 5 seconds. When it gives up, it logs `iec61850: close stopped waiting for background control tasks` (Warn, fields `error`, `abandoned`).
+  - An abandoned task's late result is discarded: its CommandTermination send ends with the server's life, as before.
+
+### Added
+
+- `rsession.Config.KeyRefresh` and `rsession.DefaultKeyRefresh`.
+- `rsession.Stats` counters:
+  - `KeyLookupsDropped`: unknown key IDs not looked up because the resolver's queue of 16 was full.
+  - `EventsDropped`: refusals and diagnostics not passed to `OnReject` and the `Logger` because the observer's queue of 256 was full. They are counted all the same.
+  - `CallbacksAbandoned`: calls of `OnReject`, the `Logger` or the `KeyProvider` that `Close` did not wait for.
+
+### Changed
+
+- While a `SettingGroupHandler` callback runs, these writes of the same logical device are refused at once with temporarily-unavailable (`ErrWriteTemporarilyUnavailable`) instead of waiting:
+  - another ActSG, EditSG or CnfEdit write, also through `Server.ChangeActiveSettingGroup` and also from the callback;
+  - every FC=SE write.
+- The edit reservation does not end while a callback runs. A ResvTms expiry during the callback takes effect when the callback has returned, unless the write ends or renews the reservation; a ConfirmEditSGValues that arrived within ResvTms commits.
+- A value set during an `OnActiveSGChanged` call, by the callback or by another goroutine, is the new group's value, as a value the callback set was before.
+- After `Server.Close`, an SGCB write that would call a callback is refused with temporarily-unavailable without calling it.
+- `rsession`: `OnReject` and the `Logger` are called on an observer goroutine after the refusal was counted, not on the receive goroutine before the next datagram is read. Refusals still queued at `Close` are not reported.
+- `rsession` with a `KeyProvider` other than `KeyRing` (a `KeyRing` behaves as before):
+  - the first SPDU under a key ID the transport does not hold is refused (`Stats.UnknownKey`);
+  - a key the provider removes is refused within `KeyRefresh` instead of at once;
+  - `LookupKey` is called once per new key ID and every `KeyRefresh` per held key, instead of once per SPDU.
+- `rsession.Transport.Close` does not wait for a running `OnReject`, `Logger` or `KeyProvider` call, also when called from another goroutine. The call is counted in `Stats.CallbacksAbandoned`, and its goroutine ends when it returns, without calling application code again. The goroutine-identity check of the receive goroutine is gone.
 
 ### Documentation
 
-- ARCHITECTURE.md: what `Close` and `Shutdown` wait for and abandon. The `Close` and `Shutdown` documentation. TESTING.md: L10 and L15 rows.
+- `SettingGroupHandler`, `Server.ChangeActiveSettingGroup`, `Server.Close` and `Server.Shutdown`.
+- `rsession.Config.Keys`, `OnReject`, `Logger`, `KeyProvider` and `Transport.Close`.
+- ARCHITECTURE.md, GOOSE.md, OBSERVABILITY.md and SECURITY.md.
+- TESTING.md rows L9, L10, L11 and L15.
 
 ### Testing
 
-Policy 1.8 regression tests (otfabric/engineering `standards/concurrency.md` rows), deterministic with `testing/synctest`, no sleeps:
+Policy 1.8 regression tests (otfabric/engineering `standards/concurrency.md` rows), deterministic with `testing/synctest` or gates, no sleeps:
 
-- C4: `TestClose_FromOnExecute`, `TestShutdown_FromOnExecute`, `TestClose_FromTimeActivatedCallbacks` (`OnOperate` and `CheckSynchro` of a time-activated operate).
-- C11, C6: `TestShutdown_OnExecuteIgnoresContext` (returns at its context; the task stays tracked and counted until it returns, then nothing runs in the background), `TestClose_OnExecuteIgnoresContext` (returns after its 5 s budget), `TestBackgroundTasks_StopBound`, `TestBackgroundTasks_StopCountsRunningTasks` (only the tasks still running are counted as abandoned).
+- **Controls (IEC-2):**
+  - C4: `TestClose_FromOnExecute`, `TestShutdown_FromOnExecute`, `TestClose_FromTimeActivatedCallbacks`.
+  - C11, C6: `TestShutdown_OnExecuteIgnoresContext`, `TestClose_OnExecuteIgnoresContext`, `TestBackgroundTasks_StopBound`, `TestBackgroundTasks_StopCountsRunningTasks`.
+- **Setting groups (IEC-1)**, each for the three callbacks where it applies:
+  - C1: `TestSettingGroupReservation_HeldCallback`.
+  - C2, C3: `TestSettingGroupReservation_CallbackCallsEngine`.
+  - C4: `TestSettingGroupReservation_CloseFromCallback`.
+  - C7, C11: `TestSettingGroupReservation_CloseWhileHeld`, `TestSettingGroupReservation_ShutdownWhileHeld`.
+  - C9: `TestSettingGroupReservation_ExpiryWhileHeld`.
+  - C10: `TestSettingGroupReservation_CallbackGoexit`.
+  - `TestChaos_SettingGroupEditSelectRace` accepts the new refusal.
+- **`rsession` (IEC-9):**
+  - C1, C11: `TestReceive_BlockingKeyLookupHoldsNoStream` (a `KeyProvider` that blocks on an unknown key ID while the authenticated stream keeps flowing with its replay and MAC checks), `TestReceive_BlockingObserverHoldsNoStream` (a blocking debug `Logger` and a blocking `OnReject`), `TestReceive_BlockingRefreshAbandoned`.
+  - `TestReceive_KeyRefresh`: a removed key is refused; a key the provider stops confirming expires.
+  - C4: `TestReceive_CloseFromKeyProvider`, `TestClose_FromOnReject`.
+  - C10: `TestReceive_KeyProviderGoexit`, `TestGoexit_OnRejectReceivesOn`.
+  - C12: `TestReceive_KeyCacheAllocs`.
+  - `TestKeyCache_Bounds`, `TestReceive_ErrorLoggedOnObserver`, `TestWorker_StoppedRunsNothing`.
+  - Existing tests now wait for the observer and the resolver.
 
 ---
 

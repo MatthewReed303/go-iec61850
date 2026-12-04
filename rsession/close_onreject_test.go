@@ -14,9 +14,9 @@ import (
 )
 
 // OnReject may close its transport (L10): the Close returns without
-// waiting for the receive goroutine it runs on, blocked and later Recv
-// calls return ErrClosed, and a Close from another goroutine returns once
-// the receive goroutine has ended.
+// waiting for the OnReject call it runs in (counted as abandoned),
+// blocked and later Recv calls return ErrClosed, and a further Close
+// from another goroutine returns as well.
 func TestClose_FromOnReject(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -77,7 +77,7 @@ func TestClose_FromOnReject(t *testing.T) {
 		t.Errorf("Send after Close = %v, want ErrClosed", err)
 	}
 
-	// From the test goroutine: returns when the receive goroutine has ended.
+	// From the test goroutine: returns, without waiting for OnReject.
 	closed := make(chan error, 1)
 	go func() { closed <- tr.Close() }()
 	select {

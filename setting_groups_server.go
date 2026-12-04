@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-mms"
@@ -40,14 +41,70 @@ func (e *SettingGroupEngine) callSGHandler(ctx context.Context, name string, fn 
 	return fn(ctx, ld, sg)
 }
 
+// busyLocked refuses the write name while a callback holds the SGCB's
+// mutation reservation. Must be called with rt.mu held.
+func busyLocked(rt *sgcbRuntime, name string) error {
+	if rt.op != "" {
+		return fmt.Errorf("iec61850: %s write: %s of the setting groups in progress: %w", name, rt.op, ErrWriteTemporarilyUnavailable)
+	}
+	return nil
+}
+
+// callReserved calls the callback fn of the write name with the SGCB's
+// mutation reservation held and rt.mu released, so the callback may block
+// or call the engine; it returns with rt.mu held again and the reservation
+// released, also when fn ends the goroutine. It refuses the write when
+// stop ran before or during the call. Must be called with rt.mu held and
+// no reservation (busyLocked), and the caller settles the SGCB
+// (settleLocked) before it unlocks.
+func (e *SettingGroupEngine) callReserved(ctx context.Context, rt *sgcbRuntime, name string, fn func(context.Context, string, uint8) error, sg uint8) (err error) {
+	if rt.stopped {
+		return fmt.Errorf("iec61850: %s: setting group engine stopped: %w", name, ErrWriteTemporarilyUnavailable)
+	}
+	rt.op = name
+	rt.mu.Unlock()
+	defer func() {
+		rt.mu.Lock()
+		rt.op = ""
+		if err == nil && rt.stopped {
+			err = fmt.Errorf("iec61850: %s: setting group engine stopped while the callback ran: %w", name, ErrWriteTemporarilyUnavailable)
+		}
+	}()
+	return e.callSGHandler(ctx, name, fn, rt.ldName, sg)
+}
+
+// settleLocked applies a ResvTms expiry that was deferred while a
+// callback held the mutation reservation and that the write did not end
+// (the loss of the owner's association needs no settling: the next
+// liveOwnerLocked releases it). Must be called with rt.mu held.
+func (e *SettingGroupEngine) settleLocked(rt *sgcbRuntime) {
+	if rt.op == "" && rt.expired {
+		e.logger.Debug("iec61850: edit SG released: ResvTms expired", "ld", rt.ldName)
+		e.releaseEditLocked(rt)
+	}
+}
+
 // SettingGroupHandler provides application callbacks for setting
 // group operations. All callbacks are optional; nil callbacks accept
 // the operation unconditionally.
 //
 // The callbacks are called on the goroutine that serves the client's
-// request, under a recover like [ControlHandler] callbacks: a callback
-// that ends abnormally is logged and refuses the write with
-// object-access-denied, as if it had returned an error.
+// request (or the caller of [Server.ChangeActiveSettingGroup]), under a
+// recover like [ControlHandler] callbacks: a callback that ends abnormally
+// is logged and refuses the write with object-access-denied, as if it had
+// returned an error.
+//
+// A callback runs without the SGCB's lock, holding the SGCB's mutation
+// reservation instead: while it runs, every other ActSG, EditSG or
+// CnfEdit write of the logical device (also through
+// [Server.ChangeActiveSettingGroup], also from the callback itself) and
+// every FC=SE write are refused at once with temporarily-unavailable
+// ([ErrWriteTemporarilyUnavailable]); reads and the getters of
+// [SettingGroupEngine] answer with the state before the change. The edit
+// reservation does not end while a callback runs: a ResvTms expiry or the
+// loss of the owner's association takes effect when it has returned.
+// [Server.Close] does not wait for a running callback: it is counted as
+// abandoned, and when it returns, the write it decided changes nothing.
 type SettingGroupHandler struct {
 	// OnActiveSGChanged is called when a client selects a new active
 	// setting group. Return a non-nil error to reject the activation.
@@ -84,6 +141,14 @@ type sgcbRuntime struct {
 	owner    *mms.ServerConn
 	resvGen  uint64
 	resvTime *time.Timer
+
+	// The mutation reservation (policy 1.8): the SGCB write whose
+	// SettingGroupHandler callback runs now, without mu; "" when none.
+	// expired records a ResvTms expiry while it ran; stopped is set by
+	// stop, after which a returning callback changes nothing.
+	op      string
+	expired bool
+	stopped bool
 
 	// The setting group values (IEC 61850-7-2 §16.1, Figure 22): one
 	// bank per group with a value for every setting of the LD.
@@ -137,6 +202,9 @@ type SettingGroupEngine struct {
 
 	// clock stamps LActTm (the server's Clock); nil is SystemClock.
 	clock Clock
+
+	// abandoned counts the callbacks that were running when stop ran.
+	abandoned atomic.Uint64
 }
 
 // newSettingGroupEngine creates a new engine backed by the given store.
@@ -341,17 +409,21 @@ func (e *SettingGroupEngine) handleActSGWrite(ctx context.Context, rt *sgcbRunti
 
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	defer e.settleLocked(rt)
 
 	// IEC 61850-7-2 16.3.2: ActSG 1..NumOfSG; out of range is
 	// parameter-value-inconsistent -> object-value-invalid (8-1 Table 23).
 	if newSG == 0 || newSG > rt.numOfSGs {
 		return fmt.Errorf("iec61850: ActSG write: group %d out of range [1, %d]: %w", newSG, rt.numOfSGs, ErrWriteValueInvalid)
 	}
+	if err := busyLocked(rt, "ActSG"); err != nil {
+		return err
+	}
 
 	var before []*mms.Value
 	if rt.handler.OnActiveSGChanged != nil {
 		before = e.snapshotLocked(rt, false)
-		if err := e.callSGHandler(ctx, "OnActiveSGChanged", rt.handler.OnActiveSGChanged, rt.ldName, newSG); err != nil {
+		if err := e.callReserved(ctx, rt, "OnActiveSGChanged", rt.handler.OnActiveSGChanged, newSG); err != nil {
 			return fmt.Errorf("iec61850: ActSG write rejected: %w", err)
 		}
 	}
@@ -366,7 +438,7 @@ func (e *SettingGroupEngine) handleActSGWrite(ctx context.Context, rt *sgcbRunti
 // Figure 22): the active values are kept in the old group's bank and the
 // new group's bank is loaded into the FC=SG attributes. before is the
 // snapshot of the FC=SG attributes before the OnActiveSGChanged callback,
-// or nil: a value the callback set is the new group's value (how
+// or nil: a value set while the callback ran is the new group's value (how
 // applications kept their own groups before v1.18.0). Must be called
 // with rt.mu held.
 func (e *SettingGroupEngine) activateLocked(ctx context.Context, rt *sgcbRuntime, newSG uint8, before []*mms.Value) {
@@ -393,9 +465,10 @@ func (e *SettingGroupEngine) activateLocked(ctx context.Context, rt *sgcbRuntime
 
 // liveOwnerLocked reports the edit reservation's owner, releasing the
 // reservation first when the owner's association was lost (IEC 61850-7-2
-// 16.3.3.1). Must be called with rt.mu held.
+// 16.3.3.1); while a callback holds the mutation reservation, the release
+// waits for settleLocked. Must be called with rt.mu held.
 func (e *SettingGroupEngine) liveOwnerLocked(rt *sgcbRuntime) *mms.ServerConn {
-	if rt.editSG != 0 && rt.owner != nil && e.connActive != nil && !e.connActive(rt.owner) {
+	if rt.op == "" && rt.editSG != 0 && rt.owner != nil && e.connActive != nil && !e.connActive(rt.owner) {
 		e.logger.Debug("iec61850: edit SG released: association lost", "ld", rt.ldName)
 		e.releaseEditLocked(rt)
 	}
@@ -408,6 +481,7 @@ func (e *SettingGroupEngine) releaseEditLocked(rt *sgcbRuntime) {
 	rt.editSG = 0
 	rt.owner = nil
 	rt.resvGen++
+	rt.expired = false
 	if rt.resvTime != nil {
 		rt.resvTime.Stop()
 		rt.resvTime = nil
@@ -431,7 +505,11 @@ func (e *SettingGroupEngine) handleEditSGWrite(ctx context.Context, rt *sgcbRunt
 
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	defer e.settleLocked(rt)
 
+	if err := busyLocked(rt, "EditSG"); err != nil {
+		return err
+	}
 	// The reservation belongs to one client (IEC 61850-7-2 16.3.3.1);
 	// another client's SelectEditSG, including 0, is
 	// instance-locked-by-other-client -> temporarily-unavailable (8-1
@@ -454,7 +532,7 @@ func (e *SettingGroupEngine) handleEditSGWrite(ctx context.Context, rt *sgcbRunt
 	var before []*mms.Value
 	if rt.handler.OnEditSGSelected != nil {
 		before = e.snapshotLocked(rt, true)
-		if err := e.callSGHandler(ctx, "OnEditSGSelected", rt.handler.OnEditSGSelected, rt.ldName, editSG); err != nil {
+		if err := e.callReserved(ctx, rt, "OnEditSGSelected", rt.handler.OnEditSGSelected, editSG); err != nil {
 			return fmt.Errorf("iec61850: EditSG write rejected: %w", err)
 		}
 	}
@@ -483,6 +561,7 @@ func (e *SettingGroupEngine) handleEditSGWrite(ctx context.Context, rt *sgcbRunt
 // ResvTms 0 means no timeout. Must be called with rt.mu held.
 func (e *SettingGroupEngine) armReservationLocked(rt *sgcbRuntime) {
 	rt.resvGen++
+	rt.expired = false
 	if rt.resvTime != nil {
 		rt.resvTime.Stop()
 		rt.resvTime = nil
@@ -495,6 +574,13 @@ func (e *SettingGroupEngine) armReservationLocked(rt *sgcbRuntime) {
 		rt.mu.Lock()
 		defer rt.mu.Unlock()
 		if rt.resvGen != gen || rt.editSG == 0 {
+			return
+		}
+		if rt.op != "" {
+			// A callback holds the mutation reservation (a CnfEdit that
+			// arrived in time, or another write): settleLocked releases
+			// the edit when it has returned, unless that write ends it.
+			rt.expired = true
 			return
 		}
 		e.logger.Debug("iec61850: edit SG released: ResvTms expired", "ld", rt.ldName)
@@ -514,7 +600,11 @@ func (e *SettingGroupEngine) handleCnfEditWrite(ctx context.Context, rt *sgcbRun
 
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
+	defer e.settleLocked(rt)
 
+	if err := busyLocked(rt, "CnfEdit"); err != nil {
+		return err
+	}
 	// ConfirmEditSGValues needs a selected edit group, reserved by this
 	// client; otherwise writability depends on another object (EditSG):
 	// temporarily-unavailable (IEC 61850-8-1 8.1.3.4.4.2).
@@ -525,8 +615,12 @@ func (e *SettingGroupEngine) handleCnfEditWrite(ctx context.Context, rt *sgcbRun
 		return fmt.Errorf("iec61850: CnfEdit write: no edit session active: %w", ErrWriteTemporarilyUnavailable)
 	}
 
+	// The callback holds the mutation reservation: the edit group, its
+	// owner and the edit buffer (FC=SE writes are refused) stay as they
+	// are until it returns.
+	confirmedSG := rt.editSG
 	if rt.handler.OnConfirmEdit != nil {
-		if err := e.callSGHandler(ctx, "OnConfirmEdit", rt.handler.OnConfirmEdit, rt.ldName, rt.editSG); err != nil {
+		if err := e.callReserved(ctx, rt, "OnConfirmEdit", rt.handler.OnConfirmEdit, confirmedSG); err != nil {
 			return fmt.Errorf("iec61850: CnfEdit write rejected: %w", err)
 		}
 	}
@@ -534,7 +628,6 @@ func (e *SettingGroupEngine) handleCnfEditWrite(ctx context.Context, rt *sgcbRun
 	// The edit buffer overwrites the group's values (IEC 61850-7-2
 	// 16.2.2.5, 16.3.5.1); an edit of the active group re-activates it
 	// with the new values.
-	confirmedSG := rt.editSG
 	for i, st := range rt.settings {
 		if st.SEKey == "" {
 			continue
@@ -557,7 +650,8 @@ func (e *SettingGroupEngine) handleCnfEditWrite(ctx context.Context, rt *sgcbRun
 // Response- (IEC 61850-7-2 16.2.2.5), temporarily-unavailable since the
 // access depends on another object (IEC 61850-8-1 8.1.3.4.4.2). A write
 // by a client other than the one holding the reservation is refused the
-// same way (7-2 16.3.3.1).
+// same way (7-2 16.3.3.1), and so is every write while a
+// SettingGroupHandler callback holds the SGCB's mutation reservation.
 func (e *SettingGroupEngine) checkEditAccess(ctx context.Context, storeKey string, write bool) error {
 	ld, _, ok := strings.Cut(storeKey, "/")
 	if !ok {
@@ -576,25 +670,35 @@ func (e *SettingGroupEngine) checkEditAccess(ctx context.Context, storeKey strin
 	if rt.editSG == 0 {
 		return &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
 	}
-	if write && owner != nil && owner != sc {
+	if write && (owner != nil && owner != sc || rt.op != "") {
 		return &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
 	}
 	return nil
 }
 
-// stop ends the ResvTms timers.
-func (e *SettingGroupEngine) stop() {
+// stop ends the ResvTms timers and the SGCB writes. It does not wait for
+// a SettingGroupHandler callback that runs (rt.mu is never held across
+// one): it counts it as abandoned and returns how many were, and the
+// write of such a callback changes nothing when it returns.
+func (e *SettingGroupEngine) stop() int {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	abandoned := 0
 	for _, rt := range e.sgcbs {
 		rt.mu.Lock()
+		rt.stopped = true
 		rt.resvGen++
 		if rt.resvTime != nil {
 			rt.resvTime.Stop()
 			rt.resvTime = nil
 		}
+		if rt.op != "" {
+			abandoned++
+		}
 		rt.mu.Unlock()
 	}
+	e.abandoned.Add(uint64(abandoned))
+	return abandoned
 }
 
 // syncSGCBToStore writes the runtime SGCB state back to the ValueStore.
@@ -693,7 +797,9 @@ func (s *Server) SettingGroupEngine() *SettingGroupEngine {
 // ChangeActiveSettingGroup programmatically changes the active
 // setting group for the given LD. This is for server-side use
 // (e.g., operator override). The handler's OnActiveSGChanged
-// callback is invoked.
+// callback is invoked. While a [SettingGroupHandler] callback of the LD
+// runs, including when called from one, it fails at once with
+// [ErrWriteTemporarilyUnavailable].
 func (s *Server) ChangeActiveSettingGroup(ctx context.Context, ld string, sg uint8) error {
 	e := s.SettingGroupEngine()
 	if e == nil {

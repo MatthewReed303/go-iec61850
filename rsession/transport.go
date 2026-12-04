@@ -12,12 +12,10 @@ import (
 	"math"
 	"net"
 	"net/netip"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/otfabric/go-iec61850/internal/goid"
 	"github.com/otfabric/go-iec61850/l2"
 )
 
@@ -58,7 +56,25 @@ type Config struct {
 
 	// Keys secures what is sent and verifies what is received. Nil
 	// requires Insecure.
+	//
+	// A [KeyRing] is used directly. The receive goroutine does not call
+	// any other provider: it verifies with the keys the transport holds,
+	// which a resolver goroutine looks up, one key ID at a time, when an
+	// SPDU arrives under a key ID the transport does not hold (that SPDU
+	// is refused as [ErrUnknownKey]; the next ones under that key verify
+	// once the provider has answered). A refresher goroutine looks up the
+	// held keys again every KeyRefresh: a key the provider no longer holds
+	// is refused from then on, and a key the provider has not confirmed
+	// for three KeyRefresh periods is refused as well. Key IDs waiting for
+	// the resolver are bounded; those that do not fit are not looked up
+	// and are counted in Stats.KeyLookupsDropped. CurrentKey is called by
+	// Send, on the caller's goroutine.
 	Keys KeyProvider
+
+	// KeyRefresh is how often the keys looked up from a provider other
+	// than a [KeyRing] are looked up again; zero means
+	// [DefaultKeyRefresh].
+	KeyRefresh time.Duration
 
 	// Insecure is the explicit opt-in to unsecured SPDUs: with Keys nil
 	// they are sent unsecured, and in any case unsecured SPDUs are
@@ -122,19 +138,22 @@ type Config struct {
 	HardwareAddr l2.MAC
 
 	// OnReject, when non-nil, is called with every refused datagram's
-	// sender and the reason, for a security event log. It runs on the
-	// receive goroutine and must not block. It may call
-	// [Transport.Close], which then returns without waiting for the
-	// receive goroutine: that goroutine ends when OnReject returns.
+	// sender and the reason, for a security event log. It runs on an
+	// observer goroutine, not the receive goroutine, in the order of the
+	// refusals: refusals wait for it in a bounded queue, and those that
+	// do not fit are counted in Stats.EventsDropped and not reported. A
+	// refusal is counted in Stats before it is queued. OnReject may call
+	// [Transport.Close], which does not wait for it.
 	//
-	// A call of OnReject or of the [KeyProvider] on the receive
-	// goroutine that does not return normally is recovered: it is
-	// logged at error level with its stack, the datagram is dropped and
-	// counted in Stats.CallbacksRecovered, and the transport goes on
-	// receiving.
+	// A call of OnReject or of the [KeyProvider] that does not return
+	// normally is recovered: it is logged at error level with its stack
+	// and counted in Stats.CallbacksRecovered, and the transport goes on.
 	OnReject func(from netip.AddrPort, err error)
 
-	// Logger receives transport diagnostics. Nil disables logging.
+	// Logger receives transport diagnostics. Nil disables logging. The
+	// diagnostics of the receive goroutine (the refusals, at debug level,
+	// and receive errors) are logged on the observer goroutine, through
+	// the queue of OnReject.
 	Logger *slog.Logger
 
 	// Now returns the current time; nil uses [time.Now]. For tests.
@@ -162,9 +181,24 @@ type Stats struct {
 	// is outside Config.AllowedSenders.
 	NotAllowed uint64
 
-	// CallbacksRecovered counts datagrams dropped because OnReject or
-	// the KeyProvider did not return normally on the receive goroutine.
+	// CallbacksRecovered counts calls of OnReject, the Logger's handler
+	// or the KeyProvider that did not return normally.
 	CallbacksRecovered uint64
+
+	// KeyLookupsDropped counts key IDs that were not looked up because
+	// the resolver's queue was full; their SPDUs are refused as
+	// UnknownKey.
+	KeyLookupsDropped uint64
+
+	// EventsDropped counts refusals and diagnostics that were not passed
+	// to OnReject and the Logger because the observer's queue was full.
+	// The refusals are counted all the same.
+	EventsDropped uint64
+
+	// CallbacksAbandoned counts the goroutines that ran application code
+	// (OnReject, the Logger, the KeyProvider) when Close was called:
+	// Close did not wait for them, and each ends when that code returns.
+	CallbacksAbandoned uint64
 }
 
 var _ l2.SourceReceiver = (*Transport)(nil)
@@ -198,6 +232,17 @@ type Transport struct {
 	sent, sendErrors, received, dropped, ignored           atomic.Uint64
 	malformed, unsecured, unknownKey, authFailed, replayed atomic.Uint64
 	otherErrors, notAllowed, callbacksRecovered            atomic.Uint64
+	eventsDropped, callbacksAbandoned                      atomic.Uint64
+
+	// verifyKeys is what the receive goroutine verifies with: a KeyRing
+	// itself, or keyCache over another provider; nil without keys.
+	verifyKeys KeyProvider
+	keyCache   *keyCache
+	// events queues refusals and diagnostics for the observer; nil
+	// without OnReject and Logger.
+	events chan event
+	// The workers that run application code; nil when not needed.
+	observer, resolver, refresher *worker
 
 	// allowed is Config.AllowedSenders with IPv4-mapped prefixes
 	// unmapped; empty accepts every sender.
@@ -205,10 +250,7 @@ type Transport struct {
 
 	closed    chan struct{}
 	closeOnce sync.Once
-	wg        sync.WaitGroup
-	// readID identifies the receive goroutine, which calls OnReject, so
-	// that a Close called from OnReject does not wait for itself.
-	readID atomic.Uint64
+	wg        sync.WaitGroup // the receive goroutine
 
 	// queued, when non-nil, is called on the receive goroutine right
 	// after a frame was queued for Recv. Tests only: it lets a test act
@@ -237,8 +279,8 @@ func Open(cfg Config) (*Transport, error) {
 	if cfg.MulticastTTL < 0 || cfg.MulticastTTL > 255 {
 		return nil, configErr("MulticastTTL", "%d out of range 0..255", cfg.MulticastTTL)
 	}
-	if cfg.Queue < 0 || cfg.MaxSenders < 0 || cfg.ReplayResetAfter < 0 {
-		return nil, configErr("Queue/MaxSenders/ReplayResetAfter", "negative")
+	if cfg.Queue < 0 || cfg.MaxSenders < 0 || cfg.ReplayResetAfter < 0 || cfg.KeyRefresh < 0 {
+		return nil, configErr("Queue/MaxSenders/ReplayResetAfter/KeyRefresh", "negative")
 	}
 	allowed, err := allowedPrefixes(cfg.AllowedSenders)
 	if err != nil {
@@ -253,6 +295,9 @@ func Open(cfg Config) (*Transport, error) {
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	if cfg.KeyRefresh == 0 {
+		cfg.KeyRefresh = DefaultKeyRefresh
 	}
 	t.cfg = cfg
 	t.logger = cfg.Logger
@@ -290,8 +335,28 @@ func Open(cfg Config) (*Transport, error) {
 	t.guard = newReplayGuard(cfg.MaxSenders, cfg.ReplayResetAfter)
 	t.seq.Store(uint64(cfg.InitialSPDUNumber))
 	t.queue = make(chan received, cfg.Queue)
+	switch k := cfg.Keys.(type) {
+	case nil:
+	case *KeyRing:
+		t.verifyKeys = k // library code: used on the receive goroutine
+	default:
+		t.keyCache = newKeyCache(k, cfg.KeyRefresh, cfg.Now)
+		t.verifyKeys = t.keyCache
+		t.resolver = &worker{done: make(chan struct{})}
+		t.refresher = &worker{done: make(chan struct{})}
+		t.startWorker(t.resolver, t.resolve)
+		t.startWorker(t.refresher, t.refreshKeys)
+	}
+	if cfg.OnReject != nil || cfg.Logger != nil {
+		t.events = make(chan event, eventQueue)
+		t.observer = &worker{done: make(chan struct{})}
+		t.startWorker(t.observer, t.observe)
+	}
 	t.wg.Add(1)
-	go t.readLoop()
+	go func() {
+		defer t.wg.Done()
+		t.receive()
+	}()
 	return t, nil
 }
 
@@ -416,7 +481,16 @@ func (t *Transport) Stats() Stats {
 		Unsecured: t.unsecured.Load(), UnknownKey: t.unknownKey.Load(), AuthFailed: t.authFailed.Load(),
 		Replayed: t.replayed.Load(), OtherErrors: t.otherErrors.Load(),
 		NotAllowed: t.notAllowed.Load(), CallbacksRecovered: t.callbacksRecovered.Load(),
+		KeyLookupsDropped: t.keyLookupsDropped(), EventsDropped: t.eventsDropped.Load(),
+		CallbacksAbandoned: t.callbacksAbandoned.Load(),
 	}
+}
+
+func (t *Transport) keyLookupsDropped() uint64 {
+	if t.keyCache == nil {
+		return 0
+	}
+	return t.keyCache.dropped.Load()
 }
 
 // Send implements [l2.Transport]. frame is a layer-2 GOOSE or SV frame
@@ -562,39 +636,20 @@ func (t *Transport) RecvFrom(ctx context.Context) ([]byte, netip.AddrPort, error
 // when Close returns. Close is safe to call more than once and from
 // multiple goroutines.
 //
-// Close may be called from [Config.OnReject], which runs on the receive
-// goroutine. It then returns without waiting for that goroutine, which
-// ends when OnReject returns; a Close from another goroutine waits for
-// that.
+// Close does not wait for application code: an OnReject, Logger or
+// KeyProvider call that runs when Close is called (also the one Close is
+// called from) is counted in Stats.CallbacksAbandoned, and its goroutine
+// ends when it returns, without calling application code again.
+// Refusals still queued for OnReject are not reported.
 func (t *Transport) Close() error {
 	var err error
 	t.closeOnce.Do(func() {
 		close(t.closed)
 		err = t.conn.Close()
 	})
-	if goid.ID() != t.readID.Load() {
-		t.wg.Wait()
-	}
+	t.wg.Wait()
+	t.stopWorkers()
 	return err
-}
-
-func (t *Transport) readLoop() {
-	defer t.wg.Done()
-	t.readID.Store(goid.ID())
-	// Application code (OnReject, the KeyProvider) that calls
-	// runtime.Goexit ends the goroutine: it is logged and counted, and a
-	// new goroutine receives on, as after a panic.
-	returned := false
-	defer func() {
-		if !returned {
-			t.callbacksRecovered.Add(1)
-			t.logger.Error("rsession: callback called runtime.Goexit")
-			t.wg.Add(1)
-			go t.readLoop()
-		}
-	}()
-	t.receive()
-	returned = true
 }
 
 // receive reads and handles datagrams until the transport is closed.
@@ -612,25 +667,11 @@ func (t *Transport) receive() {
 				return
 			}
 			t.otherErrors.Add(1)
-			t.logger.Warn("rsession: receive failed", "error", err)
+			t.report(event{level: slog.LevelWarn, msg: "rsession: receive failed", err: err})
 			continue
 		}
-		t.handleRecovered(buf[:n], from)
+		t.handle(buf[:n], from)
 	}
-}
-
-// handleRecovered is [Transport.handle] for the receive goroutine: a
-// call of application code (OnReject, the KeyProvider) that does not
-// return normally is logged with its stack and counted, the datagram is
-// dropped, and receiving goes on.
-func (t *Transport) handleRecovered(b []byte, from netip.AddrPort) {
-	defer func() {
-		if r := recover(); r != nil {
-			t.callbacksRecovered.Add(1)
-			t.logger.Error("rsession: callback recovered", "from", from, "value", r, "stack", string(debug.Stack()))
-		}
-	}()
-	t.handle(b, from)
 }
 
 // allowedPrefixes validates Config.AllowedSenders and unmaps
@@ -673,7 +714,7 @@ func (t *Transport) handle(b []byte, from netip.AddrPort) {
 		t.reject(from, fmt.Errorf("%w: %v", ErrSenderNotAllowed, from))
 		return
 	}
-	s, key, err := Verify(b, VerifyOptions{Keys: t.cfg.Keys, AllowUnsecured: t.cfg.Insecure})
+	s, key, err := Verify(b, VerifyOptions{Keys: t.verifyKeys, AllowUnsecured: t.cfg.Insecure})
 	if err == nil && key != nil {
 		k := streamKey{si: s.SI, keyID: key.ID}
 		if !t.cfg.SingleSenderPerKey {
@@ -740,10 +781,7 @@ func (t *Transport) reject(from netip.AddrPort, err error) {
 	default:
 		t.malformed.Add(1)
 	}
-	t.logger.Debug("rsession: SPDU refused", "from", from, "error", err)
-	if t.cfg.OnReject != nil {
-		t.cfg.OnReject(from, err)
-	}
+	t.report(event{reject: true, from: from, err: err})
 }
 
 // buildFrame returns the layer-2 frame of one APDU: FrameDst, src, the

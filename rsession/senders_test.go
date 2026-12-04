@@ -6,7 +6,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -87,15 +87,10 @@ func TestHandle_SameSPDUFromSeveralSenders(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			var mu sync.Mutex
-			var rejects []error
+			reported := make(chan error, len(c.from))
 			tr := openHandleOnly(t, Config{
 				AllowedSenders: c.allowed, SingleSenderPerKey: c.single,
-				OnReject: func(_ netip.AddrPort, err error) {
-					mu.Lock()
-					rejects = append(rejects, err)
-					mu.Unlock()
-				},
+				OnReject: func(_ netip.AddrPort, err error) { reported <- err },
 			})
 			b := signedSPDU(t, 42)
 			for _, from := range c.from {
@@ -106,14 +101,11 @@ func TestHandle_SameSPDUFromSeveralSenders(t *testing.T) {
 				t.Errorf("Received %d, Replayed %d, NotAllowed %d; want %d, %d, %d",
 					st.Received, st.Replayed, st.NotAllowed, c.received, c.replayed, c.notAllowed)
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			if len(rejects) != len(c.rejects) {
-				t.Fatalf("OnReject called with %v, want %v", rejects, c.rejects)
-			}
+			// OnReject runs on the observer, in the order of the refusals,
+			// whose number Stats has checked.
 			for i, want := range c.rejects {
-				if !errors.Is(rejects[i], want) {
-					t.Errorf("OnReject %d: %v, want %v", i, rejects[i], want)
+				if err := <-reported; !errors.Is(err, want) {
+					t.Errorf("OnReject %d: %v, want %v", i, err, want)
 				}
 			}
 			if got := uint64(len(tr.queue)); got != c.received {
@@ -173,9 +165,9 @@ func TestAllowedSenders_Config(t *testing.T) {
 	}
 }
 
-// A callback on the receive goroutine that does not return normally is
-// recovered: the datagram is dropped and counted, and the transport
-// keeps receiving.
+// An OnReject that does not return normally is recovered on the
+// observer: it is counted, the next refusal is reported, and the
+// transport keeps receiving.
 func TestOnReject_CallbackRecovered(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -183,9 +175,16 @@ func TestOnReject_CallbackRecovered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var calls atomic.Int32
+	second := make(chan struct{})
 	rx, err := Open(Config{
 		SI: SIGOOSE, LocalAddr: netip.MustParseAddrPort("127.0.0.1:0"), Keys: ring,
-		OnReject: func(netip.AddrPort, error) { panic("OnReject does not return normally") },
+		OnReject: func(netip.AddrPort, error) {
+			if calls.Add(1) == 1 {
+				panic("OnReject does not return normally")
+			}
+			close(second)
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -208,9 +207,17 @@ func TestOnReject_CallbackRecovered(t *testing.T) {
 	if _, err := rx.Recv(ctx); err != nil {
 		t.Fatalf("Recv after a recovered OnReject: %v", err)
 	}
+	if _, err := tx.conn.WriteToUDPAddrPort(bad, rx.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-second:
+	case <-ctx.Done():
+		t.Fatal("the refusal after the recovered OnReject was not reported")
+	}
 	st := rx.Stats()
-	if st.CallbacksRecovered != 1 || st.AuthFailed != 1 || st.Received != 1 {
-		t.Errorf("CallbacksRecovered %d, AuthFailed %d, Received %d; want 1, 1, 1", st.CallbacksRecovered, st.AuthFailed, st.Received)
+	if st.CallbacksRecovered != 1 || st.AuthFailed != 2 || st.Received != 1 {
+		t.Errorf("CallbacksRecovered %d, AuthFailed %d, Received %d; want 1, 2, 1", st.CallbacksRecovered, st.AuthFailed, st.Received)
 	}
 }
 
@@ -218,8 +225,9 @@ type failingProvider struct{ *KeyRing }
 
 func (failingProvider) LookupKey(uint32) (*Key, bool) { panic("LookupKey does not return normally") }
 
-// A KeyProvider that does not return normally on the receive goroutine
-// is recovered in the same way.
+// A KeyProvider that does not return normally is recovered on the
+// resolver: it is counted, the SPDU under the key ID it was asked for is
+// refused as unknown, and the transport goes on.
 func TestKeyProvider_CallbackRecovered(t *testing.T) {
 	ring, err := NewKeyRing(testKey(1, MACHMACSHA256_128))
 	if err != nil {
@@ -230,13 +238,16 @@ func TestKeyProvider_CallbackRecovered(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tr.Close() }()
-	tr.handleRecovered(signedSPDU(t, 1), senderA)
+	resolved := make(chan struct{}, 1)
+	tr.keyCache.resolved.Store(ptr(func() { resolved <- struct{}{} }))
+	tr.handle(signedSPDU(t, 1), senderA)
+	<-resolved
 	unsecured, err := Encode(&SPDU{SI: SIGOOSE, Number: 2, Payloads: []Payload{{Type: PayloadGOOSE, AppID: 1, APDU: tinyGOOSE}}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr.handleRecovered(unsecured, senderA)
-	if st := tr.Stats(); st.CallbacksRecovered != 1 || st.Received != 1 {
-		t.Errorf("CallbacksRecovered %d, Received %d; want 1, 1", st.CallbacksRecovered, st.Received)
+	tr.handle(unsecured, senderA)
+	if st := tr.Stats(); st.CallbacksRecovered != 1 || st.UnknownKey != 1 || st.Received != 1 {
+		t.Errorf("CallbacksRecovered %d, UnknownKey %d, Received %d; want 1, 1, 1", st.CallbacksRecovered, st.UnknownKey, st.Received)
 	}
 }

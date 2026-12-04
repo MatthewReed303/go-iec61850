@@ -67,7 +67,8 @@ func TestChaos_SettingGroupEditSelectRace(t *testing.T) {
 					g := uint8(rng.Intn(3) + 1)
 					switch rng.Intn(4) {
 					case 0:
-						if err := c.SelectActiveSG(ctx, sgFixtureLD, g); err != nil {
+						// Refused while another client's OnConfirmEdit runs.
+						if err := c.SelectActiveSG(ctx, sgFixtureLD, g); err != nil && dataAccessCode(err) != mms.DataAccessErrorTemporarilyUnavailable {
 							t.Errorf("client %d SelectActiveSG: %v", id, err)
 						}
 					case 1:

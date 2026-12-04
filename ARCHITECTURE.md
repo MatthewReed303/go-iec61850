@@ -79,8 +79,11 @@ Lifecycle:
   time-activated operate and its checks, the travel of a normal-security
   operate) and waits for them for at most 5 s, not for the task it is
   called on; a task still running then is abandoned and counted. It stops
-  the report, GOOSE and SV engines. It does not close listeners or
-  connections.
+  the report, GOOSE and SV engines and the setting group engine. It does
+  not wait for a `SettingGroupHandler` callback that runs (callbacks run
+  without the SGCB's lock, under its mutation reservation); such a
+  callback is counted as abandoned and its write changes nothing. It does
+  not close listeners or connections.
 - `Shutdown(ctx)` closes the listeners, lets in-flight requests finish,
   concludes every association, waits for the connection goroutines of
   `ListenAndServe` (their `OnDisconnect` included) and then closes as
