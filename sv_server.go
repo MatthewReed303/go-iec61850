@@ -288,8 +288,14 @@ func (rt *svcbRuntime) values() []*mms.Value {
 }
 
 // setEnabled implements SvEna. It logs the change after mu is released.
+// Enabling reads the transport address before taking mu: HardwareAddr
+// is application code.
 func (rt *svcbRuntime) setEnabled(on bool) error {
-	svID, leaves, changed, err := rt.enable(on)
+	var src sv.MAC
+	if on {
+		src = rt.e.opts.Transport.HardwareAddr()
+	}
+	svID, leaves, changed, err := rt.enable(on, src)
 	switch {
 	case !changed:
 	case on:
@@ -302,8 +308,10 @@ func (rt *svcbRuntime) setEnabled(on bool) error {
 
 // enable sets SvEna under mu. It returns whether a publisher was started
 // or SvEna set to false, and the svID and dataset leaves of a started
-// publisher.
-func (rt *svcbRuntime) enable(on bool) (svID string, leaves int, changed bool, err error) {
+// publisher. src is the transport address read by the caller: the
+// publisher it creates calls no application code (Transport, Logger,
+// Clock) under mu.
+func (rt *svcbRuntime) enable(on bool, src sv.MAC) (svID string, leaves int, changed bool, err error) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if !on {
@@ -369,7 +377,7 @@ func (rt *svcbRuntime) enable(on bool) (svID string, leaves int, changed bool, e
 		return "", 0, false, fmt.Errorf("%w: %s: %w", ErrSV, rt.prefix, err)
 	}
 	cfg.Sample = sample
-	pub, err := sv.NewPublisher(rt.e.opts.Transport, cfg)
+	pub, err := sv.NewPublisher(addrTransport{rt.e.opts.Transport, src}, cfg)
 	if err != nil {
 		return "", 0, false, err
 	}

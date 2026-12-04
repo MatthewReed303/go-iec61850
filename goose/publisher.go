@@ -226,10 +226,17 @@ type PublisherState struct {
 // and the state changes of other goroutines do not wait for a slow
 // transport or hook. The frames reach the transport one at a time, in the
 // order of their states and sequence numbers, and the Metrics and Logger
-// calls of a frame come before the next frame is sent.
+// calls of a frame come before the next frame is sent. The Logger's
+// WithAttrs runs on first use, not in [NewPublisher].
+//
+// Now and Clock are called under the publisher's lock, Clock when a new
+// state is built: a slow Clock delays this publisher only, its State,
+// Config, Publish and SetEnabled calls and, in the server's GOOSE engine,
+// the Server.SetValue or MMS write that publishes to its GoCB, as a slow
+// Transport does.
 type Publisher struct {
 	t       Transport
-	logger  *slog.Logger
+	logs    lazyLogger // the logger, derived on first use
 	metrics Metrics
 	gocbRef string
 
@@ -274,11 +281,10 @@ func NewPublisher(t Transport, cfg PublisherConfig) (*Publisher, error) {
 	if cfg.Src.IsZero() {
 		cfg.Src = t.HardwareAddr()
 	}
-	logger := orDiscard(cfg.Logger).With("gocbRef", cfg.GocbRef)
+
 	p := &Publisher{
 		t:       t,
-		logger:  logger,
-		metrics: guardMetrics(cfg.Metrics, logger, nil),
+		logs:    lazyLogger{base: cfg.Logger, args: []any{"gocbRef", cfg.GocbRef}},
 		gocbRef: cfg.GocbRef,
 		cfg:     cfg,
 		stNum:   cfg.InitialStNum - 1,
@@ -286,6 +292,7 @@ func NewPublisher(t Transport, cfg PublisherConfig) (*Publisher, error) {
 		wake:    make(chan struct{}, 1),
 		closed:  make(chan struct{}),
 	}
+	p.metrics = guardMetricsLog(cfg.Metrics, p.log, nil)
 	p.sendCond.L = &p.sendMu
 	if cfg.FixedOffs {
 		p.fx = &fixedLength{types: cfg.MemberTypes}
@@ -389,7 +396,7 @@ func (p *Publisher) SetEnabled(enabled bool) (err error) {
 	// Deferred: the frame keeps its turn even if the Logger does not
 	// return normally.
 	defer func() { err = p.send(f, ferr) }()
-	p.logger.Info("goose: publisher enabled changed", "enabled", enabled)
+	p.log().Info("goose: publisher enabled changed", "enabled", enabled)
 	return nil
 }
 
@@ -505,15 +512,15 @@ func (p *Publisher) transmit(f outFrame) error {
 	defer p.done(f.buf)
 	if err := p.t.Send(f.buf); err != nil {
 		p.metrics.SendError(p.gocbRef, err)
-		p.logger.Warn("goose: send failed", "stNum", f.stNum, "sqNum", f.sqNum, "error", err)
+		p.log().Warn("goose: send failed", "stNum", f.stNum, "sqNum", f.sqNum, "error", err)
 		return err
 	}
 	p.mu.Lock()
 	p.sent++
 	p.mu.Unlock()
 	p.metrics.FrameSent(p.gocbRef, f.retrans)
-	if p.logger.Enabled(context.Background(), slog.LevelDebug) {
-		p.logger.Debug("goose: sent", "stNum", f.stNum, "sqNum", f.sqNum, "retransmission", f.retrans)
+	if p.log().Enabled(context.Background(), slog.LevelDebug) {
+		p.log().Debug("goose: sent", "stNum", f.stNum, "sqNum", f.sqNum, "retransmission", f.retrans)
 	}
 	return nil
 }
@@ -576,7 +583,7 @@ func (p *Publisher) retransmission(now time.Time) (time.Time, outFrame) {
 // ever; transmit passes the turn on for the Transport.
 func (p *Publisher) sendInitial() {
 	if err := p.send(p.initialState()); err != nil {
-		p.logger.Warn("goose: initial send failed", "error", err)
+		p.log().Warn("goose: initial send failed", "error", err)
 	}
 }
 
@@ -698,3 +705,9 @@ func SameShape(a, b *mms.Value) bool {
 func talMillis(d time.Duration) uint32 {
 	return uint32(min(max(d/time.Millisecond, 0), math.MaxUint32))
 }
+
+// log returns the publisher's logger. It is derived from Config.Logger on
+// first use, never in NewPublisher: Logger.With runs the Handler's
+// WithAttrs, which is application code, and an engine creates
+// publishers under its control block lock.
+func (p *Publisher) log() *slog.Logger { return p.logs.get() }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"log/slog"
 	"runtime/debug"
+	"sync"
 	"sync/atomic"
 )
 
@@ -75,6 +76,12 @@ func orDiscard(l *slog.Logger) *slog.Logger {
 // error level with its stack and counted in recovered (when non-nil),
 // and the caller goes on as if the method had returned.
 func guardMetrics(m Metrics, logger *slog.Logger, recovered *atomic.Uint64) Metrics {
+	return guardMetricsLog(m, func() *slog.Logger { return logger }, recovered)
+}
+
+// guardMetricsLog is guardMetrics with the logger taken from logger when
+// a call is recovered.
+func guardMetricsLog(m Metrics, logger func() *slog.Logger, recovered *atomic.Uint64) Metrics {
 	if m == nil {
 		return NopMetrics{}
 	}
@@ -83,8 +90,28 @@ func guardMetrics(m Metrics, logger *slog.Logger, recovered *atomic.Uint64) Metr
 
 type guardedMetrics struct {
 	m         Metrics
-	logger    *slog.Logger
+	logger    func() *slog.Logger
 	recovered *atomic.Uint64
+}
+
+// lazyLogger is base.With(args...), derived when it is first used: a
+// publisher uses its logger only with none of its locks held, so the
+// Handler's WithAttrs, application code, does not run under a lock of
+// the publisher or of the caller of NewPublisher.
+type lazyLogger struct {
+	once sync.Once
+	base *slog.Logger
+	args []any
+	l    *slog.Logger
+}
+
+func (z *lazyLogger) get() *slog.Logger {
+	z.once.Do(func() {
+		// Kept if WithAttrs does not return normally.
+		z.l = slog.New(discardHandler{})
+		z.l = orDiscard(z.base).With(z.args...)
+	})
+	return z.l
 }
 
 // done recovers a Metrics method that did not return normally. It is
@@ -95,7 +122,7 @@ func (g *guardedMetrics) done(hook string) {
 		if g.recovered != nil {
 			g.recovered.Add(1)
 		}
-		g.logger.Error("sv: Metrics callback recovered", "hook", hook, "value", r, "stack", string(debug.Stack()))
+		g.logger().Error("sv: Metrics callback recovered", "hook", hook, "value", r, "stack", string(debug.Stack()))
 	}
 }
 

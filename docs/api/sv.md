@@ -1035,6 +1035,7 @@ type Publisher struct {
 	// ns per sample
 	// smpCnt modulus, 1..65536
 	// samples per frame, 1..65535 (cfg.NoASDU)
+	// the logger, derived on first use
 
 	// Scratch storage of the sending goroutine.
 

@@ -137,7 +137,7 @@ support.
   that association, and a control it held is released. The GOOSE and SV
   publishers and server engines and the setting group engine call the
   `Transport` (and through an `rsession.Transport` its `KeyProvider`), the
-  `Metrics` and the `Logger` with none of their locks held: a slow call
+  `Metrics` and the `Logger` (its `slog.Handler`, `WithAttrs` included) with none of their locks held, and an enabling GoEna or SvEna write reads the transport's `HardwareAddr` before it takes the control block's lock: a slow call
   does not hold up `Server.SetValue` of another data attribute, another
   association's writes and controls, or another control block. The
   reports, logs, GOOSE and SV that a setting group activation or a

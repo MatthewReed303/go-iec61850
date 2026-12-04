@@ -826,6 +826,8 @@ DecodePDU strictly decodes a goosePdu APDU (starting at the \[APPLICATION 1] tag
 ```go
 type Publisher struct {
 
+	// the logger, derived on first use
+
 	// TimeQuality of tChange
 
 	// a first state has been sent
@@ -846,7 +848,9 @@ Publisher sends one GOOSE control block's messages: a new state (stNum+1, sqNum 
 
 A Publisher is safe for concurrent use. Publish sends synchronously for minimum latency; [Publisher.Run](#func-publisher-run) drives retransmissions.
 
-The Transport, the Metrics and the Logger are called without any lock of the publisher held: a frame is built under the publisher's lock and sent after it is released, so [Publisher.State](#func-publisher-state), [Publisher.Config](#func-publisher-config) and the state changes of other goroutines do not wait for a slow transport or hook. The frames reach the transport one at a time, in the order of their states and sequence numbers, and the Metrics and Logger calls of a frame come before the next frame is sent.
+The Transport, the Metrics and the Logger are called without any lock of the publisher held: a frame is built under the publisher's lock and sent after it is released, so [Publisher.State](#func-publisher-state), [Publisher.Config](#func-publisher-config) and the state changes of other goroutines do not wait for a slow transport or hook. The frames reach the transport one at a time, in the order of their states and sequence numbers, and the Metrics and Logger calls of a frame come before the next frame is sent. The Logger's WithAttrs runs on first use, not in [NewPublisher](#func-newpublisher).
+
+Now and Clock are called under the publisher's lock, Clock when a new state is built: a slow Clock delays this publisher only, its State, Config, Publish and SetEnabled calls and, in the server's GOOSE engine, the Server.SetValue or MMS write that publishes to its GoCB, as a slow Transport does.
 
 #### func NewPublisher
 

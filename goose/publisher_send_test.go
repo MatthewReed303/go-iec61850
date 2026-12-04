@@ -373,3 +373,38 @@ func TestPublisherNoRetransmissionBeforeFirstState(t *testing.T) {
 		t.Fatalf("next retransmission at %v", next)
 	}
 }
+
+// withsHandler counts WithAttrs calls.
+type withsHandler struct{ withs *atomic.Int32 }
+
+func (h withsHandler) Enabled(context.Context, slog.Level) bool  { return true }
+func (h withsHandler) Handle(context.Context, slog.Record) error { return nil }
+func (h withsHandler) WithAttrs([]slog.Attr) slog.Handler {
+	h.withs.Add(1)
+	return h
+}
+func (h withsHandler) WithGroup(string) slog.Handler { return h }
+
+// NewPublisher does not call the logger's WithAttrs: the publisher
+// derives its logger once, when it first logs.
+func TestPublisherLoggerOnFirstUse(t *testing.T) {
+	h := withsHandler{withs: new(atomic.Int32)}
+	cfg := pubConfig()
+	cfg.Logger = slog.New(h)
+	p, err := NewPublisher(NewHub().NewPort(MAC{}), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	if n := h.withs.Load(); n != 0 {
+		t.Fatalf("NewPublisher called WithAttrs %d times", n)
+	}
+	for range 3 {
+		if err := p.Publish(cfg.Values); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := h.withs.Load(); n != 1 {
+		t.Fatalf("WithAttrs called %d times, want 1", n)
+	}
+}

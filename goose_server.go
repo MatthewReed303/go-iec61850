@@ -72,7 +72,9 @@ type GOOSEOptions struct {
 // of the engine or of a GoCB held: a slow transport or hook delays only
 // the frames of the GoCB it is sending for, and the [Server.SetValue] or
 // MMS write that published them, never another GoCB, another data
-// attribute or another association.
+// attribute or another association. The ServerOptions.Clock stamping a
+// new state is called under the lock of that GoCB's publisher
+// ([goose.Publisher]), with the same reach.
 type GOOSEEngine struct {
 	s       *Server
 	t       goose.Transport
@@ -293,8 +295,14 @@ func (rt *gocbRuntime) readValues() []*mms.Value {
 }
 
 // setEnabled implements GoEna. It logs the change after mu is released.
+// Enabling reads the transport address before taking mu: HardwareAddr
+// is application code.
 func (rt *gocbRuntime) setEnabled(on bool) error {
-	members, changed, err := rt.enable(on)
+	var src goose.MAC
+	if on {
+		src = rt.e.t.HardwareAddr()
+	}
+	members, changed, err := rt.enable(on, src)
 	switch {
 	case !changed:
 	case on:
@@ -306,8 +314,10 @@ func (rt *gocbRuntime) setEnabled(on bool) error {
 }
 
 // enable sets GoEna under mu. It returns whether GoEna changed and the
-// number of dataset members of an enabled GoCB.
-func (rt *gocbRuntime) enable(on bool) (members int, changed bool, err error) {
+// number of dataset members of an enabled GoCB. src is the transport
+// address read by the caller: the publisher it creates calls no
+// application code (Transport, Logger) under mu.
+func (rt *gocbRuntime) enable(on bool, src goose.MAC) (members int, changed bool, err error) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if on == rt.boolean("GoEna") && (rt.pub != nil) == on {
@@ -367,7 +377,7 @@ func (rt *gocbRuntime) enable(on bool) (members int, changed bool, err error) {
 	if rt.def.HasVLAN {
 		cfg.VLAN = &goose.VLAN{Priority: rt.def.VLANPriority, ID: rt.def.VLANID}
 	}
-	pub, err := goose.NewPublisher(rt.e.t, cfg)
+	pub, err := goose.NewPublisher(addrTransport{rt.e.t, src}, cfg)
 	if err != nil {
 		return 0, false, err
 	}
@@ -532,3 +542,14 @@ func goosePublisherClock(clk Clock, tq uint8) func() (time.Time, uint8) {
 		return t, tq
 	}
 }
+
+// addrTransport is a Transport whose HardwareAddr returns an address
+// read before: a publisher created under a control block lock does not
+// call the application's HardwareAddr there. The GOOSE and SV transport
+// types are the same type (l2.Transport).
+type addrTransport struct {
+	goose.Transport
+	mac goose.MAC
+}
+
+func (t addrTransport) HardwareAddr() goose.MAC { return t.mac }

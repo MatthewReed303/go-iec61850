@@ -436,7 +436,10 @@ srv.SetValue(ctx, "LD0/GGIO1$ST$Ind1$stVal", mms.NewBoolean(true)) // -> new GOO
   the `Metrics` or the `Logger` runs. A slow transport or hook delays the
   frames of the GoCB it is sending for and the `Server.SetValue` or write
   that published them, not another GoCB, another data attribute or
-  another association.
+  another association. A GoEna write reads the transport's `HardwareAddr`
+  before it takes the GoCB's lock. The `ServerOptions.Clock` that stamps a
+  new state runs under the publisher's lock, with the same reach as the
+  `Transport`.
 - The server's MMS domain is the logical device's IEC 61850-8-1 name, and
   so is the gocbRef it publishes (`IED1LD0/LLN0$GO$gcb1`): LDevice@ldName
   when the SCL has one, else the IED name followed by the instance. Before

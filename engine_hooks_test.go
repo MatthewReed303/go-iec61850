@@ -405,3 +405,147 @@ func TestSVEngineEdges(t *testing.T) {
 		t.Errorf("log lacks the unusable DatSet:\n%s", out)
 	}
 }
+
+// gatedAddrTransport holds HardwareAddr at the gate. A GOOSE and an SV
+// transport are the same type.
+type gatedAddrTransport struct {
+	goose.Transport
+	g *hookGate
+}
+
+func (t gatedAddrTransport) HardwareAddr() goose.MAC {
+	t.g.pass()
+	return t.Transport.HardwareAddr()
+}
+
+// attrsGatedHandler holds WithAttrs at the gate.
+type attrsGatedHandler struct{ g *hookGate }
+
+func (h attrsGatedHandler) Enabled(context.Context, slog.Level) bool  { return true }
+func (h attrsGatedHandler) Handle(context.Context, slog.Record) error { return nil }
+func (h attrsGatedHandler) WithAttrs([]slog.Attr) slog.Handler {
+	h.g.pass()
+	return h
+}
+func (h attrsGatedHandler) WithGroup(string) slog.Handler { return h }
+
+// enableHeld starts write and returns once a call reached the gate or
+// write returned.
+func enableHeld(t *testing.T, g *hookGate, write func() error) <-chan error {
+	t.Helper()
+	written := make(chan error, 1)
+	go func() { written <- write() }()
+	select {
+	case <-g.entered:
+	case err := <-written:
+		written <- err
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write neither returned nor reached the gate")
+	}
+	return written
+}
+
+// While the transport address or the publisher logger's WithAttrs does
+// not return for a GoEna write, SetValue and another association's
+// write go on.
+func TestGOOSEEngineGoEnaSetupHoldsNoLock(t *testing.T) {
+	const dKey = "InteropIEDInteropLD/GGIO1$DC$SPS1$d"
+	for _, hook := range []string{"address", "attrs"} {
+		t.Run(hook, func(t *testing.T) {
+			g := newHookGate()
+			h := newHookServer(t, "goose/testdata/interop-goose.cid", "InteropIED")
+			opts := GOOSEOptions{Transport: goose.NewHub().NewPort(goose.MAC{})}
+			switch hook {
+			case "address":
+				opts.Transport = gatedAddrTransport{Transport: opts.Transport, g: g}
+			case "attrs":
+				opts.Logger = slog.New(attrsGatedHandler{g: g})
+			}
+			e, err := h.srv.EnableGOOSE(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.SetEnabled("InteropIEDInteropLD/LLN0$GO$gcbAll", false); err != nil {
+				t.Fatal(err)
+			}
+			writer, other := h.associate(t), h.associate(t)
+			defer g.open()
+
+			g.armed.Store(true)
+			on := true
+			written := enableHeld(t, g, func() error {
+				return writer.SetGoCB(h.ctx, "InteropIEDInteropLD", "LLN0$GO$gcbAll", GoCBUpdate{GoEna: &on})
+			})
+
+			if !finishes(func() { h.srv.SetValue(h.ctx, dKey, mms.NewVisibleString("local")) }) {
+				t.Fatal("SetValue waits for the held GoEna " + hook)
+			}
+			if !finishes(func() {
+				if err := other.Write(h.ctx, mustParseRef(t, "InteropIEDInteropLD/GGIO1.SPS1.d[DC]"), mms.NewVisibleString("remote")); err != nil {
+					t.Error(err)
+				}
+			}) {
+				t.Fatal("another association's write waits for the held GoEna " + hook)
+			}
+			g.open()
+			if err := <-written; err != nil {
+				t.Fatal(err)
+			}
+			if p, err := e.Publisher("InteropIEDInteropLD/LLN0$GO$gcbAll"); err != nil || p == nil {
+				t.Fatalf("GoCB not enabled: %v", err)
+			}
+		})
+	}
+}
+
+// While the transport address or the publisher logger's WithAttrs does
+// not return for an SvEna write, SetValue and another association's
+// write go on.
+func TestSVEngineSvEnaSetupHoldsNoLock(t *testing.T) {
+	for _, hook := range []string{"address", "attrs"} {
+		t.Run(hook, func(t *testing.T) {
+			g := newHookGate()
+			h := newHookServer(t, "sv/testdata/mu-9-2le.icd", "MUIED")
+			opts := SVOptions{Transport: sv.NewHub().NewPort(sv.MAC{})}
+			switch hook {
+			case "address":
+				opts.Transport = gatedAddrTransport{Transport: opts.Transport, g: g}
+			case "attrs":
+				opts.Logger = slog.New(attrsGatedHandler{g: g})
+			}
+			e, err := h.srv.EnableSV(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.SetEnabled("MUIEDMU01/LLN0$MS$MSVCB01", false); err != nil {
+				t.Fatal(err)
+			}
+			writer, other := h.associate(t), h.associate(t)
+			defer g.open()
+
+			g.armed.Store(true)
+			on := true
+			written := enableHeld(t, g, func() error {
+				return writer.SetMSVCB(h.ctx, "MUIEDMU01", "LLN0$MS$MSVCB01", MSVCBUpdate{SvEna: &on})
+			})
+
+			if !finishes(func() { h.srv.SetValue(h.ctx, ia1Key, mms.NewInteger(7)) }) {
+				t.Fatal("SetValue waits for the held SvEna " + hook)
+			}
+			id := "MU01-other"
+			if !finishes(func() {
+				// Refused once SvEna is TRUE: only the wait matters.
+				_ = other.SetMSVCB(h.ctx, "MUIEDMU01", "LLN0$MS$MSVCB01", MSVCBUpdate{MsvID: &id})
+			}) {
+				t.Fatal("another association's write waits for the held SvEna " + hook)
+			}
+			g.open()
+			if err := <-written; err != nil {
+				t.Fatal(err)
+			}
+			if p, err := e.Publisher("MUIEDMU01/LLN0$MS$MSVCB01"); err != nil || p == nil {
+				t.Fatalf("MSVCB not enabled: %v", err)
+			}
+		})
+	}
+}

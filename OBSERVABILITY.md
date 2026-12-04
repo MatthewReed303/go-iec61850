@@ -133,7 +133,9 @@ Sampled Values publishers and subscribers report to an `sv.Metrics`
 Embed `goose.NopMetrics` (or `sv.NopMetrics`) to implement a subset; a nil `Metrics` costs
 nothing. The publishers and the server engines call `Metrics` and the
 `Logger` with none of their locks held; a GOOSE publisher calls them for a
-frame before it sends the next, so they see the frames in order. Adapters to Prometheus or OpenTelemetry are left to the
+frame before it sends the next, so they see the frames in order. A
+publisher derives its logger (`Logger.With`, the handler's `WithAttrs`)
+when it first logs, not in `NewPublisher`. Adapters to Prometheus or OpenTelemetry are left to the
 application. Publisher and subscriber state is also available as
 snapshots: `goose.Publisher.State`, `goose.Subscription.Supervision`,
 `sv.Publisher.State` (frames, samples, rate, late, skipped, send errors)
