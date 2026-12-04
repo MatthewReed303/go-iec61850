@@ -1,5 +1,32 @@
 # go-iec61850 Releases
 
+## v1.29.1
+
+**Date:** 2026-12-04
+**Previous release:** v1.29.0
+
+Security release. The GOOSE and SV publishers and server engines and the setting group engine no longer call application code, the `Transport` (with an `rsession.Transport` also its `KeyProvider`), `Metrics` and the `Logger`, while they hold a lock of a publisher, a control block or an engine. No exported identifier is added, removed or changed; the frames on the wire, their order and stNum/sqNum, the retransmission timing and the order of the setting group operations and their notifications are unchanged. It builds on go-mms v1.16.0 and the report engine changes of v1.29.0.
+
+### Security
+
+- **GHSA-9j44-64v2-cc4g, fixed.** `goose.Publisher` sent each frame, and called `Metrics` and the `Logger` for it, under its lock, and the GOOSE engine published a GoCB's new state under the GoCB's lock, which every data change takes to find the GoCBs of its data set. A peer's write, Operate or GoEna write that changed a published data set, with a slow `Transport`, `Metrics` or `slog.Handler`, held up `Server.SetValue` of every data attribute, the writes and controls of the other associations, and the GoCB's retransmissions. The GOOSE engine also logged a GoEna, GoID or DatSet write under the GoCB's lock, and the SV engine an SvEna or DatSet write and a failed sample update under the MSVCB's lock, with the same effect; a GoEna or SvEna write that started a publisher called the `Transport`'s `HardwareAddr` and, through `Logger.With`, the `slog.Handler`'s `WithAttrs` there, and the SV publisher's check of the first frame called the `ServerOptions.Clock` there. Affected: the GOOSE publisher and engine since v1.1.0, the SV engine since v1.2.0. Now a publisher builds the frame under its lock and sends it after; the frames take turns in the order they were built, so the wire order is unchanged, and each frame's `Metrics` and `Logger` calls come before the next frame is sent. The GOOSE engine reads and compares a GoCB's data set under the GoCB's lock and publishes under a lock of that GoCB that only publishing takes. All engine logs are written after the lock is released. An enabling write reads `HardwareAddr` before it takes the control block's lock; a publisher derives its logger (`WithAttrs`) when it first logs, with none of its locks held, and `sv.NewPublisher` checks the first frame without calling the `Clock`. A GOOSE publisher still calls `Now` and `Clock` under its own lock when it builds a state: a slow `Clock` delays that GoCB only, as a slow `Transport` does.
+- **GHSA-654q-h47r-q3mx, fixed.** The setting group engine wrote its Debug logs (ActSG, EditSG, CnfEdit, the ResvTms expiry, the release of a lost owner's edit) under the SGCB's lock, and an activation or a confirmed edit of the active group changed the FC=SG attributes through `Server.SetValue` under that lock, so the reports, logs, GOOSE and SV it reached ran there. A slow `slog.Handler` or GOOSE `Transport` held up every SGCB write and FC=SE access of the logical device, by any association, and the engine's getters. Affected: every release before v1.29.1. Now the logs are written after the lock is released, and the changed FC=SG attributes are set and notified one after the other, as `SetValue` does, after it is released.
+
+### Changed
+
+- `goose.Publisher.SetEnabled(false)` returns after the frames built before it have been sent, as before, but no longer holds the publisher's lock while it waits: `State` and `Config` answer meanwhile.
+- While an activation, a confirmed edit of the active group or `SettingGroupEngine.SetSettingGroupValue` changes the FC=SG attributes, the SGCB writes, FC=SE writes, `SettingGroupValue` and `SetSettingGroupValue` of the logical device wait for it, as they waited for the SGCB's lock before; FC=SE reads, `GetActiveSettingGroup` (which already answers with the new group) and `GetEditSettingGroup` no longer wait.
+
+### Testing
+
+- `TestPublisherHookOutsideLock` (a held `Transport`, `Metrics` or `slog.Handler` does not hold `State`, `Config` or the next state), `TestPublisherDisableWaitsForBuiltFrames`, `TestPublisherFrameOrderConcurrent` (eight goroutines publishing while `Run` retransmits: frames in (stNum, sqNum) order), `TestPublisherTransportGoexitPassesTurn`.
+- `TestGOOSEEngineHookHoldsNoLock`, `TestGOOSEEngineGoEnaLogHoldsNoLock`, `TestSVEngineSvEnaLogHoldsNoLock`, `TestGOOSEEngineGoEnaSetupHoldsNoLock`, `TestSVEngineSvEnaSetupHoldsNoLock` (a held `HardwareAddr` or `WithAttrs` of an enabling write): a held hook does not hold `SetValue` of another data attribute or another association's write.
+- `TestSettingGroupLogHoldsNoLock`, `TestSettingGroupActivationTransportHoldsNoLock`: a held `slog.Handler` of an SGCB write or a held GOOSE `Transport` of an activation does not hold `SetValue`, the engine's getters, another association's FC=SE read or SGCB write; `SettingGroupValue` waits for the activation and answers with its values.
+- `goose.TestPublisherLoggerOnFirstUse`, `sv.TestPublisherLoggerOnFirstUse`: `NewPublisher` calls neither the logger's `WithAttrs` nor (SV) the `Clock`; the logger is derived once.
+- The tests above that a held hook would block fail on v1.29.0, v1.28.0 and v1.27.0.
+
+---
+
 ## v1.29.0
 
 **Date:** 2026-12-04
