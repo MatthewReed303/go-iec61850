@@ -61,8 +61,8 @@ func TestHandle_SameSPDUFromSeveralSenders(t *testing.T) {
 		rejects    []error
 	}{
 		{
-			name: "no option: one window per sender address", from: []netip.AddrPort{senderA, senderA, senderB},
-			received: 2, replayed: 1, rejects: []error{ErrReplay},
+			name: "no option: one window per stream, whatever the address", from: []netip.AddrPort{senderA, senderA, senderB},
+			received: 1, replayed: 2, rejects: []error{ErrReplay, ErrReplay},
 		},
 		{
 			name: "AllowedSenders: B is not listed", allowed: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")},
@@ -72,7 +72,7 @@ func TestHandle_SameSPDUFromSeveralSenders(t *testing.T) {
 		{
 			name: "AllowedSenders: B is listed", allowed: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
 			from:     []netip.AddrPort{senderA, senderA, senderB, senderC},
-			received: 2, replayed: 1, notAllowed: 1, rejects: []error{ErrReplay, ErrSenderNotAllowed},
+			received: 1, replayed: 2, notAllowed: 1, rejects: []error{ErrReplay, ErrReplay, ErrSenderNotAllowed},
 		},
 		{
 			name: "SingleSenderPerKey", single: true, from: []netip.AddrPort{senderA, senderA, senderB},
@@ -104,7 +104,7 @@ func TestHandle_SameSPDUFromSeveralSenders(t *testing.T) {
 			// OnReject runs on the observer, in the order of the refusals,
 			// whose number Stats has checked.
 			for i, want := range c.rejects {
-				if err := <-reported; !errors.Is(err, want) {
+				if err := nextReport(t, reported); !errors.Is(err, want) {
 					t.Errorf("OnReject %d: %v, want %v", i, err, want)
 				}
 			}
@@ -112,6 +112,28 @@ func TestHandle_SameSPDUFromSeveralSenders(t *testing.T) {
 				t.Errorf("%d frames queued, want %d", got, c.received)
 			}
 		})
+	}
+}
+
+// SingleSenderPerKey keeps one window per key whatever the payloads: a
+// second publisher under the key, with its own APPID and numbering, is
+// refused below the first one's window; without it, both are accepted.
+func TestSingleSenderPerKey_OneWindowPerKey(t *testing.T) {
+	key := testKey(1, MACHMACSHA256_128)
+	p1 := Payload{Type: PayloadGOOSE, AppID: 1, APDU: gooseAPDU("IED1LD0/LLN0$GO$gcb1")}
+	p2 := Payload{Type: PayloadGOOSE, AppID: 2, APDU: gooseAPDU("IED2LD0/LLN0$GO$gcb1")}
+	for _, c := range []struct {
+		single             bool
+		received, replayed uint64
+	}{{false, 4, 0}, {true, 2, 2}} {
+		tr := openHandleOnly(t, Config{SingleSenderPerKey: c.single})
+		tr.handle(spduOf(t, SIGOOSE, key, 1000, p1), senderA)
+		tr.handle(spduOf(t, SIGOOSE, key, 1, p2), senderB)
+		tr.handle(spduOf(t, SIGOOSE, key, 1001, p1), senderA)
+		tr.handle(spduOf(t, SIGOOSE, key, 2, p2), senderB)
+		if st := tr.Stats(); st.Received != c.received || st.Replayed != c.replayed {
+			t.Errorf("SingleSenderPerKey %v: Received %d, Replayed %d; want %d, %d", c.single, st.Received, st.Replayed, c.received, c.replayed)
+		}
 	}
 }
 

@@ -337,9 +337,19 @@ func sourceOf(a netip.Addr) netip.Prefix {
 	return p
 }
 
+// holds reports whether the cache holds key id, also one that has
+// expired and waits for the provider to confirm it.
+func (c *keyCache) holds(id uint32) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, ok := c.keys[id]
+	return ok
+}
+
 // store records the provider's answer for id; without an answer (the
 // lookup did not return normally) it only lets id be looked up again.
-func (c *keyCache) store(id uint32, k *Key, ok, answered bool) {
+// It reports whether the provider answered that it does not hold id.
+func (c *keyCache) store(id uint32, k *Key, ok, answered bool) (gone bool) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -352,17 +362,17 @@ func (c *keyCache) store(id uint32, k *Key, ok, answered bool) {
 		}
 	}
 	if !answered {
-		return
+		return false
 	}
 	if !ok || k == nil {
 		delete(c.keys, id)
 		c.missLocked(id, now)
-		return
+		return true
 	}
 	delete(c.misses, id)
 	if e := c.keys[id]; e != nil {
 		e.key, e.expires = k, now.Add(keyLifetimes*c.refresh)
-		return
+		return false
 	}
 	if len(c.keys) >= maxCachedKeys {
 		c.evictLocked()
@@ -370,6 +380,7 @@ func (c *keyCache) store(id uint32, k *Key, ok, answered bool) {
 	e := &cachedKey{key: k, expires: now.Add(keyLifetimes * c.refresh)}
 	e.used.Store(now.UnixNano())
 	c.keys[id] = e
+	return false
 }
 
 // missLocked remembers that the provider does not hold id, for one
@@ -413,21 +424,24 @@ func (c *keyCache) held() []uint32 {
 }
 
 // confirm records the provider's answer for a held key: a key it no
-// longer holds is forgotten at once.
-func (c *keyCache) confirm(id uint32, k *Key, ok bool) {
+// longer holds is forgotten at once. It reports whether the provider
+// answered that it does not hold id.
+func (c *keyCache) confirm(id uint32, k *Key, ok bool) (gone bool) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	gone = !ok || k == nil
 	e := c.keys[id]
 	if e == nil {
-		return // evicted meanwhile
+		return gone // evicted meanwhile
 	}
-	if !ok || k == nil {
+	if gone {
 		delete(c.keys, id)
 		c.missLocked(id, now)
-		return
+		return true
 	}
 	e.key, e.expires = k, now.Add(keyLifetimes*c.refresh)
+	return false
 }
 
 // resolve is the resolver's loop.
@@ -446,14 +460,18 @@ func (t *Transport) resolve() {
 }
 
 // lookup asks the provider for key id on the resolver, and records its
-// answer, also when the lookup ends the goroutine. It reports false when
+// answer, also when the lookup ends the goroutine: a key the provider
+// does not hold leaves the cache before its replay windows are forgotten,
+// so that no SPDU under it starts a window again. It reports false when
 // the resolver is to end.
 func (t *Transport) lookup(id uint32) bool {
 	c := t.keyCache
 	var k *Key
 	var ok, answered bool
 	defer func() {
-		c.store(id, k, ok, answered)
+		if c.store(id, k, ok, answered) {
+			t.guard.retire(id)
+		}
 		if f := c.resolved.Load(); f != nil {
 			(*f)()
 		}
@@ -481,7 +499,9 @@ func (t *Transport) refreshKeys() {
 			if !t.call(t.refresher, func() { k, ok = c.KeyProvider.LookupKey(id) }) {
 				return
 			}
-			c.confirm(id, k, ok)
+			if c.confirm(id, k, ok) {
+				t.guard.retire(id) // after the cache dropped it, as in lookup
+			}
 		}
 		if f := c.refreshed.Load(); f != nil {
 			(*f)()

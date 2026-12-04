@@ -18,24 +18,24 @@ func TestReplayOldNumberFarBehind(t *testing.T) {
 	k := streamKey{si: SIGOOSE, keyID: 1}
 	now := time.Unix(0, 0)
 	for _, n := range []uint32{0x10, 0x11, 0x800003f8} {
-		if !g.accept(k, n, now) {
+		if !g.fresh(k, n, now) {
 			t.Fatalf("accept(%#x)", n)
 		}
 	}
 	for _, n := range []uint32{0x10, 0x11, 0, 0x800003f8 - ReplayWindow} {
-		if g.accept(k, n, now) {
+		if g.fresh(k, n, now) {
 			t.Fatalf("accept(%#x) more than the window behind %#x", n, uint32(0x800003f8))
 		}
 	}
-	if !g.accept(k, 0x800003f9, now) {
+	if !g.fresh(k, 0x800003f9, now) {
 		t.Fatal("next number of the stream refused")
 	}
 	// A forward step of more than 2^31 is ahead.
-	if !g.accept(k, math.MaxUint32, now) || g.accept(k, math.MaxUint32, now) {
+	if !g.fresh(k, math.MaxUint32, now) || g.fresh(k, math.MaxUint32, now) {
 		t.Fatal("forward step beyond 2^31 not accepted once")
 	}
 	// Inside the window below the top, each number once.
-	if !g.accept(k, math.MaxUint32-ReplayWindow+1, now) || g.accept(k, math.MaxUint32-ReplayWindow+1, now) {
+	if !g.fresh(k, math.MaxUint32-ReplayWindow+1, now) || g.fresh(k, math.MaxUint32-ReplayWindow+1, now) {
 		t.Fatal("number inside the window not accepted once")
 	}
 }
@@ -46,11 +46,11 @@ func TestReplayRestartAfterSilenceBelowTop(t *testing.T) {
 	g := newReplayGuard(0, time.Second)
 	k := streamKey{si: SISV, keyID: 7}
 	t0 := time.Unix(0, 0)
-	g.accept(k, math.MaxUint32, t0)
-	if g.accept(k, 0, t0.Add(time.Second/2)) {
+	g.fresh(k, math.MaxUint32, t0)
+	if g.fresh(k, 0, t0.Add(time.Second/2)) {
 		t.Fatal("0 accepted before the silence")
 	}
-	if !g.accept(k, 0, t0.Add(2*time.Second)) || !g.accept(k, 1, t0.Add(2*time.Second)) {
+	if !g.fresh(k, 0, t0.Add(2*time.Second)) || !g.fresh(k, 1, t0.Add(2*time.Second)) {
 		t.Fatal("restart refused after the silence")
 	}
 }

@@ -39,9 +39,9 @@
 // [KeyProvider] unless [Config.Insecure] is set, and a receiver refuses
 // unsecured SPDUs unless it is set. A receiver also refuses SPDUs under
 // keys it does not hold, SPDUs whose signature does not verify, and
-// replays: per sender and key, an SPDU number accepted before or older
-// than the [ReplayWindow]. Refusals are counted ([Transport.Stats]) and
-// reported to [Config.OnReject].
+// replays: per stream, an SPDU number accepted before or older than the
+// [ReplayWindow]. Refusals are counted ([Transport.Stats]) and reported
+// to [Config.OnReject].
 //
 // SPDU numbers do not repeat under one key. A receiver compares them as
 // plain 32-bit unsigned numbers, without wrap-around: a number below the
@@ -53,15 +53,23 @@
 // material. Rotate keys well before 2^32 SPDUs: an R-SV stream of 4800
 // SPDUs per second uses them up in about 10 days.
 //
-// The replay window is kept per sender address, which the signature does
-// not cover, so an SPDU that verified is accepted once more from each
-// source address the receiver has no window for (also after a sender's
-// window was forgotten at [Config.MaxSenders], or after a restart).
+// The replay window follows the authenticated stream, not the source
+// address, which the signature does not cover: a stream is identified by
+// the session identifier, the key ID, and the type, APPID and control
+// block reference (gocbRef, or the svID of the first ASDU) of each
+// payload, all covered by the signature. An SPDU accepted once is
+// refused from every address, and publishers that share a key are
+// accepted side by side when their APPIDs or control blocks differ. A
+// window is not forgotten while its key is held: when [Config.MaxSenders]
+// windows are kept under keys still held, an SPDU that starts a new
+// stream is refused ([ErrLimitExceeded], Stats.StreamsRefused). A
+// receiver keeps its windows in memory only: after it restarts, the
+// first SPDU of each stream starts a window again.
 // [Config.AllowedSenders] refuses datagrams from addresses outside the
 // listed prefixes before they are verified; [Config.SingleSenderPerKey]
-// keeps one window per key ID whatever the address, for keys that one
-// publisher uses. Set one of them on a receiver, and filter the goose or
-// sv subscription on the publisher with Src: [SourceMAC] of its address.
+// keeps one window per key ID whatever the payloads, for keys that one
+// publisher uses. A goose or sv subscription can filter on a publisher
+// with Src: [SourceMAC] of its address.
 //
 // Keys come from a [KeyProvider]: the current key secures what is sent,
 // every key it holds is accepted on receipt. [KeyRing] is a static

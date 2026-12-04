@@ -38,10 +38,10 @@ var (
 	// missing, has the wrong length or algorithm, or does not verify.
 	ErrAuthentication = errors.New("rsession: authentication failed")
 
-	// ErrReplay indicates an SPDU whose number was already accepted
-	// from the same sender under the same key (under the same key from
-	// any sender with Config.SingleSenderPerKey), or is older than the
-	// replay window.
+	// ErrReplay indicates an SPDU whose number was already accepted in
+	// the same stream (the same key, APPIDs and control blocks, from any
+	// source address; the same key with Config.SingleSenderPerKey), or
+	// is older than the replay window.
 	ErrReplay = errors.New("rsession: replayed SPDU")
 
 	// ErrSenderNotAllowed indicates a datagram from a source address
@@ -62,7 +62,10 @@ var (
 	ErrInvalidFrame = errors.New("rsession: invalid frame")
 
 	// ErrLimitExceeded indicates an SPDU that would exceed
-	// [MaxSPDUSize] or an APDU longer than the 16-bit APDU length.
+	// [MaxSPDUSize] or an APDU longer than the 16-bit APDU length. A
+	// receiving [Transport] refuses with it an SPDU that starts a new
+	// stream while it keeps Config.MaxSenders replay windows under keys
+	// still held.
 	ErrLimitExceeded = errors.New("rsession: limit exceeded")
 
 	// ErrInvalidConfig indicates an invalid transport configuration. It

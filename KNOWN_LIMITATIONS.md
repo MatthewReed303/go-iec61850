@@ -236,7 +236,17 @@ from a peer stack is listed in [INTEROP.md](INTEROP.md) and
   (refused here as malformed), and an APDU length two octets too long
   (accepted here on the last element only); see COMPATIBILITY.md⁹. A restarted publisher's SPDUs are
   refused as replays until the key changes, unless `ReplayResetAfter` or
-  `InitialSPDUNumber` is used. Multicast needs Linux, macOS or a BSD.
+  `InitialSPDUNumber` is used. The replay windows are kept in memory: a
+  receiver that restarts starts each stream's window at the first SPDU of
+  that stream it receives, which may be an earlier SPDU under a key still
+  held, and accepts the ones after it until the live stream's next SPDU
+  moves the window past them. A window is
+  forgotten only when its key is no longer held, so a receiver that hears
+  more streams under its held keys than `Config.MaxSenders` (1024)
+  refuses the new ones (`Stats.StreamsRefused`); a key ID that is used
+  again after it was removed starts with no windows. Publishers that
+  share a key and publish the same APPID with the same control block
+  reference share one window. Multicast needs Linux, macOS or a BSD.
   The bound per source of the key IDs waiting for a lookup
   (`Config.KeyLookupsPerSource`) counts by UDP source address, which the
   signature does not cover and a sender can forge; the queue's own bound

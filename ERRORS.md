@@ -147,12 +147,12 @@ below. See [GOOSE.md](GOOSE.md#r-goose-and-r-sv-over-udp).
 | `ErrUnsecured` | SPDU without key ID and signature, refused without `Insecure` |
 | `ErrUnknownKey` | SPDU under a key ID the key provider does not hold, or the provider returned a key with another ID, ID 0 or less than `MinKeySize` octets of material (then also `ErrInvalidKey`) |
 | `ErrAuthentication` | Signature missing, of the wrong length or algorithm, or not verifying |
-| `ErrReplay` | SPDU number already accepted, or older than the replay window, for that sender and key (for that key whatever the sender with `Config.SingleSenderPerKey`) |
+| `ErrReplay` | SPDU number already accepted, or older than the replay window, in that stream: the key ID, APPIDs and control blocks the signature covers, whatever the source address (that key ID with `Config.SingleSenderPerKey`) |
 | `ErrSenderNotAllowed` | SPDU from a source address outside `Config.AllowedSenders`, refused before verification |
 | `ErrNoKey` | The key provider has no current key to send with |
 | `ErrInvalidKey` | Key ID 0, key material shorter than 16 octets, or an unsupported MAC algorithm |
 | `ErrInvalidFrame` | Frame passed to `Transport.Send` is not a GOOSE or SV frame of the transport's kind |
-| `ErrLimitExceeded` | SPDU larger than 65507 octets, an APDU longer than 65535, or `Transport.Send` after SPDU number 0xffffffff was sent under the current key (make a key with another ID current) |
+| `ErrLimitExceeded` | SPDU larger than 65507 octets, an APDU longer than 65535, or `Transport.Send` after SPDU number 0xffffffff was sent under the current key (make a key with another ID current). On receipt: an SPDU that starts a new stream while the transport keeps `Config.MaxSenders` replay windows under keys still held (`Stats.StreamsRefused`) |
 | `ErrUnsupportedPlatform` | Multicast socket options requested on a platform other than Linux, macOS or a BSD |
 
 ### Package `scl`

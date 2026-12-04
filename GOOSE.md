@@ -296,15 +296,23 @@ sub, _ := goose.NewSubscriber(rx, goose.SubscriberConfig{})
 - **Secured by default.** `Open` refuses a configuration without a
   `KeyProvider` unless `Insecure` is set. A receiver refuses unsecured
   SPDUs (unless `Insecure`), SPDUs under unknown keys, SPDUs whose
-  signature does not verify, and replays: per sender and key, an SPDU
-  number already accepted or more than 64 below the highest. The window
-  is kept per sender address, which the signature does not cover: an
-  SPDU that verified is accepted once more from each address the
-  receiver has no window for. `Config.AllowedSenders` (address prefixes;
-  other senders are refused before verification and counted as
-  `NotAllowed`) and `Config.SingleSenderPerKey` (one window per key ID
-  whatever the address, for a key used by one publisher) close that;
-  set one of them, and filter subscriptions on the publisher with
+  signature does not verify, and replays: per stream, an SPDU number
+  already accepted or more than 64 below the highest. The window
+  follows the authenticated stream, not the source address, which the
+  signature does not cover: a stream is the session identifier, the key
+  ID, and the type, APPID and control block reference (gocbRef, or the
+  svID of the first ASDU) of each payload, all signed. An SPDU accepted
+  once is refused from every address, and publishers that share a key
+  are accepted side by side when their APPIDs or control blocks differ.
+  A window is not forgotten while its key is held: with
+  `Config.MaxSenders` (1024) windows kept under held keys, an SPDU that
+  starts a new stream is refused (`ErrLimitExceeded`,
+  `Stats.StreamsRefused`); the windows of a key the provider no longer
+  holds are forgotten. `Config.AllowedSenders` (address prefixes; other
+  senders are refused before verification and counted as `NotAllowed`)
+  and `Config.SingleSenderPerKey` (one window per key ID whatever the
+  payloads, for a key used by one publisher) restrict further; filter
+  subscriptions on the publisher with
   `Src: rsession.SourceMAC(publisherIP)`. A restarted
   publisher is refused until the key changes, unless the receiver sets
   `ReplayResetAfter` or the publisher continues from a persisted

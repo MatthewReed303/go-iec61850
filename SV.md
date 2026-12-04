@@ -269,10 +269,10 @@ svTr, _ := d.Port(l2.EtherTypeSV)
 Over UDP/IP, `rsession.Open(rsession.Config{SI: rsession.SISV, ...})`
 returns a `Transport` that carries the same frames as R-SV; see
 [GOOSE.md](GOOSE.md#r-goose-and-r-sv-over-udp), also for
-`Config.AllowedSenders` and `Config.SingleSenderPerKey`, which keep a
-verified SPDU from being accepted again from another source address, and
-filter subscriptions on the publisher with
-`Src: rsession.SourceMAC(publisherIP)`.
+the replay window, which follows the authenticated stream (key ID, APPID
+and svID) rather than the source address, `Config.AllowedSenders` and
+`Config.SingleSenderPerKey`, and filter subscriptions on the publisher
+with `Src: rsession.SourceMAC(publisherIP)`.
 
 ## SCL binding
 

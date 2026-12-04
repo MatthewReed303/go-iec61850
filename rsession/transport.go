@@ -115,9 +115,18 @@ type Config struct {
 	// Zero refuses it until the key changes.
 	ReplayResetAfter time.Duration
 
-	// MaxSenders bounds the replay state; zero means
-	// [DefaultMaxSenders]. The sender heard from least recently is
-	// forgotten first.
+	// MaxSenders bounds the replay state: the number of streams the
+	// transport keeps a replay window for; zero means
+	// [DefaultMaxSenders]. A stream is identified by what the signature
+	// covers: the session identifier, the key ID, and the type, APPID and
+	// control block reference (gocbRef, or the svID of the first ASDU) of
+	// each payload. A window is not forgotten while its key is held, so
+	// that an SPDU accepted once is not accepted again. When MaxSenders
+	// windows are kept, those of key IDs that are no longer held are
+	// forgotten (the windows of a key the provider stops holding are
+	// forgotten at once); if there are none, an SPDU that starts a new
+	// stream is refused with an error that wraps [ErrLimitExceeded] and
+	// counted in Stats.StreamsRefused, and the streams kept go on.
 	MaxSenders int
 
 	// AllowedSenders, when not empty, lists the source addresses that
@@ -128,18 +137,17 @@ type Config struct {
 	// (also one written as an IPv4-mapped IPv6 prefix). Empty accepts
 	// every sender.
 	//
-	// The replay window is kept per sender address (see
-	// SingleSenderPerKey): without AllowedSenders or SingleSenderPerKey,
-	// an SPDU that verified is accepted once more from each source
-	// address the transport has no window for.
+	// The replay window does not depend on the source address (see
+	// MaxSenders): an SPDU accepted once is refused from every address.
 	AllowedSenders []netip.Prefix
 
 	// SingleSenderPerKey keeps one replay window per session identifier
-	// and key ID, whatever the source address: an SPDU number accepted
-	// under a key is refused from every address. Set it when every key
-	// ID is used by one publisher only; publishers that share a key
-	// would refuse each other's SPDUs. False keeps one window per sender
-	// address, session identifier and key ID.
+	// and key ID, whatever the payloads: an SPDU number accepted under a
+	// key is refused for every APPID and control block. Set it when every
+	// key ID is used by one publisher only; publishers that share a key
+	// would refuse each other's SPDUs. False keeps one window per stream
+	// (see MaxSenders), so that publishers that share a key are accepted
+	// side by side.
 	SingleSenderPerKey bool
 
 	// Queue is the receive queue length; zero means [DefaultQueue].
@@ -208,6 +216,11 @@ type Stats struct {
 	// UnknownKey.
 	KeyLookupsDropped uint64
 
+	// StreamsRefused counts SPDUs refused because they started a new
+	// stream while the transport kept Config.MaxSenders replay windows,
+	// none of a key ID that is no longer held.
+	StreamsRefused uint64
+
 	// KeyLookupsOverShare counts key IDs that were not looked up because
 	// their SPDU's source held its share of the key IDs waiting for the
 	// resolver (Config.KeyLookupsPerSource); their SPDUs are refused as
@@ -256,7 +269,7 @@ type Transport struct {
 	sent, sendErrors, received, dropped, ignored           atomic.Uint64
 	malformed, unsecured, unknownKey, authFailed, replayed atomic.Uint64
 	otherErrors, notAllowed, callbacksRecovered            atomic.Uint64
-	eventsDropped, callbacksAbandoned                      atomic.Uint64
+	eventsDropped, callbacksAbandoned, streamsRefused      atomic.Uint64
 
 	// verifyKeys is what the receive goroutine verifies with: a KeyRing
 	// itself, or keyCache over another provider; nil without keys.
@@ -363,9 +376,12 @@ func Open(cfg Config) (*Transport, error) {
 	case nil:
 	case *KeyRing:
 		t.verifyKeys = k // library code: used on the receive goroutine
+		t.guard.held = func(id uint32) bool { _, ok := k.LookupKey(id); return ok }
+		t.guard.forgetUnheld = true
 	default:
 		t.keyCache = newKeyCache(k, cfg.KeyRefresh, cfg.Now, keyLookupShare(cfg.KeyLookupsPerSource))
 		t.verifyKeys = t.keyCache
+		t.guard.held = t.keyCache.holds
 		t.resolver = &worker{done: make(chan struct{})}
 		t.refresher = &worker{done: make(chan struct{})}
 		t.startWorker(t.resolver, t.resolve)
@@ -505,6 +521,7 @@ func (t *Transport) Stats() Stats {
 		Unsecured: t.unsecured.Load(), UnknownKey: t.unknownKey.Load(), AuthFailed: t.authFailed.Load(),
 		Replayed: t.replayed.Load(), OtherErrors: t.otherErrors.Load(),
 		NotAllowed: t.notAllowed.Load(), CallbacksRecovered: t.callbacksRecovered.Load(),
+		StreamsRefused:    t.streamsRefused.Load(),
 		KeyLookupsDropped: t.keyLookupsDropped(), KeyLookupsOverShare: t.keyLookupsOverShare(),
 		EventsDropped:      t.eventsDropped.Load(),
 		CallbacksAbandoned: t.callbacksAbandoned.Load(),
@@ -761,12 +778,21 @@ func (t *Transport) handle(b []byte, from netip.AddrPort) {
 	}
 	s, key, err := verify(b, VerifyOptions{Keys: t.verifyKeys, AllowUnsecured: t.cfg.Insecure}, t.keyCache, from.Addr())
 	if err == nil && key != nil {
+		// The window follows the authenticated stream, not the source
+		// address, which the signature does not cover.
 		k := streamKey{si: s.SI, keyID: key.ID}
 		if !t.cfg.SingleSenderPerKey {
-			k.addr = from.Addr().Unmap()
+			k.stream = streamOf(s.Payloads)
 		}
-		if !t.guard.accept(k, s.Number, t.cfg.Now()) {
+		switch t.guard.accept(k, s.Number, t.cfg.Now()) {
+		case accepted:
+		case replayed:
 			err = fmt.Errorf("%w: SPDU number %d from %v", ErrReplay, s.Number, from)
+		case full:
+			err = fmt.Errorf("%w: SPDU number %d from %v starts a stream, and the replay windows of %d streams are kept under keys still held",
+				ErrLimitExceeded, s.Number, from, t.guard.max)
+		case keyGone:
+			err = fmt.Errorf("%w: %d, no longer held", ErrUnknownKey, key.ID)
 		}
 	}
 	if err != nil {
@@ -823,6 +849,8 @@ func (t *Transport) reject(from netip.AddrPort, err error) {
 		t.replayed.Add(1)
 	case errors.Is(err, ErrSenderNotAllowed):
 		t.notAllowed.Add(1)
+	case errors.Is(err, ErrLimitExceeded):
+		t.streamsRefused.Add(1)
 	default:
 		t.malformed.Add(1)
 	}

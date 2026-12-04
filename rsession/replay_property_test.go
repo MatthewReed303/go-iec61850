@@ -4,7 +4,6 @@ package rsession
 
 import (
 	"math/rand/v2"
-	"net/netip"
 	"testing"
 	"time"
 )
@@ -56,9 +55,9 @@ func TestReplayWindowMatchesModel(t *testing.T) {
 			r := rand.New(rand.NewPCG(seed, uint64(resetAfter)))
 			g := newReplayGuard(0, resetAfter)
 			keys := []streamKey{
-				{addr: netip.MustParseAddr("192.0.2.1"), si: SIGOOSE, keyID: 1},
-				{addr: netip.MustParseAddr("192.0.2.1"), si: SIGOOSE, keyID: 2},
-				{addr: netip.MustParseAddr("192.0.2.2"), si: SISV, keyID: 1},
+				{si: SIGOOSE, keyID: 1},
+				{si: SIGOOSE, keyID: 2},
+				{si: SISV, keyID: 1, stream: [32]byte{1}},
 			}
 			models := make([]replayModel, len(keys))
 			accepted := make([]map[uint32]int, len(keys))
@@ -90,7 +89,7 @@ func TestReplayWindowMatchesModel(t *testing.T) {
 				before := m.top
 				wasStarted := m.started
 				want := m.accept(n, now, resetAfter)
-				got := g.accept(keys[i], n, now)
+				got := g.fresh(keys[i], n, now)
 				if got != want {
 					t.Fatalf("resetAfter %v seed %d step %d stream %d: accept(%d) with top %d = %v, model %v",
 						resetAfter, seed, step, i, n, before, got, want)

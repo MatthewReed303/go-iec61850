@@ -9,9 +9,10 @@ import (
 
 // FuzzTransportHandle passes one datagram to Transport.handle from a
 // sequence of sender addresses, for each sender configuration, and
-// checks that the frames of a verified SPDU are delivered at most once
-// per sender address (no option), per listed sender address
-// (AllowedSenders), or once in all (SingleSenderPerKey). An SPDU that
+// checks that the frames of a verified SPDU are delivered at most once in
+// all, whatever the addresses: the replay window follows the
+// authenticated stream, not the source address. With AllowedSenders,
+// nothing is delivered unless a listed address sends it. An SPDU that
 // does not verify delivers nothing.
 func FuzzTransportHandle(f *testing.F) {
 	k := testKey(1, MACHMACSHA256_128)
@@ -48,8 +49,8 @@ func FuzzTransportHandle(f *testing.F) {
 		bound func(distinct, listed int) int // deliveries per payload
 	}
 	variants := []variant{
-		{"no option", open(Config{}), func(d, _ int) int { return d }},
-		{"AllowedSenders", open(Config{AllowedSenders: []netip.Prefix{allowed}}), func(_, l int) int { return l }},
+		{"no option", open(Config{}), func(d, _ int) int { return min(d, 1) }},
+		{"AllowedSenders", open(Config{AllowedSenders: []netip.Prefix{allowed}}), func(_, l int) int { return min(l, 1) }},
 		{"SingleSenderPerKey", open(Config{SingleSenderPerKey: true}), func(d, _ int) int { return min(d, 1) }},
 	}
 
@@ -62,7 +63,10 @@ func FuzzTransportHandle(f *testing.F) {
 			payloads = len(s.Payloads)
 		}
 		for _, v := range variants {
-			v.tr.guard = newReplayGuard(0, 0) // each input starts without replay state
+			v.tr.guard.mu.Lock() // each input starts without replay state
+			clear(v.tr.guard.windows)
+			clear(v.tr.guard.perKey)
+			v.tr.guard.mu.Unlock()
 			before := v.tr.received.Load()
 			distinct := map[netip.Addr]bool{}
 			listed := map[netip.Addr]bool{}
