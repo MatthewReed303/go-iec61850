@@ -1184,6 +1184,11 @@ func TestInstallSBONormalReadHandler_InvalidDoRef(t *testing.T) {
 		mms:      mms.NewServer(mms.ServerOptions{}),
 	}
 	reg := &controlRegistration{ctlModel: CtlModelSBONormal, selectTimeout: DefaultSelectTimeout}
-	// doRef without a dot — should not panic, returns early after logging.
-	s.installSBONormalReadHandler("LD1", "SPCSO1nodot", reg)
+	// doRef without a dot — should not panic, returns early with the line
+	// to log once controlMu is released.
+	logLine := s.installSBONormalReadHandler("LD1", "SPCSO1nodot", reg)
+	if logLine == nil {
+		t.Fatal("no log line for an invalid doRef")
+	}
+	logLine()
 }

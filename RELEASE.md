@@ -1,5 +1,57 @@
 # go-iec61850 Releases
 
+## v1.30.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.29.1
+
+Callback isolation (otfabric/engineering policy 1.8, CONC-R01 and CONC-R02). This minor release adds opt-in bounds for application code that runs on shared goroutines: an `OnDecodeError` queue for the GOOSE and SV subscribers, and `CloseContext` for GOOSE subscriptions, the GOOSE subscriber and `l2.Demux`. The client and the GOOSE and SV subscriptions now log and call `Metrics` after releasing their locks. The `Metrics` guard of the client keeps go-mms's `ReportDropObserver`. Panic values are logged without calling their methods, and a `runtime.Goexit` in `OnOverflow` or `OnDecodeError` is counted. No default changes.
+
+The defaults stay as they were, for compatibility on v1: the bounded configuration is opt-in (see [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md#concurrency)). By default the client's report callbacks still run on go-mms's reader, `OnDecodeError` still runs on the receiving goroutine, and `Close` still waits for a GOOSE `Handler` or an `l2` transport without a bound. The repository therefore stays on policy 1.7 (TESTING.md lists what is open by default).
+
+### Added
+
+- `goose.SubscriberConfig.DecodeErrorQueue`, `sv.SubscriberConfig.DecodeErrorQueue`: when positive, `OnDecodeError` is called on one goroutine of the subscriber through a queue of that length, in order, with a copy of the frame that the call owns. The receiving goroutine goes on while a call runs, and a call beyond the queue is dropped and counted in the new `Subscriber.DecodeErrorsDropped`. The goroutine runs only while calls are queued. Zero, the default, keeps the call on the receiving goroutine. A negative value is refused (`ErrInvalidConfig`).
+- `goose.Subscription.CloseContext`, `goose.Subscriber.CloseContext`: `Close` with the wait for the `Handler`'s goroutine bounded by a context. When the context ends, it returns the context's error and counts `SubscriptionCounters.CloseAbandoned`. The subscription is closed all the same, and the goroutine ends when the `Handler` returns.
+- `l2.Demux.CloseContext` and `DemuxStats.CloseAbandoned`: `Close` with the waits for the transport's `Close` and its `Recv` bounded by a context.
+
+### Fixed
+
+- **Logging and `Metrics` under locks.**
+  - The client's report subscription logged its dropped reports and segment anomalies with its lock held, and the client's control model logged its LastApplError and CommandTermination lines the same way. A `slog.Handler` that blocked, or that called the subscription, held or deadlocked report delivery. These lines are now logged after the lock is released.
+  - `Server.RegisterControl` logs after releasing the server's control lock.
+  - The GOOSE subscription called `Metrics.Event`, `Metrics.FrameDropped`, its `Logger` and its clock with its lock held, and the SV subscription called `Metrics.Event` the same way. A `Metrics` that called `Supervision`, `Stats` or `Counters` deadlocked the receive loop. These calls are now made after the lock is released, and the GOOSE path of a frame allocates nothing more for them.
+- **go-mms report drops reach `Metrics`.** The client wrapped `DialOptions.Metrics` (and `DialOptions.MMS.Metrics`) in a recover guard that hid go-mms's optional `ReportDropObserver`, so the drops of a full `DialOptions.MMS.ReportQueue` were never reported. The guard now keeps the interface.
+- **`runtime.Goexit` in `OnOverflow` and `OnDecodeError`.** These calls recovered panics only, so a `Goexit` was neither counted nor logged, and the `OnOverflow` documentation said that delivery goes on. A `Goexit` is now counted in `CallbacksRecovered` and logged. The documentation now says what it ends: go-mms's reader, which ends the association, or the delivery goroutine of the report queue; the receiving goroutine, or the queue's goroutine, for `OnDecodeError`.
+- **Panic values.** The value of a callback that panicked was formatted with its `String`, `Error` or `LogValue` method, which is application code, in the log line and in the error that reports it. Strings, numbers, booleans and errors of the Go runtime and of the standard `errors` and `fmt` packages are rendered as before. Any other value is rendered by its type (`panic value of type *app.T`). This applies to the server's callbacks, `OnOverflow`, and the GOOSE, SV and `rsession` callbacks.
+- **`examples/ied-server` shutdown.** Once its context was cancelled, the example could take the result of `ListenAndServe` (the cancellation) before `ctx.Done` and return it as an error instead of shutting down (`TestRun` failed about once in 300 runs with `context canceled`). Both now end as a shutdown.
+
+### Dependencies
+
+- go-mms v1.17.0 (was v1.16.0). With it, `Server.Shutdown` called from a request's callback (a `ControlHandler` callback on the request's goroutine, a `SettingGroupHandler` callback of a client's write) with the callback's context, or one derived from it, no longer waits for its own request until the context ends: it ends that request's association, which gets no response, and returns. With another context it waits as before. The `ControlHandler` and `SettingGroupHandler` documentation says so.
+
+### Documentation
+
+- ARCHITECTURE.md: a table of every application callback, its goroutine, what it may call, and what happens when it does not return.
+- KNOWN_LIMITATIONS.md: the application code that runs on shared goroutines by default, the opt-in options, and what `Server.Close` waits for.
+- TESTING.md: the C1–C12 rows and their tests.
+- `DialOptions.MMS`, `OnOverflow` and API.md: report callbacks and go-mms's report queue.
+- `ControlHandler` and `SettingGroupHandler`: what `Close` and `Shutdown` do when called from a callback.
+- OBSERVABILITY.md, API.md; docs/api.
+
+### Testing
+
+Regression tests for the rows of otfabric/engineering `standards/concurrency.md`. Each fails without the change it covers (shown by reverting it):
+
+- C1, C8: `TestReportQueue_BlockedOnOverflow` (with `ReportQueue` a request completes while `OnOverflow` is held; the `default` subtest pins the documented default). `TestGuardMetrics_KeepsReportDropObserver`.
+- C1, C5: `TestDecodeErrorQueue_BlockedCallback` (`goose`, `sv`). C10: `TestDecodeErrorQueue_Goexit` (`goose`, `sv`), `TestReportQueue_OnOverflowGoexitCounted`, `TestCallbackPanicValue_NotFormatted`; `internal/callq`, `internal/panicval`.
+- C2, C3: `TestReportLogging_NotUnderSubscriptionLock`, `TestControlReportLogging_NotUnderCtlMu`, `TestRegisterControl_LogsNotUnderControlMu`, `TestSubscription_ObservationsNotUnderLock` (`goose`), `TestSubscription_EventMetricsNotUnderLock` (`sv`).
+- C4, C11: `TestSubscription_CloseContext` (`goose`), `TestDemux_CloseContext` (`l2`). C4: `TestShutdown_FromRequestCallback`, `TestShutdown_FromSettingGroupCallback` (`Shutdown` from a request's callback, see Dependencies).
+- C1, C3: `TestPublisher_ApplicationCodeNotUnderLock` (`sv`): the SV publisher calls no application code with its lock held, the lock `Update` takes when the server's MSVCB updates the sample.
+- `TestWait_ShutdownWhenServeReturnsFirst` (`examples/ied-server`): 1000 rounds with both the cancellation and the result of `ListenAndServe` ready; with the old order it fails in the first rounds.
+
+---
+
 ## v1.29.1
 
 **Date:** 2026-12-04

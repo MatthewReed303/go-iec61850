@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/otfabric/go-mms"
+
+	"github.com/otfabric/go-iec61850/internal/panicval"
 )
 
 // --- Report field masks and trigger options ---
@@ -1335,6 +1337,11 @@ type ReportSubscription struct {
 	segMaxBytes int           // budget of all partial reports; 0 = DefaultMaxSegmentBytes
 	segTimeout  time.Duration // reassembly time limit; 0 = DefaultSegmentTimeout
 
+	// pendingLogs holds the Warn lines taken while mu is held;
+	// unlockAndLog writes them once mu is released, so the application's
+	// slog.Handler never runs under mu. Protected by mu.
+	pendingLogs []logLine
+
 	// Counters of Stats.
 	reportsDropped     atomic.Uint64
 	partialDropped     atomic.Uint64
@@ -1538,16 +1545,25 @@ type SubscribeReportOptions struct {
 
 	// OnOverflow is called when a report is dropped due to overflow
 	// (only used with [OverflowCallback]). Called from the dispatch
-	// goroutine — must not block: that goroutine reads the association,
-	// so no report is delivered and no confirmed request of the client
-	// completes until the callback returns, and a request the callback
-	// issues on the client waits for its own context to end.
+	// goroutine — must not block: without [DialOptions].MMS.ReportQueue
+	// that goroutine reads the association, so no report is delivered
+	// and no confirmed request of the client completes until the
+	// callback returns, and a request the callback issues on the client
+	// waits for its own context to end. With MMS.ReportQueue it is
+	// go-mms's delivery goroutine, and a callback that blocks holds only
+	// the reports queued behind it.
 	//
 	// The callback runs without the subscription's lock held. It may
 	// call [ReportSubscription.Close] on its subscription: the
 	// subscription is closed locally at once (see Close for a
-	// subscription with lifecycle options). A callback that ends
-	// abnormally is recovered and logged, and delivery goes on.
+	// subscription with lifecycle options). A callback that panics is
+	// recovered, logged and counted in
+	// [ReportSubscriptionStats.CallbacksRecovered], and delivery goes on.
+	// A callback that calls runtime.Goexit is logged and counted too, but
+	// it ends the goroutine it runs on: the go-mms reader, which ends the
+	// association, or, with [mms.DialOptions.ReportQueue], the delivery
+	// goroutine of the queue, which go-mms restarts after losing the
+	// report in hand.
 	OnOverflow func(*ReportIndication)
 
 	// MatchMode selects how the RptID is matched. Default is exact.
@@ -1905,26 +1921,34 @@ func (s *ReportSubscription) deliver(ri *ReportIndication, logger interface{ War
 
 	switch s.overflow {
 	case OverflowDropNewest:
+		dropped := false
 		select {
 		case s.ch <- ri:
 		default:
 			s.reportsDropped.Add(1)
-			logger.Warn("iec61850: report dropped (queue full)", "rptID", ri.RptID)
+			dropped = true
 		}
 		s.mu.Unlock()
+		if dropped {
+			logger.Warn("iec61850: report dropped (queue full)", "rptID", ri.RptID)
+		}
 
 	case OverflowDropOldest:
+		evicted := 0
 		for {
 			select {
 			case s.ch <- ri:
 				s.mu.Unlock()
+				for range evicted {
+					logger.Warn("iec61850: report dropped (oldest evicted)", "rptID", ri.RptID)
+				}
 				return
 			default:
 			}
 			select {
 			case <-s.ch:
 				s.reportsDropped.Add(1)
-				logger.Warn("iec61850: report dropped (oldest evicted)", "rptID", ri.RptID)
+				evicted++
 			default:
 			}
 		}
@@ -1963,17 +1987,48 @@ func (s *ReportSubscription) deliver(ri *ReportIndication, logger interface{ War
 }
 
 // callOnOverflow calls the OnOverflow callback. A call that does not
-// return normally is recovered, logged with its stack at error level and
-// counted; delivery goes on.
+// return normally is logged at error level and counted: a panic is
+// recovered (logged with its stack) and delivery goes on; a call of
+// runtime.Goexit cannot be stopped and ends the goroutine that delivers
+// the reports (see [SubscribeReportOptions.OnOverflow]).
 func (s *ReportSubscription) callOnOverflow(onOverflow func(*ReportIndication), ri *ReportIndication) {
+	normal := false
 	defer func() {
 		if r := recover(); r != nil {
 			s.callbacksRecovered.Add(1)
-			s.client.logger.Error("iec61850: OnOverflow callback panicked", "panic", r, "rptID", ri.RptID,
+			s.client.logger.Error("iec61850: OnOverflow callback panicked", "panic", panicval.String(r), "rptID", ri.RptID,
 				"stack", string(debug.Stack()))
+			return
+		}
+		if !normal {
+			s.callbacksRecovered.Add(1)
+			s.client.logger.Error("iec61850: OnOverflow callback called runtime.Goexit", "rptID", ri.RptID)
 		}
 	}()
 	onOverflow(ri)
+	normal = true
+}
+
+// logLine is a Warn line taken under a lock and written after it.
+type logLine struct {
+	msg  string
+	args []any
+}
+
+// warnLocked records a Warn line for unlockAndLog. Must be called with
+// s.mu held; the arguments are plain values.
+func (s *ReportSubscription) warnLocked(msg string, args ...any) {
+	s.pendingLogs = append(s.pendingLogs, logLine{msg: msg, args: args})
+}
+
+// unlockAndLog releases s.mu, then writes the lines recorded under it.
+func (s *ReportSubscription) unlockAndLog() {
+	lines := s.pendingLogs
+	s.pendingLogs = nil
+	s.mu.Unlock()
+	for _, l := range lines {
+		s.client.logger.Warn(l.msg, l.args...)
+	}
 }
 
 // --- Segmented report reassembly ---
@@ -1992,7 +2047,7 @@ func (s *ReportSubscription) callOnOverflow(onOverflow func(*ReportIndication), 
 // mismatches and buffer resets are logged as warnings.
 func (s *ReportSubscription) handleSegment(ri *ReportIndication) *ReportIndication {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockAndLog()
 	if s.closed {
 		return nil
 	}
@@ -2000,7 +2055,7 @@ func (s *ReportSubscription) handleSegment(ri *ReportIndication) *ReportIndicati
 	p := s.partials[ri.RptID]
 	if ri.SubSeqNum == 0 {
 		if p != nil {
-			s.client.logger.Warn("iec61850: segment buffer reset (new sequence started)",
+			s.warnLocked("iec61850: segment buffer reset (new sequence started)",
 				"rptID", ri.RptID, "prevSeq", p.seqNum, "newSeq", ri.SeqNum,
 				"buffered", len(p.segs))
 			s.dropPartialLocked(ri.RptID)
@@ -2013,7 +2068,7 @@ func (s *ReportSubscription) handleSegment(ri *ReportIndication) *ReportIndicati
 		if p != nil {
 			expected = p.seqNum
 		}
-		s.client.logger.Warn("iec61850: segment sequence mismatch (resetting buffer)",
+		s.warnLocked("iec61850: segment sequence mismatch (resetting buffer)",
 			"rptID", ri.RptID, "expected", expected, "got", ri.SeqNum,
 			"active", p != nil, "buffered", s.bufferedLocked(ri.RptID))
 		if p != nil {
@@ -2028,7 +2083,7 @@ func (s *ReportSubscription) handleSegment(ri *ReportIndication) *ReportIndicati
 	// the partial report is dropped.
 	n := len(p.segs)
 	if n > math.MaxUint16 {
-		s.client.logger.Warn("iec61850: segmented report exceeds 65536 segments (dropped)",
+		s.warnLocked("iec61850: segmented report exceeds 65536 segments (dropped)",
 			"rptID", ri.RptID, "seqNum", ri.SeqNum)
 		s.dropPartialLocked(ri.RptID)
 		return nil
@@ -2036,14 +2091,14 @@ func (s *ReportSubscription) handleSegment(ri *ReportIndication) *ReportIndicati
 	maxBytes, _ := s.segmentLimits()
 	size := segmentSize(ri)
 	if size > maxBytes-s.segBytes {
-		s.client.logger.Warn("iec61850: segmented report exceeds MaxSegmentBytes (dropped)",
+		s.warnLocked("iec61850: segmented report exceeds MaxSegmentBytes (dropped)",
 			"rptID", ri.RptID, "seqNum", ri.SeqNum, "segments", n+1, "maxBytes", maxBytes)
 		s.dropPartialLocked(ri.RptID)
 		return nil
 	}
 	expectedSubSeq := uint32(n)
 	if ri.SubSeqNum != expectedSubSeq {
-		s.client.logger.Warn("iec61850: non-contiguous SubSeqNum",
+		s.warnLocked("iec61850: non-contiguous SubSeqNum",
 			"rptID", ri.RptID, "expected", expectedSubSeq, "got", ri.SubSeqNum)
 	}
 
@@ -2096,7 +2151,7 @@ func (s *ReportSubscription) startSegmentsLocked(ri *ReportIndication) *ReportIn
 	maxBytes, timeout := s.segmentLimits()
 	size := segmentSize(ri)
 	if size > maxBytes-s.segBytes {
-		s.client.logger.Warn("iec61850: segmented report exceeds MaxSegmentBytes (dropped)",
+		s.warnLocked("iec61850: segmented report exceeds MaxSegmentBytes (dropped)",
 			"rptID", ri.RptID, "seqNum", ri.SeqNum, "segments", 1, "maxBytes", maxBytes)
 		s.partialDropped.Add(1)
 		return nil
@@ -2130,7 +2185,7 @@ func (s *ReportSubscription) dropOldestPartialLocked() {
 			oldest, oldestGen = id, p.gen
 		}
 	}
-	s.client.logger.Warn("iec61850: too many partial segmented reports (oldest dropped)",
+	s.warnLocked("iec61850: too many partial segmented reports (oldest dropped)",
 		"rptID", oldest, "max", maxPartialReports)
 	s.dropPartialLocked(oldest)
 }
@@ -2139,13 +2194,13 @@ func (s *ReportSubscription) dropOldestPartialLocked() {
 // gen when it is still incomplete at its time limit.
 func (s *ReportSubscription) expireSegments(rptID string, gen uint64) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlockAndLog()
 	p := s.partials[rptID]
 	if p == nil || p.gen != gen {
 		return
 	}
 	_, timeout := s.segmentLimits()
-	s.client.logger.Warn("iec61850: segmented report incomplete after SegmentTimeout (dropped)",
+	s.warnLocked("iec61850: segmented report incomplete after SegmentTimeout (dropped)",
 		"rptID", rptID, "seqNum", p.seqNum, "segments", len(p.segs), "timeout", timeout)
 	s.dropPartialLocked(rptID)
 }
@@ -2274,7 +2329,7 @@ func (s *ReportSubscription) assembleSegments(segs []*ReportIndication) *ReportI
 			seg.DatSet != first.DatSet ||
 			seg.ConfRev != first.ConfRev ||
 			seg.OptFlds != first.OptFlds {
-			s.client.logger.Warn("iec61850: segment metadata mismatch, report dropped",
+			s.warnLocked("iec61850: segment metadata mismatch, report dropped",
 				"rptID", first.RptID,
 				"segment", i,
 				"mismatchRptID", seg.RptID != first.RptID,
@@ -2314,7 +2369,7 @@ func (s *ReportSubscription) assembleSegments(segs []*ReportIndication) *ReportI
 
 	for _, seg := range segs {
 		if len(seg.Inclusion) != width {
-			s.client.logger.Warn("iec61850: segment inclusion width mismatch, report dropped",
+			s.warnLocked("iec61850: segment inclusion width mismatch, report dropped",
 				"rptID", first.RptID, "expected", width, "got", len(seg.Inclusion))
 			return nil
 		}
@@ -2326,17 +2381,17 @@ func (s *ReportSubscription) assembleSegments(segs []*ReportIndication) *ReportI
 		}
 
 		if len(seg.Values) != segIncCount {
-			s.client.logger.Warn("iec61850: segment cardinality mismatch (values vs inclusion), report dropped",
+			s.warnLocked("iec61850: segment cardinality mismatch (values vs inclusion), report dropped",
 				"rptID", first.RptID, "expected", segIncCount, "gotValues", len(seg.Values))
 			return nil
 		}
 		if hasDataRefs && len(seg.DataReferences) != segIncCount {
-			s.client.logger.Warn("iec61850: segment cardinality mismatch (data refs vs inclusion), report dropped",
+			s.warnLocked("iec61850: segment cardinality mismatch (data refs vs inclusion), report dropped",
 				"rptID", first.RptID, "expected", segIncCount, "gotRefs", len(seg.DataReferences))
 			return nil
 		}
 		if hasReasonCodes && len(seg.ReasonCodes) != segIncCount {
-			s.client.logger.Warn("iec61850: segment cardinality mismatch (reason codes vs inclusion), report dropped",
+			s.warnLocked("iec61850: segment cardinality mismatch (reason codes vs inclusion), report dropped",
 				"rptID", first.RptID, "expected", segIncCount, "gotReasons", len(seg.ReasonCodes))
 			return nil
 		}
@@ -2347,7 +2402,7 @@ func (s *ReportSubscription) assembleSegments(segs []*ReportIndication) *ReportI
 				continue
 			}
 			if members[i] != nil {
-				s.client.logger.Warn("iec61850: member reported in two segments, report dropped",
+				s.warnLocked("iec61850: member reported in two segments, report dropped",
 					"rptID", first.RptID, "member", i)
 				return nil
 			}

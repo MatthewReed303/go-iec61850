@@ -174,12 +174,30 @@ service's error, or the frame is dropped; the connection, the
 subscription and the process go on. A `slog.Handler` given as `Logger`
 is called as it is. The report engine writes its records after it has
 released its locks (since v1.29.0), so a handler that blocks holds up
-only the goroutine that logs.
+only the goroutine that logs. The `value` is rendered without calling methods of
+the application's types: a string, a number, a boolean or an error of
+the Go runtime or of the standard `errors` and `fmt` packages as itself,
+any other value by its type (`panic value of type *app.T`).
+
+The client's report subscription logs its drops and segment anomalies,
+and the client's control model its LastApplError and CommandTermination
+lines, after releasing their locks; `RegisterControl` logs after
+releasing the server's control lock. A GOOSE or SV subscription calls
+its `Metrics` and `Logger` after releasing its lock, so a `slog.Handler`
+or `Metrics` may call the subscription's getters.
 
 A call that ends its goroutine with `runtime.Goexit` is logged and
-counted the same way (since v1.25.0). On an association's goroutine it
+counted the same way (since v1.25.0; `OnOverflow` and `OnDecodeError`
+since v1.29.0: `iec61850: OnOverflow callback called runtime.Goexit`,
+`goose: OnDecodeError callback called runtime.Goexit`,
+`sv: OnDecodeError callback called runtime.Goexit`). On an association's goroutine it
 ends that association (go-mms closes it); the controls it held are
-released and `OnDisconnect` is called. On the library's own goroutines
+released and `OnDisconnect` is called. An `OnOverflow` on go-mms's
+report queue (`DialOptions.MMS.ReportQueue`) loses the report in hand
+and go-mms delivers the next one; an `OnDecodeError` with
+`DecodeErrorQueue` ends the queue's goroutine and the next call runs on
+a new one; without the queue it ends the goroutine that received the
+frame, which is `Run`'s (`Run` then does not return). On the library's own goroutines
 the work is started again where it can be: the report engine's sender,
 integrity and buffer stage loops, the log integrity loop, the GOOSE and SV subscriber
 event goroutines, the layer-2 demultiplexer's ports are closed (their

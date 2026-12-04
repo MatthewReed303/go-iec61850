@@ -18,6 +18,7 @@ import (
 	"github.com/otfabric/go-mms"
 
 	"github.com/otfabric/go-iec61850/internal/goid"
+	"github.com/otfabric/go-iec61850/internal/panicval"
 	"github.com/otfabric/go-iec61850/internal/servermodel"
 )
 
@@ -48,7 +49,7 @@ func callControlHandler(g *callbackGuard, fn func(context.Context, ControlReques
 			err = &ControlError{
 				Ref:       req.Ref,
 				Operation: req.Operation,
-				Wrapped:   fmt.Errorf("%w: %v", errHandlerPanic, r),
+				Wrapped:   fmt.Errorf("%w: %s", errHandlerPanic, panicval.String(r)),
 			}
 			return
 		}
@@ -80,6 +81,21 @@ func callControlHandler(g *callbackGuard, fn func(context.Context, ControlReques
 // Callbacks are not called with the control's lock held; a control is in
 // one state at a time (IEC 61850-7-2 Table 47), so OnOperate and
 // OnExecute of one control never overlap.
+//
+// Close and Shutdown from a callback. OnSelect, OnOperate, OnCancel and
+// the checks of a direct operate run on the goroutine that serves the
+// client's request: [Server.Close] called there does not wait for it.
+// [Server.Shutdown] called there with the callback's context, or one
+// derived from it, does not wait for that request: it ends the request's
+// association (the request gets no response) and returns once the other
+// requests have ended or its context has. Called with another context, it
+// waits for the requests in flight, this one included, until that context
+// ends, and returns the context's error. OnExecute, a time-activated
+// operate and its checks run on a background task of the server:
+// [Server.Close] and [Server.Shutdown] called there do not wait for the
+// task they are called on. A goroutine that such a task waits for is not
+// that task: a Close it calls waits for the task for at most 5 seconds,
+// and a Shutdown within its context, as for any other task.
 type ControlHandler struct {
 	// SelectTimeout overrides the select timeout for this control
 	// object: the selection is released this long after a successful
@@ -298,6 +314,14 @@ func (s *Server) RegisterControl(ldName, doRef string, ctlModel CtlModel, handle
 		return fmt.Errorf("iec61850: register control %s/%s: %w: status-only model", ldName, doRef, ErrNotControllable)
 	}
 
+	// The log lines are written once controlMu is released: the
+	// application's slog.Handler never runs under it.
+	var logs []func()
+	defer func() {
+		for _, l := range logs {
+			l()
+		}
+	}()
 	s.controlMu.Lock()
 	defer s.controlMu.Unlock()
 
@@ -327,8 +351,10 @@ func (s *Server) RegisterControl(ldName, doRef string, ctlModel CtlModel, handle
 
 	if v := s.cfValue(reg, "ctlModel"); v != nil {
 		if m, ok := v.Int64(); ok && CtlModel(m) != ctlModel {
-			s.logger.Warn("iec61850: registered ctlModel differs from the model's CF ctlModel; serving the registered one",
-				"ld", ldName, "do", doRef, "model", CtlModel(m), "registered", ctlModel)
+			logs = append(logs, func() {
+				s.logger.Warn("iec61850: registered ctlModel differs from the model's CF ctlModel; serving the registered one",
+					"ld", ldName, "do", doRef, "model", CtlModel(m), "registered", ctlModel)
+			})
 			s.store.Set(s.cfKey(reg, "ctlModel"), mms.NewInteger(int64(ctlModel)))
 		}
 	}
@@ -337,11 +363,15 @@ func (s *Server) RegisterControl(ldName, doRef string, ctlModel CtlModel, handle
 	// so that a client Read to SBO[CO] processes the select and returns
 	// the control reference string.
 	if ctlModel == CtlModelSBONormal {
-		s.installSBONormalReadHandler(ldName, doRef, reg)
+		if l := s.installSBONormalReadHandler(ldName, doRef, reg); l != nil {
+			logs = append(logs, l)
+		}
 	}
 
-	s.logger.Debug("iec61850: control registered",
-		"ld", ldName, "do", doRef, "ctlModel", ctlModel)
+	logs = append(logs, func() {
+		s.logger.Debug("iec61850: control registered",
+			"ld", ldName, "do", doRef, "ctlModel", ctlModel)
+	})
 
 	return nil
 }
@@ -1620,14 +1650,16 @@ func decodeControlRequest(ref, operation string, val *mms.Value) (ControlRequest
 // return it (IEC 61850-8-1 Table 84 writes <CO_CtrlObjectRef>$SBO; the
 // peers, which clients compare with, win). Before v1.17.0 it was the
 // ACSI form LD/LN.DO.
-func (s *Server) installSBONormalReadHandler(ldName, doRef string, reg *controlRegistration) {
+//
+// It is called with controlMu held: it returns the line to log once
+// controlMu is released, or nil.
+func (s *Server) installSBONormalReadHandler(ldName, doRef string, reg *controlRegistration) (logLine func()) {
 	if s.mms == nil {
-		return // unit-test stub servers have no underlying MMS server
+		return nil // unit-test stub servers have no underlying MMS server
 	}
 	before, after, ok := strings.Cut(doRef, ".")
 	if !ok {
-		s.logger.Warn("iec61850: installSBOReadHandler: invalid doRef", "doRef", doRef)
-		return
+		return func() { s.logger.Warn("iec61850: installSBOReadHandler: invalid doRef", "doRef", doRef) }
 	}
 	lnName := before
 	doPath := strings.ReplaceAll(after, ".", "$")
@@ -1642,9 +1674,12 @@ func (s *Server) installSBONormalReadHandler(ldName, doRef string, reg *controlR
 	}
 
 	if err := s.mms.SetVariableRead(ldName, sboItemID, s.cb.read(ldName, sboItemID, readFn)); err != nil {
-		s.logger.Warn("iec61850: installSBOReadHandler: variable not found",
-			"domain", ldName, "itemID", sboItemID, "err", err)
+		return func() {
+			s.logger.Warn("iec61850: installSBOReadHandler: variable not found",
+				"domain", ldName, "itemID", sboItemID, "err", err)
+		}
 	}
+	return nil
 }
 
 // controlSetValue is SetValue for the control model's own writes; it

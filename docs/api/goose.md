@@ -1101,6 +1101,9 @@ type Subscriber struct {
 	// recovered counts OnDecodeError and Metrics calls that did not
 	// return normally.
 
+	// decodeErrs queues the OnDecodeError calls with
+	// SubscriberConfig.DecodeErrorQueue; nil without.
+
 }
 ```
 
@@ -1129,6 +1132,22 @@ func (s *Subscriber) Close() error
 ```
 
 Close closes all subscriptions. The transport is not closed; Run returns when the transport is closed or its context is cancelled. Close may be called from a Handler: see [Subscription.Close](#func-subscription-close).
+
+#### func (Subscriber) CloseContext
+
+```go
+func (s *Subscriber) CloseContext(ctx context.Context) error
+```
+
+CloseContext is [Subscriber.Close](#func-subscriber-close) with a bound on the waits for the Handlers: it closes every subscription as [Subscription.CloseContext](#func-subscription-closecontext) does, waiting for the Handlers' goroutines only until ctx is done, and then returns ctx's error.
+
+#### func (Subscriber) DecodeErrorsDropped
+
+```go
+func (s *Subscriber) DecodeErrorsDropped() uint64
+```
+
+DecodeErrorsDropped returns the number of OnDecodeError calls dropped because the queue of [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue) was full; zero without a queue.
 
 #### func (Subscriber) HandleFrame
 
@@ -1184,6 +1203,25 @@ type SubscriberConfig struct {
 	// subscriber goes on.
 	OnDecodeError func(raw []byte, err error)
 
+	// DecodeErrorQueue, when positive, makes the subscriber call
+	// OnDecodeError on a goroutine of its own instead of the goroutine
+	// that received the frame (Run's): the calls are queued, at most
+	// DecodeErrorQueue of them, and made one at a time in the order of
+	// the frames; one that arrives while the queue is full is dropped and
+	// counted in [Subscriber.DecodeErrorsDropped]. raw is then a copy
+	// that the call owns. The goroutine is started for a queued call and
+	// ends when the queue is empty; Close does not wait for it, so a call
+	// may run after Close returned. A call that calls runtime.Goexit is
+	// counted in [Subscriber.CallbacksRecovered] and the next call runs
+	// on a new goroutine.
+	//
+	// Zero, the default, calls OnDecodeError on the receiving goroutine,
+	// which receives no frame until the call returns: a callback that
+	// blocks stops the reception of every subscription, and one that
+	// calls runtime.Goexit ends that goroutine (Run does not return).
+	// Negative values are invalid.
+	DecodeErrorQueue int
+
 	// Now returns the current time; nil uses [time.Now].
 	Now func() time.Time
 }
@@ -1204,6 +1242,11 @@ type Subscription struct {
 	// handlerID identifies the goroutine that calls the Handler, so that
 	// a Close called from the Handler does not wait for itself.
 
+	// handlerDone is closed when the Handler's goroutine has ended after
+	// the event channel was closed; nil without a Handler.
+
+	// closeAbandoned counts CloseContext calls that stopped waiting.
+
 }
 ```
 
@@ -1218,6 +1261,16 @@ func (sub *Subscription) Close() error
 Close removes the subscription, stops its timers and closes the event channel. With a Handler it returns after the events still queued have been handed to the Handler and the Handler's goroutine has ended.
 
 Close may be called from the Handler. It then returns without waiting for its own goroutine: the events still queued are handed to the Handler after the current call returns, and the goroutine ends then. A Close from another goroutine waits for that. Close is safe to call more than once and from multiple goroutines.
+
+Close waits for the Handler without a bound: a Handler that does not return keeps Close from returning. [Subscription.CloseContext](#func-subscription-closecontext) bounds the wait.
+
+#### func (Subscription) CloseContext
+
+```go
+func (sub *Subscription) CloseContext(ctx context.Context) error
+```
+
+CloseContext is [Subscription.Close](#func-subscription-close) with a bound on the wait for the Handler: it waits for the Handler's goroutine only until ctx is done. It then returns ctx's error and counts the call in SubscriptionCounters.CloseAbandoned; the subscription is closed all the same (no event is queued any more), and the Handler's goroutine hands the events still queued to the Handler and ends once the Handler returns. Called from the Handler, CloseContext returns at once, as Close does. Without a Handler there is nothing to wait for.
 
 #### func (Subscription) Counters
 
@@ -1319,6 +1372,10 @@ type SubscriptionCounters struct {
 	// return normally. Each is logged at error level with its stack;
 	// the Handler goes on receiving the following events.
 	CallbacksRecovered uint64
+
+	// CloseAbandoned counts the [Subscription.CloseContext] calls that
+	// returned at their context while the Handler's goroutine still ran.
+	CloseAbandoned uint64
 }
 ```
 

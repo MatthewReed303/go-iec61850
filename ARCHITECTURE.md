@@ -141,6 +141,31 @@ Publishers and subscribers are driven by `Run(ctx)` in the caller's goroutine
 per-port queues are bounded by frame count (`DefaultDemuxQueue`, 4096),
 not by octets.
 
+## Application callbacks
+
+Every callback of the library, the goroutine it runs on, what it may call,
+and what `Close` and `Shutdown` do about it (otfabric/engineering
+`standards/concurrency.md`, requirement 9). Every one runs under a
+recover: a call that does not return normally is logged and counted
+(OBSERVABILITY.md). The tests are in TESTING.md, "Callback isolation".
+
+| Callback | Goroutine | May call | When it does not return |
+|---|---|---|---|
+| `SubscribeReportOptions.OnOverflow`; the consumer wait of `OverflowBlock` | go-mms's reader; with `DialOptions.MMS.ReportQueue` go-mms's delivery goroutine | the subscription (also `Close`) and the client | on the reader: every request of the client waits for its context; with the queue: the reports behind it, dropped by the queue's policy. `Client.Close` is bounded by its context |
+| Client `Logger`, `Metrics` | the calling goroutine, the report dispatch, go-mms's reader | anything; no lock of go-iec61850 is held | as above for the reader |
+| `ControlHandler` `OnSelect`, `OnOperate`, `OnCancel`, checks of a direct operate | the request's goroutine | the server's methods; `Close` (does not wait for it); `Shutdown` (with the callback's context it does not wait for its own request, which gets no response) | holds its association only; `Shutdown` with another context waits for it within that context |
+| `ControlHandler` `OnExecute`, time-activated operate and its checks | a background task of the server | the server's methods, `Close` and `Shutdown` (they do not wait for the task they are called on) | `Close` waits 5 s, `Shutdown` its context; the task is then abandoned, counted, its result discarded |
+| `SettingGroupHandler` | the request's goroutine or the caller of `ChangeActiveSettingGroup` | the engine and the server; writes of the same LD are refused while it runs | `Close` does not wait; the late write changes nothing |
+| `Authorizer`, `SecurityEvents`, `OnConnect`, `OnDisconnect`, variable handlers, `FileProvider`, `JournalProvider` | the request's or connection's goroutine (go-mms) | see their documentation (SECURITY.md, API.md) | holds its association; `Shutdown` waits within its context |
+| `ReportBuffer`, server `Logger`, `Metrics`, `Clock` | see their documentation | see their documentation | see their documentation |
+| GOOSE `SubscriptionConfig.Handler` | one goroutine per subscription, through its bounded event queue | the subscription and subscriber, `Close` included | events beyond the queue are dropped, counted; `Close` waits for it, `CloseContext` within its context |
+| GOOSE and SV `OnDecodeError` | the receiving goroutine (`Run`'s); with `DecodeErrorQueue` one goroutine of the subscriber | the subscriber | without the queue: reception stops; with it: calls beyond the queue are dropped, counted. `Close` does not wait |
+| GOOSE and SV subscriber `Metrics`, `Logger`, `Now` | the receiving goroutine, the timers; never under the subscription's lock | the subscription's getters | reception or supervision of the subscription waits |
+| SV publisher `Transport`, `Metrics`, `Logger`, `Now`, `Clock`, `Source` | the publisher's goroutine (`Run`); never under the publisher's lock | the publisher (`UpdateSample`, `State`) | sending stops; `Update` from the server's MSVCB still completes |
+| SV `OnASDU` | the receiving goroutine | the subscription, `Close` included | reception stops (by contract; the sample queue is the alternative) |
+| `rsession` `OnReject`, `KeyProvider`, `Logger` | the transport's observer and resolver goroutines | the transport, `Close` included | `Close` does not wait; counted in `Stats.CallbacksAbandoned` |
+| `l2.Transport` given to `NewDemux` | the demultiplexer's receive goroutine | — | `Close` waits; `CloseContext` within its context |
+
 ## Platform backends
 
 | Platform | `l2` transport | File |

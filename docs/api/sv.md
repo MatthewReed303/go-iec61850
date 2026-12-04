@@ -1508,6 +1508,9 @@ type Subscriber struct {
 	// recovered counts OnDecodeError and Metrics calls that did not
 	// return normally.
 
+	// decodeErrs queues the OnDecodeError calls with
+	// SubscriberConfig.DecodeErrorQueue; nil without.
+
 	// Receive-goroutine state.
 
 }
@@ -1546,6 +1549,14 @@ func (s *Subscriber) Close() error
 ```
 
 Close stops Run and closes every subscription. It does not close the transport. Run returns nil, also when it is waiting for a frame on a transport that delivers none: Close ends the context Run gives to the transport's Recv. Close does not wait for Run to return. Close is safe to call more than once and from multiple goroutines.
+
+#### func (Subscriber) DecodeErrorsDropped
+
+```go
+func (s *Subscriber) DecodeErrorsDropped() uint64
+```
+
+DecodeErrorsDropped returns the number of OnDecodeError calls dropped because the queue of [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue) was full; zero without a queue.
 
 #### func (Subscriber) HandleFrame
 
@@ -1604,6 +1615,25 @@ type SubscriberConfig struct {
 	// stack and counted in [Subscriber.CallbacksRecovered], and the
 	// subscriber goes on.
 	OnDecodeError func(raw []byte, err error)
+
+	// DecodeErrorQueue, when positive, makes the subscriber call
+	// OnDecodeError on a goroutine of its own instead of the goroutine
+	// that received the frame (Run's): the calls are queued, at most
+	// DecodeErrorQueue of them, and made one at a time in the order of
+	// the frames; one that arrives while the queue is full is dropped and
+	// counted in [Subscriber.DecodeErrorsDropped]. raw is then a copy
+	// that the call owns. The goroutine is started for a queued call and
+	// ends when the queue is empty; Close does not wait for it, so a call
+	// may run after Close returned. A call that calls runtime.Goexit is
+	// counted in [Subscriber.CallbacksRecovered] and the next call runs
+	// on a new goroutine.
+	//
+	// Zero, the default, calls OnDecodeError on the receiving goroutine,
+	// which receives no frame until the call returns: a callback that
+	// blocks stops the reception of every subscription, and one that
+	// calls runtime.Goexit ends that goroutine (Run does not return).
+	// Negative values are invalid.
+	DecodeErrorQueue int
 
 	// Now is the clock (default time.Now).
 	Now func() time.Time

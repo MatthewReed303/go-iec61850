@@ -8,6 +8,8 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+
+	"github.com/otfabric/go-iec61850/internal/panicval"
 )
 
 // Metrics receives counters from publishers and subscribers. All
@@ -122,7 +124,7 @@ func (g *guardedMetrics) done(hook string) {
 		if g.recovered != nil {
 			g.recovered.Add(1)
 		}
-		g.logger().Error("sv: Metrics callback recovered", "hook", hook, "value", r, "stack", string(debug.Stack()))
+		g.logger().Error("sv: Metrics callback recovered", "hook", hook, "value", panicval.String(r), "stack", string(debug.Stack()))
 	}
 }
 

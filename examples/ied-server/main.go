@@ -141,23 +141,39 @@ func run(ctx context.Context, cfg config, out io.Writer) error {
 
 	tick := time.NewTicker(cfg.Interval)
 	defer tick.Stop()
+	return wait(ctx, serveErr, tick.C, out, func(n int) {
+		phv := 230 + 2*math.Sin(float64(n)/5)
+		srv.SetValue(ctx, keyPhV, mms.NewFloat(phv))
+		srv.SetValue(ctx, keyIA, mms.NewInteger(int64(sv.AmpsCount(100*math.Sin(float64(n))))))
+		if n%5 == 0 {
+			srv.SetValue(ctx, keyInd1, mms.NewBoolean(n%10 == 0))
+		}
+	})
+}
+
+// wait calls update on every tick until ListenAndServe has returned. It
+// returns nil when ListenAndServe ended because ctx was cancelled, also
+// when its result is received before ctx.Done (both are ready together
+// once ctx is cancelled), and the error of ListenAndServe otherwise.
+func wait(ctx context.Context, serveErr <-chan error, tick <-chan time.Time, out io.Writer, update func(n int)) error {
 	for n := 1; ; n++ {
 		select {
 		case <-ctx.Done():
-			if err := <-serveErr; err != nil && !errors.Is(err, context.Canceled) {
-				return err
-			}
-			fmt.Fprintln(out, "shut down")
-			return nil
+			return served(ctx, <-serveErr, out)
 		case err := <-serveErr:
-			return err
-		case <-tick.C:
-			phv := 230 + 2*math.Sin(float64(n)/5)
-			srv.SetValue(ctx, keyPhV, mms.NewFloat(phv))
-			srv.SetValue(ctx, keyIA, mms.NewInteger(int64(sv.AmpsCount(100*math.Sin(float64(n))))))
-			if n%5 == 0 {
-				srv.SetValue(ctx, keyInd1, mms.NewBoolean(n%10 == 0))
-			}
+			return served(ctx, err, out)
+		case <-tick:
+			update(n)
 		}
 	}
+}
+
+// served reports how ListenAndServe ended: a shutdown when ctx was
+// cancelled and it returned nil or the cancellation.
+func served(ctx context.Context, err error, out io.Writer) error {
+	if ctx.Err() != nil && (err == nil || errors.Is(err, context.Canceled)) {
+		fmt.Fprintln(out, "shut down")
+		return nil
+	}
+	return err
 }
