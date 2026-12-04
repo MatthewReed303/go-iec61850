@@ -131,7 +131,7 @@ func TestServer_CancelPendingActivation(t *testing.T) {
 				synctest.Wait()
 				// The goroutine that waited for operTm has ended.
 				idle := make(chan struct{})
-				go func() { srv.bg.wg.Wait(); close(idle) }()
+				go func() { srv.bg.waitIdle(); close(idle) }()
 				synctest.Wait()
 				select {
 				case <-idle:

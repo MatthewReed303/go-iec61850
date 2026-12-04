@@ -87,7 +87,7 @@ func TestSpec_7_2_Table47_AssociationLossWhileWaitingForOperTm(t *testing.T) {
 			// runs in the background of this server now.
 			idle := make(chan struct{})
 			go func() {
-				srv.bg.wg.Wait()
+				srv.bg.waitIdle()
 				close(idle)
 			}()
 			select {

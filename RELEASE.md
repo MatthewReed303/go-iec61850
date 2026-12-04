@@ -1,5 +1,32 @@
 # go-iec61850 Releases
 
+## v1.25.3
+
+**Date:** 2026-12-04
+**Previous release:** v1.25.2
+
+Policy 1.8 P0 fix IEC-2 (otfabric/engineering `audit/reviews/policy-1.8/go-iec61850.md`): `Server.Close` and `Server.Shutdown` no longer wait without bound for the background tasks of controls, nor for the task they are called on. No exported identifier changes. Still on go-mms v1.14.0.
+
+This release closes IEC-2 with its transitional fix: the goroutine-identity check that `Shutdown` already uses for connection goroutines is reused, scoped to the background tasks. The target design of the review (a `Close` that accounts each `OnExecute` as an operation without goroutine identity, and a context-taking `Close`, which is new API for a minor) stays open, as do IEC-1 and IEC-3 to IEC-11. A `Shutdown` can still wait without bound for an application `ReportBuffer` under the report engine's locks (IEC-3). The repository stays on policy 1.7.
+
+### Fixed
+
+- **`Server.Close` called from `OnExecute` never returned (IEC-2).** `Close` cancelled the background tasks of controls (`OnExecute`, a time-activated operate with its checks and `OnOperate`, the travel of a normal-security operate) and waited for all of them, including the one it was called on. It now skips the task it is called on, which returns after its caller. `Shutdown` from these callbacks returns the same way.
+- **`Server.Shutdown` overran its context while an `OnExecute` ignored cancellation (IEC-2).** After its bounded waits, `Shutdown` called `Close`, whose wait for the background tasks had no bound. `Shutdown` now waits for them within its context and returns the context's error, as its documentation says, with the task still tracked and counted as abandoned. `Close` waits for them for at most 5 seconds and logs `iec61850: close stopped waiting for background control tasks` (Warn, fields `error`, `abandoned`) when it gives up. An abandoned task's late result is discarded: its CommandTermination send ends with the server's life, as before.
+
+### Documentation
+
+- ARCHITECTURE.md: what `Close` and `Shutdown` wait for and abandon. The `Close` and `Shutdown` documentation. TESTING.md: L10 and L15 rows.
+
+### Testing
+
+Policy 1.8 regression tests (otfabric/engineering `standards/concurrency.md` rows), deterministic with `testing/synctest`, no sleeps:
+
+- C4: `TestClose_FromOnExecute`, `TestShutdown_FromOnExecute`, `TestClose_FromTimeActivatedCallbacks` (`OnOperate` and `CheckSynchro` of a time-activated operate).
+- C11, C6: `TestShutdown_OnExecuteIgnoresContext` (returns at its context; the task stays tracked and counted until it returns, then nothing runs in the background), `TestClose_OnExecuteIgnoresContext` (returns after its 5 s budget), `TestBackgroundTasks_StopBound`, `TestBackgroundTasks_StopCountsRunningTasks` (only the tasks still running are counted as abandoned).
+
+---
+
 ## v1.25.2
 
 **Date:** 2026-11-30

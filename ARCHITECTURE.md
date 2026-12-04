@@ -75,13 +75,19 @@ same for CommandTermination.
 
 Lifecycle:
 
-- `Close` stops the report, GOOSE and SV engines. It does not close
-  listeners or connections.
+- `Close` cancels the background tasks of controls (`OnExecute`, a
+  time-activated operate and its checks, the travel of a normal-security
+  operate) and waits for them for at most 5 s, not for the task it is
+  called on; a task still running then is abandoned and counted. It stops
+  the report, GOOSE and SV engines. It does not close listeners or
+  connections.
 - `Shutdown(ctx)` closes the listeners, lets in-flight requests finish,
   concludes every association, waits for the connection goroutines of
-  `ListenAndServe` (their `OnDisconnect` included) and then calls `Close`. If
-  `ctx` ends first the remaining connections are aborted and `Shutdown`
-  returns the context's error. `ListenAndServe` then returns
+  `ListenAndServe` (their `OnDisconnect` included) and then closes as
+  `Close` does, waiting for the background tasks of controls within `ctx`
+  instead of 5 s. If `ctx` ends first the remaining connections are aborted,
+  the background tasks still running are abandoned and counted, and
+  `Shutdown` returns the context's error. `ListenAndServe` then returns
   `mms.ErrServerClosed`.
 - `ListenAndServe` returns after the connection goroutines it started have
   returned. When its context ends or an accept error is not temporary, it
