@@ -134,7 +134,12 @@ support.
   Alert on these counters: the state the application code held at that
   moment is as the code left it. A call that ends its goroutine with
   `runtime.Goexit` is counted too; on an association's goroutine it ends
-  that association, and a control it held is released.
+  that association, and a control it held is released. The GOOSE and SV
+  publishers and server engines call the
+  `Transport` (and through an `rsession.Transport` its `KeyProvider`), the
+  `Metrics` and the `Logger` with none of their locks held: a slow call
+  does not hold up `Server.SetValue` of another data attribute, another
+  association's writes and controls, or another control block.
 - **Application code that is slow** — the report engine calls no
   application code while it holds its locks (since v1.29.0): an
   application `ReportBuffer` is staged and called on the engine's

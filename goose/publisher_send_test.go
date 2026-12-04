@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: MIT
+
+package goose
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/otfabric/go-mms"
+)
+
+// holdGate holds the calls that pass it while it is armed, until it is
+// released.
+type holdGate struct {
+	armed   atomic.Bool
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newHoldGate() *holdGate {
+	return &holdGate{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *holdGate) pass() {
+	if !g.armed.Load() {
+		return
+	}
+	g.once.Do(func() { close(g.entered) })
+	<-g.release
+}
+
+// open disarms the gate and lets the held calls go on. It is idempotent.
+func (g *holdGate) open() {
+	if g.armed.CompareAndSwap(true, false) {
+		close(g.release)
+	}
+}
+
+// waitEntered waits until a call is held.
+func (g *holdGate) waitEntered(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no call reached the gate")
+	}
+}
+
+type heldTransport struct {
+	recordTransport
+	g *holdGate
+}
+
+func (h *heldTransport) Send(b []byte) error {
+	h.g.pass()
+	return h.recordTransport.Send(b)
+}
+
+type heldMetrics struct {
+	NopMetrics
+	g *holdGate
+}
+
+func (m heldMetrics) FrameSent(string, bool) { m.g.pass() }
+
+// heldHandler holds the records with message msg.
+type heldHandler struct {
+	g   *holdGate
+	msg string
+}
+
+func (h heldHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h heldHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == h.msg {
+		h.g.pass()
+	}
+	return nil
+}
+func (h heldHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h heldHandler) WithGroup(string) slog.Handler      { return h }
+
+// returnsWithin runs fn and reports whether it returned within two
+// seconds.
+func returnsWithin(fn func()) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(2 * time.Second):
+		return false
+	}
+}
+
+// While the Transport, the Metrics or the Logger of a frame does not
+// return, State, Config and the state changes of other goroutines do not
+// wait for it, and the frames still go out one at a time in state order.
+func TestPublisherHookOutsideLock(t *testing.T) {
+	for _, hook := range []string{"transport", "metrics", "logger"} {
+		t.Run(hook, func(t *testing.T) {
+			g := newHoldGate()
+			tr := &heldTransport{recordTransport: recordTransport{Transport: NewHub().NewPort(MAC{})}, g: g}
+			cfg := pubConfig()
+			switch hook {
+			case "metrics":
+				cfg.Metrics = heldMetrics{g: g}
+			case "logger":
+				cfg.Logger = slog.New(heldHandler{g: g, msg: "goose: sent"})
+			}
+			if hook != "transport" {
+				tr.g = newHoldGate() // never armed
+			}
+			p, err := NewPublisher(tr, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = p.Close() }()
+			defer g.open()
+
+			g.armed.Store(true)
+			first := make(chan error, 1)
+			go func() { first <- p.Publish([]*mms.Value{mms.NewBoolean(true), mms.NewInteger(2)}) }()
+			g.waitEntered(t)
+
+			if !returnsWithin(func() { _ = p.State() }) {
+				t.Fatal("State waits for the held " + hook)
+			}
+			if !returnsWithin(func() { _ = p.Config() }) {
+				t.Fatal("Config waits for the held " + hook)
+			}
+			// A second state is built at once and sent after the first.
+			second := make(chan error, 1)
+			go func() { second <- p.Publish([]*mms.Value{mms.NewBoolean(false), mms.NewInteger(3)}) }()
+			deadline := time.Now().Add(2 * time.Second)
+			for p.State().StNum != 2 {
+				if time.Now().After(deadline) {
+					t.Fatal("the second state waits for the held " + hook)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			select {
+			case err := <-second:
+				t.Fatalf("the second Publish returned (%v) before the first frame was sent", err)
+			default:
+			}
+
+			g.open()
+			for _, c := range []chan error{first, second} {
+				if err := <-c; err != nil {
+					t.Fatal(err)
+				}
+			}
+			frames := tr.sent()
+			if len(frames) != 2 {
+				t.Fatalf("%d frames sent, want 2", len(frames))
+			}
+			for i, raw := range frames {
+				f, err := Decode(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if f.PDU.StNum != uint32(i+1) || f.PDU.SqNum != 0 {
+					t.Errorf("frame %d: stNum %d sqNum %d", i, f.PDU.StNum, f.PDU.SqNum)
+				}
+			}
+			if st := p.State(); st.Sent != 2 {
+				t.Errorf("Sent = %d, want 2", st.Sent)
+			}
+		})
+	}
+}
+
+// SetEnabled(false) returns after the frames built before it have been
+// sent, so no frame follows it, and does not hold the publisher's lock
+// while it waits.
+func TestPublisherDisableWaitsForBuiltFrames(t *testing.T) {
+	g := newHoldGate()
+	tr := &heldTransport{recordTransport: recordTransport{Transport: NewHub().NewPort(MAC{})}, g: g}
+	p, err := NewPublisher(tr, pubConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	defer g.open()
+
+	g.armed.Store(true)
+	published := make(chan error, 1)
+	go func() { published <- p.Publish([]*mms.Value{mms.NewBoolean(true), mms.NewInteger(2)}) }()
+	g.waitEntered(t)
+
+	disabled := make(chan error, 1)
+	go func() { disabled <- p.SetEnabled(false) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var st PublisherState
+		if !returnsWithin(func() { st = p.State() }) {
+			t.Fatal("SetEnabled(false) waits for the held transport under the lock")
+		}
+		if !st.Enabled {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("SetEnabled(false) did not disable")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-disabled:
+		t.Fatalf("SetEnabled(false) returned (%v) before the frame built earlier was sent", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	g.open()
+	if err := <-published; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-disabled; err != nil {
+		t.Fatal(err)
+	}
+	n := len(tr.sent())
+	if err := p.Publish([]*mms.Value{mms.NewBoolean(false), mms.NewInteger(3)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(tr.sent()); got != n {
+		t.Fatalf("%d frames sent while disabled", got-n)
+	}
+}
+
+// Concurrent Publish calls and the retransmissions of Run reach the
+// transport in the order of their (stNum, sqNum).
+func TestPublisherFrameOrderConcurrent(t *testing.T) {
+	tr := &recordTransport{Transport: NewHub().NewPort(MAC{})}
+	cfg := pubConfig()
+	cfg.MinTime, cfg.MaxTime = time.Millisecond, 2*time.Millisecond
+	p, err := NewPublisher(tr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	run := make(chan error, 1)
+	go func() { run <- p.Run(ctx) }()
+
+	const workers, each = 8, 50
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			for i := range each {
+				if err := p.Publish([]*mms.Value{mms.NewBoolean(i%2 == 0), mms.NewInteger(int64(w*each + i))}); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	time.Sleep(5 * time.Millisecond) // a few retransmissions of the last state
+	cancel()
+	if err := <-run; err != nil {
+		t.Fatal(err)
+	}
+	_ = p.Close()
+
+	var prevSt, prevSq uint32
+	states := 0
+	for i, raw := range tr.sent() {
+		f, err := Decode(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, sq := f.PDU.StNum, f.PDU.SqNum
+		switch {
+		case i == 0:
+		case st == prevSt && sq == prevSq+1:
+		case st == prevSt+1 && sq == 0:
+		default:
+			t.Fatalf("frame %d: (stNum %d, sqNum %d) after (%d, %d)", i, st, sq, prevSt, prevSq)
+		}
+		if sq == 0 {
+			states++
+		}
+		prevSt, prevSq = st, sq
+	}
+	// Every Publish, and the initial state of Run when Run came first.
+	if want := int(p.State().StNum); states != want || states < workers*each {
+		t.Fatalf("%d states sent, want %d (at least %d)", states, want, workers*each)
+	}
+}
+
+// A Transport that ends the goroutine passes the frame's turn on: the
+// next frame is sent.
+func TestPublisherTransportGoexitPassesTurn(t *testing.T) {
+	tr := &goexitOnceTransport{recordTransport: recordTransport{Transport: NewHub().NewPort(MAC{})}}
+	p, err := NewPublisher(tr, pubConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = p.Publish([]*mms.Value{mms.NewBoolean(true), mms.NewInteger(2)})
+	}()
+	<-done
+	if !returnsWithin(func() {
+		if err := p.Publish([]*mms.Value{mms.NewBoolean(false), mms.NewInteger(3)}); err != nil {
+			t.Error(err)
+		}
+	}) {
+		t.Fatal("the frame after a Transport that ended the goroutine is not sent")
+	}
+	if n := len(tr.sent()); n != 1 {
+		t.Fatalf("%d frames sent, want 1", n)
+	}
+}
+
+type goexitOnceTransport struct {
+	recordTransport
+	exited atomic.Bool
+}
+
+func (g *goexitOnceTransport) Send(b []byte) error {
+	if g.exited.CompareAndSwap(false, true) {
+		runtime.Goexit()
+	}
+	return g.recordTransport.Send(b)
+}
+
+// A state whose frame exceeds MaxPayload is not sent: Publish returns
+// ErrLimitExceeded and the next state is sent as usual.
+func TestPublisherOversizedStateNotSent(t *testing.T) {
+	tr := &recordTransport{Transport: NewHub().NewPort(MAC{})}
+	cfg := pubConfig()
+	cfg.Values = []*mms.Value{mms.NewVisibleString("")}
+	p, err := NewPublisher(tr, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	big := make([]byte, MaxPayload)
+	for i := range big {
+		big[i] = 'x'
+	}
+	if err := p.Publish([]*mms.Value{mms.NewVisibleString(string(big))}); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("Publish = %v, want ErrLimitExceeded", err)
+	}
+	if err := p.Publish([]*mms.Value{mms.NewVisibleString("ok")}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(tr.sent()); n != 1 {
+		t.Fatalf("%d frames sent, want 1", n)
+	}
+}
+
+// Before its first state a publisher schedules no retransmission.
+func TestPublisherNoRetransmissionBeforeFirstState(t *testing.T) {
+	cfg := pubConfig()
+	cfg.Values = nil
+	p, err := NewPublisher(&recordTransport{Transport: NewHub().NewPort(MAC{})}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	if next := p.retransmit(time.Now()); !next.IsZero() {
+		t.Fatalf("next retransmission at %v", next)
+	}
+}

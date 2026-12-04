@@ -84,6 +84,11 @@ type SVOptions struct {
 // and SvEna TRUE is refused while SmpRate and SmpMod select more than
 // [SVOptions.MaxSamplesPerSecond].
 // Unicast SV (USVCB) is not supported.
+//
+// The Logger is called without any lock of the engine or of an MSVCB
+// held, and the publishers call the Transport, the Metrics and the Logger
+// without one: a slow transport or hook does not delay [Server.SetValue],
+// an MMS write or another association.
 type SVEngine struct {
 	s    *Server
 	opts SVOptions
@@ -282,8 +287,23 @@ func (rt *svcbRuntime) values() []*mms.Value {
 	return out
 }
 
-// setEnabled implements SvEna.
+// setEnabled implements SvEna. It logs the change after mu is released.
 func (rt *svcbRuntime) setEnabled(on bool) error {
+	svID, leaves, changed, err := rt.enable(on)
+	switch {
+	case !changed:
+	case on:
+		rt.e.log.Info("iec61850: SvCB enabled", "svcbRef", rt.prefix, "svID", svID, "leaves", leaves)
+	default:
+		rt.e.log.Info("iec61850: SvCB disabled", "svcbRef", rt.prefix)
+	}
+	return err
+}
+
+// enable sets SvEna under mu. It returns whether a publisher was started
+// or SvEna set to false, and the svID and dataset leaves of a started
+// publisher.
+func (rt *svcbRuntime) enable(on bool) (svID string, leaves int, changed bool, err error) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if !on {
@@ -296,17 +316,16 @@ func (rt *svcbRuntime) setEnabled(on bool) error {
 			rt.pub = nil
 		}
 		rt.e.s.store.Set(rt.key("SvEna"), mms.NewBoolean(false))
-		rt.e.log.Info("iec61850: SvCB disabled", "svcbRef", rt.prefix)
-		return nil
+		return "", 0, true, nil
 	}
 	if rt.pub != nil {
-		return nil
+		return "", 0, false, nil
 	}
 	if rt.members == nil {
-		return &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
+		return "", 0, false, &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
 	}
 	if err := rt.e.ctx.Err(); err != nil {
-		return err
+		return "", 0, false, err
 	}
 	opts, _ := servermodel.SvOptFldsFromValue(rt.get("OptFlds"))
 	smpMod, _ := rt.get("SmpMod").Int64()
@@ -315,10 +334,10 @@ func (rt *svcbRuntime) setEnabled(on bool) error {
 	// SmpMod ENUMERATED. handleWrite keeps client writes in range; this
 	// also covers values set directly in the store.
 	if confRev > math.MaxUint32 || smpRate > math.MaxUint16 || noASDU > math.MaxUint16 || smpMod < 0 || smpMod > math.MaxUint16 {
-		return fmt.Errorf("%w: %s: ConfRev %d / SmpRate %d / SmpMod %d / noASDU %d out of range", ErrSV, rt.prefix, confRev, smpRate, smpMod, noASDU)
+		return "", 0, false, fmt.Errorf("%w: %s: ConfRev %d / SmpRate %d / SmpMod %d / noASDU %d out of range", ErrSV, rt.prefix, confRev, smpRate, smpMod, noASDU)
 	}
 	if !rt.rateAllowed(smpRate, smpMod) {
-		return fmt.Errorf("%w: %s: SmpRate %d / SmpMod %d exceeds %v samples/s: %w", ErrSV, rt.prefix, smpRate, smpMod, rt.maxRate(),
+		return "", 0, false, fmt.Errorf("%w: %s: SmpRate %d / SmpMod %d exceeds %v samples/s: %w", ErrSV, rt.prefix, smpRate, smpMod, rt.maxRate(),
 			&mms.DataAccessError{Code: mms.DataAccessErrorObjectValueInvalid})
 	}
 	cfg := sv.PublisherConfig{
@@ -347,12 +366,12 @@ func (rt *svcbRuntime) setEnabled(on bool) error {
 	}
 	sample, err := rt.layout.Encode(nil, rt.values())
 	if err != nil {
-		return fmt.Errorf("%w: %s: %w", ErrSV, rt.prefix, err)
+		return "", 0, false, fmt.Errorf("%w: %s: %w", ErrSV, rt.prefix, err)
 	}
 	cfg.Sample = sample
 	pub, err := sv.NewPublisher(rt.e.opts.Transport, cfg)
 	if err != nil {
-		return err
+		return "", 0, false, err
 	}
 	ctx, cancel := context.WithCancel(rt.e.ctx)
 	rt.pub, rt.stop = pub, cancel
@@ -372,8 +391,7 @@ func (rt *svcbRuntime) setEnabled(on bool) error {
 		}
 		returned = true
 	})
-	rt.e.log.Info("iec61850: SvCB enabled", "svcbRef", rt.prefix, "svID", cfg.SvID, "leaves", len(rt.layout))
-	return nil
+	return cfg.SvID, len(rt.layout), true, nil
 }
 
 // maxRate returns the highest sample rate, in samples per second, a
@@ -407,14 +425,21 @@ func (e *SVEngine) notify(storeKey string) {
 		return
 	}
 	for _, rt := range e.sorted() {
-		rt.mu.Lock()
-		if rt.pub != nil && rt.keys[storeKey] {
-			if err := rt.pub.Update(rt.values()); err != nil {
-				e.log.Warn("iec61850: SV sample update failed", "svcbRef", rt.prefix, "error", err)
-			}
+		if err := rt.update(storeKey); err != nil {
+			e.log.Warn("iec61850: SV sample update failed", "svcbRef", rt.prefix, "error", err)
 		}
-		rt.mu.Unlock()
 	}
+}
+
+// update refreshes the sample under mu when the MSVCB publishes and its
+// dataset contains storeKey.
+func (rt *svcbRuntime) update(storeKey string) error {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.pub == nil || !rt.keys[storeKey] {
+		return nil
+	}
+	return rt.pub.Update(rt.values())
 }
 
 // handleWrite processes an MMS client write to an MSVCB attribute.
@@ -431,20 +456,32 @@ func (e *SVEngine) handleWrite(storeKey string, val *mms.Value) (bool, error) {
 		return false, nil
 	}
 	field := storeKey[i+1:]
-	invalid := &mms.DataAccessError{Code: mms.DataAccessErrorObjectValueInvalid}
 	if field == "SvEna" {
 		on, _ := val.Bool()
 		return true, rt.setEnabled(on)
 	}
+	handled, unusable, err := rt.writeConfig(field, storeKey, val)
+	if unusable != nil {
+		e.log.Warn("iec61850: SvCB DatSet unusable", "svcbRef", rt.prefix, "error", unusable)
+	}
+	return handled, err
+}
+
+// writeConfig writes an MSVCB attribute other than SvEna under mu.
+// unusable is why a written DatSet cannot be published, logged by the
+// caller after mu is released.
+func (rt *svcbRuntime) writeConfig(field, storeKey string, val *mms.Value) (handled bool, unusable, err error) {
+	e := rt.e
+	invalid := &mms.DataAccessError{Code: mms.DataAccessErrorObjectValueInvalid}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if rt.pub != nil {
-		return true, &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
+		return true, nil, &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
 	}
 	switch field {
 	case "MsvID":
 		if s, _ := val.VisibleString(); s == "" {
-			return true, invalid
+			return true, nil, invalid
 		}
 	case "SmpRate":
 		// INT16U (IEC 61850-7-2 MSVCB SmpRate).
@@ -452,36 +489,33 @@ func (e *SVEngine) handleWrite(storeKey string, val *mms.Value) (bool, error) {
 		// (setEnabled): a client reconfiguring both writes them one at
 		// a time, in either order.
 		if r, _ := val.Uint64(); r == 0 || r > math.MaxUint16 {
-			return true, invalid
+			return true, nil, invalid
 		}
 	case "SmpMod":
 		if m, _ := val.Int64(); m < 0 || m > 2 {
-			return true, invalid
+			return true, nil, invalid
 		}
 	case "OptFlds":
 	case "DatSet":
 		ds, _ := val.VisibleString()
 		def, ln := e.s.model.FindDataSet(rt.ldName, ds)
 		if def == nil {
-			return true, invalid
+			return true, nil, invalid
 		}
 		// The MSVCB and the ASDU datSet carry the IEC reference of the
 		// dataset (9-2 Table 9), also when written by its bare name.
 		qds := servermodel.QualifiedDatSet(rt.ldName, ln.Name, def.Name)
 		if qds == rt.str("DatSet") {
-			return true, nil
+			return true, nil, nil
 		}
 		if rt.uint("ConfRev") >= math.MaxUint32 {
-			return true, invalid
+			return true, nil, invalid
 		}
 		e.s.store.Set(storeKey, mms.NewVisibleString(qds))
 		e.s.store.Set(rt.key("ConfRev"), mms.NewUnsigned(rt.uint("ConfRev")+1))
-		if err := rt.resolveLocked(); err != nil {
-			e.log.Warn("iec61850: SvCB DatSet unusable", "svcbRef", rt.prefix, "error", err)
-		}
-		return true, nil
+		return true, rt.resolveLocked(), nil
 	default:
-		return false, nil
+		return false, nil, nil
 	}
 	// 7-2 19.2.1.6: any change of the value of MsvID, DatSet, SmpMod,
 	// SmpRate or OptFlds is counted in ConfRev.
@@ -489,10 +523,10 @@ func (e *SVEngine) handleWrite(storeKey string, val *mms.Value) (bool, error) {
 		// ConfRev is INT32U: a change that would pass it is refused, so
 		// the MSVCB stays enablable.
 		if rt.uint("ConfRev") >= math.MaxUint32 {
-			return true, invalid
+			return true, nil, invalid
 		}
 		e.s.store.Set(rt.key("ConfRev"), mms.NewUnsigned(rt.uint("ConfRev")+1))
 	}
 	e.s.store.Set(storeKey, val)
-	return true, nil
+	return true, nil, nil
 }

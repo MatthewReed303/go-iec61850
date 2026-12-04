@@ -67,6 +67,12 @@ type GOOSEOptions struct {
 // or not multicast, whose ConfRev is 0 (7-2 18.2.1.3) or whose dataset
 // cannot be resolved has NdsCom TRUE and cannot be enabled. A GoCB with
 // FixedOffs TRUE publishes the fixed-length encoding of 8-1 Annex A.3.
+//
+// The Transport, the Metrics and the Logger are called without any lock
+// of the engine or of a GoCB held: a slow transport or hook delays only
+// the frames of the GoCB it is sending for, and the [Server.SetValue] or
+// MMS write that published them, never another GoCB, another data
+// attribute or another association.
 type GOOSEEngine struct {
 	s       *Server
 	t       goose.Transport
@@ -88,6 +94,10 @@ type gocbRuntime struct {
 	lnName string
 	def    servermodel.GoCBDef
 	prefix string // store key prefix "LD/LLN0$GO$name"
+
+	// pubMu orders the states notify publishes: it is held from reading
+	// the dataset values until their frame has been sent, without mu.
+	pubMu sync.Mutex
 
 	mu      sync.Mutex
 	members []*servermodel.MemberNode
@@ -130,10 +140,10 @@ func (s *Server) EnableGOOSE(opts GOOSEOptions) (*GOOSEEngine, error) {
 	for _, rt := range e.sorted() {
 		rt.mu.Lock()
 		err := rt.resolveLocked()
+		rt.mu.Unlock()
 		if err != nil {
 			logger.Warn("iec61850: GoCB needs commissioning", "gocbRef", rt.ref(), "error", err)
 		}
-		rt.mu.Unlock()
 		if err == nil && !opts.StartDisabled {
 			if err := rt.setEnabled(true); err != nil {
 				// One unusable GoCB does not stop the others: it needs
@@ -282,12 +292,26 @@ func (rt *gocbRuntime) readValues() []*mms.Value {
 	return vals
 }
 
-// setEnabled implements GoEna.
+// setEnabled implements GoEna. It logs the change after mu is released.
 func (rt *gocbRuntime) setEnabled(on bool) error {
+	members, changed, err := rt.enable(on)
+	switch {
+	case !changed:
+	case on:
+		rt.e.logger.Info("iec61850: GoCB enabled", "gocbRef", rt.ref(), "members", members)
+	default:
+		rt.e.logger.Info("iec61850: GoCB disabled", "gocbRef", rt.ref())
+	}
+	return err
+}
+
+// enable sets GoEna under mu. It returns whether GoEna changed and the
+// number of dataset members of an enabled GoCB.
+func (rt *gocbRuntime) enable(on bool) (members int, changed bool, err error) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if on == rt.boolean("GoEna") && (rt.pub != nil) == on {
-		return nil
+		return 0, false, nil
 	}
 	if !on {
 		if rt.stop != nil {
@@ -299,14 +323,13 @@ func (rt *gocbRuntime) setEnabled(on bool) error {
 			rt.pub = nil
 		}
 		rt.e.s.store.Set(rt.key("GoEna"), mms.NewBoolean(false))
-		rt.e.logger.Info("iec61850: GoCB disabled", "gocbRef", rt.ref())
-		return nil
+		return 0, true, nil
 	}
 	if rt.boolean("NdsCom") || rt.members == nil {
-		return &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
+		return 0, false, &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
 	}
 	if err := rt.e.ctx.Err(); err != nil {
-		return err
+		return 0, false, err
 	}
 	cfg := goose.PublisherConfig{
 		Dst:     goose.MAC(rt.def.DstAddr),
@@ -337,7 +360,7 @@ func (rt *gocbRuntime) setEnabled(on bool) error {
 		// reachable by incrementing from 2^32-1 on a DatSet change)
 		// cannot be published without wrapping.
 		if cr > math.MaxUint32 {
-			return &mms.DataAccessError{Code: mms.DataAccessErrorObjectValueInvalid}
+			return 0, false, &mms.DataAccessError{Code: mms.DataAccessErrorObjectValueInvalid}
 		}
 		cfg.ConfRev = uint32(cr)
 	}
@@ -346,7 +369,7 @@ func (rt *gocbRuntime) setEnabled(on bool) error {
 	}
 	pub, err := goose.NewPublisher(rt.e.t, cfg)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	ctx, cancel := context.WithCancel(rt.e.ctx)
 	rt.pub, rt.stop, rt.last = pub, cancel, cfg.Values
@@ -364,8 +387,7 @@ func (rt *gocbRuntime) setEnabled(on bool) error {
 		_ = pub.Run(ctx)
 		returned = true
 	})
-	rt.e.logger.Info("iec61850: GoCB enabled", "gocbRef", rt.ref(), "members", len(rt.members))
-	return nil
+	return len(rt.members), true, nil
 }
 
 // notify publishes a new state for every GoCB whose dataset contains
@@ -381,28 +403,60 @@ func (e *GOOSEEngine) notify(storeKey string) {
 	}
 	e.mu.RUnlock()
 	for _, rt := range rts {
-		rt.mu.Lock()
-		if rt.pub == nil || !rt.keys[storeKey] {
-			rt.mu.Unlock()
-			continue
+		if rt.tracks(storeKey) {
+			rt.publishChange(storeKey)
 		}
+	}
+}
+
+// tracks reports whether the GoCB publishes and its dataset contains
+// storeKey.
+func (rt *gocbRuntime) tracks(storeKey string) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.pub != nil && rt.keys[storeKey]
+}
+
+// publishChange publishes a new state when the member values differ
+// from the last published ones. pubMu keeps the states in the order the
+// values were read; mu is held only to read and record them, so the
+// Transport, Metrics and Logger run with no GoCB lock held.
+func (rt *gocbRuntime) publishChange(storeKey string) {
+	rt.pubMu.Lock()
+	defer rt.pubMu.Unlock()
+	pub, vals := rt.changedValues(storeKey)
+	if pub == nil {
+		return
+	}
+	if err := pub.Publish(vals); err != nil {
+		// ErrClosed: GoEna was set to false meanwhile.
+		if !errors.Is(err, goose.ErrClosed) {
+			rt.e.logger.Warn("iec61850: GOOSE publish failed", "gocbRef", rt.ref(), "error", err)
+		}
+		return
+	}
+	rt.mu.Lock()
+	if rt.pub == pub {
+		rt.last = vals
+	}
+	rt.mu.Unlock()
+}
+
+// changedValues returns the publisher and the member values when the
+// GoCB still publishes, its dataset contains storeKey and the values
+// differ from the last published ones; otherwise a nil publisher.
+func (rt *gocbRuntime) changedValues(storeKey string) (*goose.Publisher, []*mms.Value) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.pub != nil && rt.keys[storeKey] {
 		vals := rt.readValues()
-		changed := false
 		for i := range vals {
 			if !vals[i].Equal(rt.last[i]) {
-				changed = true
-				break
+				return rt.pub, vals
 			}
 		}
-		if changed {
-			if err := rt.pub.Publish(vals); err != nil {
-				e.logger.Warn("iec61850: GOOSE publish failed", "gocbRef", rt.ref(), "error", err)
-			} else {
-				rt.last = vals
-			}
-		}
-		rt.mu.Unlock()
 	}
+	return nil, nil
 }
 
 // handleWrite processes an MMS client write to a GoCB attribute.
@@ -424,38 +478,46 @@ func (e *GOOSEEngine) handleWrite(storeKey string, val *mms.Value) (bool, error)
 		on, _ := val.Bool()
 		return true, rt.setEnabled(on)
 	case "GoID", "DatSet":
-		rt.mu.Lock()
-		defer rt.mu.Unlock()
-		if rt.boolean("GoEna") {
-			return true, &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
+		unusable, err := rt.writeConfig(field, storeKey, val)
+		if unusable != nil {
+			e.logger.Warn("iec61850: GoCB DatSet unusable", "gocbRef", rt.ref(), "error", unusable)
 		}
-		if field == "GoID" {
-			e.s.store.Set(storeKey, val)
-			return true, nil
-		}
-		ds, _ := val.VisibleString()
-		def, ln := e.s.model.FindDataSet(rt.ldName, ds)
-		if def == nil {
-			return true, &mms.DataAccessError{Code: mms.DataAccessErrorObjectValueInvalid}
-		}
-		// 7-2 18.2.1.6: ConfRev is incremented also when DatSet is set
-		// to the same value. ConfRev is INT32U: once it would pass
-		// 4294967295 the write is refused, so the GoCB stays enablable.
-		cr, _ := rt.get("ConfRev").Uint64()
-		if cr >= math.MaxUint32 {
-			return true, &mms.DataAccessError{Code: mms.DataAccessErrorObjectValueInvalid}
-		}
-		// The GoCB and the PDU carry the ObjectReference of the dataset
-		// (8-1 Table 73, 18.1.2.5.2), also when written by its bare
-		// name.
-		e.s.store.Set(storeKey, mms.NewVisibleString(servermodel.QualifiedDatSet(rt.ldName, ln.Name, def.Name)))
-		e.s.store.Set(rt.key("ConfRev"), mms.NewUnsigned(cr+1))
-		if err := rt.resolveLocked(); err != nil {
-			e.logger.Warn("iec61850: GoCB DatSet unusable", "gocbRef", rt.ref(), "error", err)
-		}
-		return true, nil
+		return true, err
 	}
 	return false, nil
+}
+
+// writeConfig writes GoID or DatSet under mu. unusable is why a written
+// DatSet cannot be published, logged by the caller after mu is released.
+func (rt *gocbRuntime) writeConfig(field, storeKey string, val *mms.Value) (unusable, err error) {
+	e := rt.e
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.boolean("GoEna") {
+		return nil, &mms.DataAccessError{Code: mms.DataAccessErrorTemporarilyUnavailable}
+	}
+	if field == "GoID" {
+		e.s.store.Set(storeKey, val)
+		return nil, nil
+	}
+	ds, _ := val.VisibleString()
+	def, ln := e.s.model.FindDataSet(rt.ldName, ds)
+	if def == nil {
+		return nil, &mms.DataAccessError{Code: mms.DataAccessErrorObjectValueInvalid}
+	}
+	// 7-2 18.2.1.6: ConfRev is incremented also when DatSet is set
+	// to the same value. ConfRev is INT32U: once it would pass
+	// 4294967295 the write is refused, so the GoCB stays enablable.
+	cr, _ := rt.get("ConfRev").Uint64()
+	if cr >= math.MaxUint32 {
+		return nil, &mms.DataAccessError{Code: mms.DataAccessErrorObjectValueInvalid}
+	}
+	// The GoCB and the PDU carry the ObjectReference of the dataset
+	// (8-1 Table 73, 18.1.2.5.2), also when written by its bare
+	// name.
+	e.s.store.Set(storeKey, mms.NewVisibleString(servermodel.QualifiedDatSet(rt.ldName, ln.Name, def.Name)))
+	e.s.store.Set(rt.key("ConfRev"), mms.NewUnsigned(cr+1))
+	return rt.resolveLocked(), nil
 }
 
 // goosePublisherClock stamps T from clk with clk's quality, or with tq
