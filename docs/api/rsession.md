@@ -33,11 +33,11 @@ The publisher's Ethernet addresses and VLAN tag are not sent; frames a receiving
 
 #### Security {#hdr-Security}
 
-Secured is the default: [Open](#func-open) refuses a configuration without a [KeyProvider](#type-keyprovider) unless [Config.Insecure](#func-config-insecure) is set, and a receiver refuses unsecured SPDUs unless it is set. A receiver also refuses SPDUs under keys it does not hold, SPDUs whose signature does not verify, and replays: per sender and key, an SPDU number accepted before or older than the ReplayWindow. Refusals are counted ([Transport.Stats](#func-transport-stats)) and reported to [Config.OnReject](#func-config-onreject).
+Secured is the default: [Open](#func-open) refuses a configuration without a [KeyProvider](#type-keyprovider) unless [Config.Insecure](#func-config-insecure) is set, and a receiver refuses unsecured SPDUs unless it is set. A receiver also refuses SPDUs under keys it does not hold, SPDUs whose signature does not verify, and replays: per stream, an SPDU number accepted before or older than the ReplayWindow. Refusals are counted ([Transport.Stats](#func-transport-stats)) and reported to [Config.OnReject](#func-config-onreject).
 
 SPDU numbers do not repeat under one key. A receiver compares them as plain 32-bit unsigned numbers, without wrap-around: a number below the window is refused (until [Config.ReplayResetAfter](#func-config-replayresetafter) of silence, when set). A sender that has sent SPDU number 0xffffffff under a key refuses to send more under it (ErrLimitExceeded) until a key with another ID is current, and numbering goes on at 0 under the new key, which starts new windows at the receivers. Key IDs are not to be reused for new key material. Rotate keys well before 2^32 SPDUs: an R-SV stream of 4800 SPDUs per second uses them up in about 10 days.
 
-The replay window is kept per sender address, which the signature does not cover, so an SPDU that verified is accepted once more from each source address the receiver has no window for (also after a sender's window was forgotten at [Config.MaxSenders](#func-config-maxsenders), or after a restart). [Config.AllowedSenders](#func-config-allowedsenders) refuses datagrams from addresses outside the listed prefixes before they are verified; [Config.SingleSenderPerKey](#func-config-singlesenderperkey) keeps one window per key ID whatever the address, for keys that one publisher uses. Set one of them on a receiver, and filter the goose or sv subscription on the publisher with Src: [SourceMAC](#func-sourcemac) of its address.
+The replay window follows the authenticated stream, not the source address, which the signature does not cover: a stream is identified by the session identifier, the key ID, and the type, APPID and control block reference (gocbRef, or the svID of the first ASDU) of each payload, all covered by the signature. An SPDU accepted once is refused from every address, and publishers that share a key are accepted side by side when their APPIDs or control blocks differ. A window is not forgotten while its key is held: when [Config.MaxSenders](#func-config-maxsenders) windows are kept under keys still held, an SPDU that starts a new stream is refused (ErrLimitExceeded, Stats.StreamsRefused). A receiver keeps its windows in memory only: after it restarts, the first SPDU of each stream starts a window again. [Config.AllowedSenders](#func-config-allowedsenders) refuses datagrams from addresses outside the listed prefixes before they are verified; [Config.SingleSenderPerKey](#func-config-singlesenderperkey) keeps one window per key ID whatever the payloads, for keys that one publisher uses. A goose or sv subscription can filter on a publisher with Src: [SourceMAC](#func-sourcemac) of its address.
 
 Keys come from a [KeyProvider](#type-keyprovider): the current key secures what is sent, every key it holds is accepted on receipt. [KeyRing](#type-keyring) is a static provider; key distribution (IEC 62351-9 GDOI) is outside this package.
 
@@ -50,6 +50,28 @@ Only HMAC-SHA256 (80, 128 and 256 bits) is implemented: AES-GMAC and encryption 
 ## Constants
 
 ```go
+const (
+	// keyLookupQueue bounds the key IDs waiting for the resolver.
+
+	// DefaultKeyLookupsPerSource is how many of the key IDs pending for
+	// the resolver (queued or being looked up) the datagrams of one
+	// source hold at most when Config.KeyLookupsPerSource is zero: an
+	// eighth of the resolver's queue of 16, so that it takes at least 8
+	// sources to fill it.
+	DefaultKeyLookupsPerSource = max(1, keyLookupQueue/8)
+	// maxCachedKeys bounds the keys a transport holds; maxKeyMisses
+	// the key IDs it remembers as not held.
+
+	// eventQueue bounds the refusals and diagnostics waiting for the
+	// observer.
+
+	// keyLifetimes is how many refresh periods a looked-up key is used
+	// for without being confirmed by the provider.
+
+)
+```
+
+```go
 const DefaultKeyRefresh = time.Second
 ```
 
@@ -59,7 +81,7 @@ DefaultKeyRefresh is how often a [Transport](#type-transport) looks up again the
 const DefaultMaxSenders = 1024
 ```
 
-DefaultMaxSenders bounds the replay state a [Transport](#type-transport) keeps.
+DefaultMaxSenders bounds the replay state a [Transport](#type-transport) keeps: the number of streams it keeps a replay window for.
 
 ```go
 const DefaultPort = 102
@@ -117,10 +139,10 @@ var (
 	// missing, has the wrong length or algorithm, or does not verify.
 	ErrAuthentication = errors.New("rsession: authentication failed")
 
-	// ErrReplay indicates an SPDU whose number was already accepted
-	// from the same sender under the same key (under the same key from
-	// any sender with Config.SingleSenderPerKey), or is older than the
-	// replay window.
+	// ErrReplay indicates an SPDU whose number was already accepted in
+	// the same stream (the same key, APPIDs and control blocks, from any
+	// source address; the same key with Config.SingleSenderPerKey), or
+	// is older than the replay window.
 	ErrReplay = errors.New("rsession: replayed SPDU")
 
 	// ErrSenderNotAllowed indicates a datagram from a source address
@@ -141,7 +163,10 @@ var (
 	ErrInvalidFrame = errors.New("rsession: invalid frame")
 
 	// ErrLimitExceeded indicates an SPDU that would exceed
-	// [MaxSPDUSize] or an APDU longer than the 16-bit APDU length.
+	// [MaxSPDUSize] or an APDU longer than the 16-bit APDU length. A
+	// receiving [Transport] refuses with it an SPDU that starts a new
+	// stream while it keeps Config.MaxSenders replay windows under keys
+	// still held.
 	ErrLimitExceeded = errors.New("rsession: limit exceeded")
 
 	// ErrInvalidConfig indicates an invalid transport configuration. It
@@ -254,9 +279,27 @@ type Config struct {
 	// is refused from then on, and a key the provider has not confirmed
 	// for three KeyRefresh periods is refused as well. Key IDs waiting for
 	// the resolver are bounded; those that do not fit are not looked up
-	// and are counted in Stats.KeyLookupsDropped. CurrentKey is called by
-	// Send, on the caller's goroutine.
+	// and are counted in Stats.KeyLookupsDropped, and the SPDUs of one
+	// source hold at most KeyLookupsPerSource of them. A key ID already
+	// waiting is not queued again. CurrentKey is called by Send, on the
+	// caller's goroutine.
 	Keys KeyProvider
+
+	// KeyLookupsPerSource bounds the key IDs that wait for the resolver
+	// (queued or being looked up) for the SPDUs of one source: one IPv4
+	// address, whatever the port (an IPv4-mapped IPv6 address counts as
+	// the IPv4 address), or one IPv6 /64 prefix. An SPDU under a key ID
+	// that is not held, from a source that holds this many, is refused
+	// as [ErrUnknownKey] without a lookup and counted in
+	// Stats.KeyLookupsOverShare; the SPDUs of other sources are still
+	// looked up. Zero means [DefaultKeyLookupsPerSource] (2 of the queue
+	// of 16, so that it takes 8 sources to fill the queue); a negative
+	// value removes this bound and leaves only the queue's (the behaviour
+	// before v1.27.0). The source is the datagram's UDP source address,
+	// which a sender that forges addresses chooses: the bound applies to
+	// senders that do not, and the queue bounds the rest. Unused with a
+	// [KeyRing] or without Keys.
+	KeyLookupsPerSource int
 
 	// KeyRefresh is how often the keys looked up from a provider other
 	// than a [KeyRing] are looked up again; zero means
@@ -284,9 +327,18 @@ type Config struct {
 	// Zero refuses it until the key changes.
 	ReplayResetAfter time.Duration
 
-	// MaxSenders bounds the replay state; zero means
-	// [DefaultMaxSenders]. The sender heard from least recently is
-	// forgotten first.
+	// MaxSenders bounds the replay state: the number of streams the
+	// transport keeps a replay window for; zero means
+	// [DefaultMaxSenders]. A stream is identified by what the signature
+	// covers: the session identifier, the key ID, and the type, APPID and
+	// control block reference (gocbRef, or the svID of the first ASDU) of
+	// each payload. A window is not forgotten while its key is held, so
+	// that an SPDU accepted once is not accepted again. When MaxSenders
+	// windows are kept, those of key IDs that are no longer held are
+	// forgotten (the windows of a key the provider stops holding are
+	// forgotten at once); if there are none, an SPDU that starts a new
+	// stream is refused with an error that wraps [ErrLimitExceeded] and
+	// counted in Stats.StreamsRefused, and the streams kept go on.
 	MaxSenders int
 
 	// AllowedSenders, when not empty, lists the source addresses that
@@ -297,18 +349,17 @@ type Config struct {
 	// (also one written as an IPv4-mapped IPv6 prefix). Empty accepts
 	// every sender.
 	//
-	// The replay window is kept per sender address (see
-	// SingleSenderPerKey): without AllowedSenders or SingleSenderPerKey,
-	// an SPDU that verified is accepted once more from each source
-	// address the transport has no window for.
+	// The replay window does not depend on the source address (see
+	// MaxSenders): an SPDU accepted once is refused from every address.
 	AllowedSenders []netip.Prefix
 
 	// SingleSenderPerKey keeps one replay window per session identifier
-	// and key ID, whatever the source address: an SPDU number accepted
-	// under a key is refused from every address. Set it when every key
-	// ID is used by one publisher only; publishers that share a key
-	// would refuse each other's SPDUs. False keeps one window per sender
-	// address, session identifier and key ID.
+	// and key ID, whatever the payloads: an SPDU number accepted under a
+	// key is refused for every APPID and control block. Set it when every
+	// key ID is used by one publisher only; publishers that share a key
+	// would refuse each other's SPDUs. False keeps one window per stream
+	// (see MaxSenders), so that publishers that share a key are accepted
+	// side by side.
 	SingleSenderPerKey bool
 
 	// Queue is the receive queue length; zero means [DefaultQueue].
@@ -680,6 +731,17 @@ type Stats struct {
 	// the resolver's queue was full; their SPDUs are refused as
 	// UnknownKey.
 	KeyLookupsDropped uint64
+
+	// StreamsRefused counts SPDUs refused because they started a new
+	// stream while the transport kept Config.MaxSenders replay windows,
+	// none of a key ID that is no longer held.
+	StreamsRefused uint64
+
+	// KeyLookupsOverShare counts key IDs that were not looked up because
+	// their SPDU's source held its share of the key IDs waiting for the
+	// resolver (Config.KeyLookupsPerSource); their SPDUs are refused as
+	// UnknownKey.
+	KeyLookupsOverShare uint64
 
 	// EventsDropped counts refusals and diagnostics that were not passed
 	// to OnReject and the Logger because the observer's queue was full.

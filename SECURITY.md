@@ -104,10 +104,17 @@ support.
   before 2^32 SPDUs (about 10 days of an R-SV stream at 4800 SPDUs/s):
   a sender refuses to reuse an SPDU number under one key. Give each new
   key a new ID. Set `MulticastTTL` no
-  higher than the routed path needs. The replay window is kept per sender
-  address and key: set `Config.AllowedSenders` to the publishers'
-  addresses, or `Config.SingleSenderPerKey` when each key is used by one
-  publisher, and filter each subscription on its publisher with
+  higher than the routed path needs. The replay window follows the
+  authenticated stream (key ID, APPID and control block reference, all
+  signed), not the source address: an SPDU accepted once is refused from
+  every address with the default configuration. Give each publisher's
+  control blocks their own APPID or reference (they have them in a
+  consistent SCL), size `Config.MaxSenders` above the streams a receiver
+  hears under its held keys and watch `Stats.StreamsRefused`, and remove
+  old keys from the provider after a key change, which frees their
+  windows. `Config.AllowedSenders` (the publishers' addresses) and
+  `Config.SingleSenderPerKey` (when each key is used by one publisher)
+  restrict further; filter each subscription on its publisher with
   `Src: rsession.SourceMAC(publisherIP)`.
 - **Raw socket privileges** — publishers and subscribers need
   `CAP_NET_RAW` on Linux or `/dev/bpf*` access on macOS/BSD. Grant the
@@ -235,11 +242,13 @@ nesting, value counts) are go-mms's:
 | `l2.Demux` port queue | 4096 frames per port (`l2.DefaultDemuxQueue`), by frame count, not octets: about 6 MiB of 1500-octet frames, more with jumbo frames. Dropped and counted (`DemuxStats.Overflow`) | the queue length of `l2.NewDemux` | `l2.Demux` | `l2` `TestDemux` |
 | Subscriber event queues | 256 events; dropped and counted (`DroppedEvents`, `QueueDrops`) | `QueueSize`, `EventQueue` | `goose`, `sv` subscriptions | `TestSubscriberOnlyStateChangesAndOverflow`, `TestSubscriberSimulationAndChannels` |
 | R-GOOSE/R-SV senders | any address (off): the source address is not covered by the signature, so the deployment sets it (see Deployment guidance). Refused before verification, `NotAllowed` | `rsession.Config.AllowedSenders` | `rsession.Transport` | `TestHandle_NotAllowedBeforeVerification`, `TestAllowedSenders_IPv4Mapped` |
-| R-GOOSE/R-SV replay window per key | per sender and key (off). With it, one window per key whatever the sender | `rsession.Config.SingleSenderPerKey` | `rsession.Transport` | `TestHandle_SameSPDUFromSeveralSenders` |
+| R-GOOSE/R-SV replay window per stream | per stream: SI, key ID, and the type, APPID and control block reference (gocbRef, svID of the first ASDU) of each payload, all covered by the signature; never the source address. An SPDU accepted once is refused from every address, `ErrReplay`; publishers that share a key are accepted side by side when their APPIDs or control blocks differ | none | `rsession.Transport` | `TestReplayWindow_RefusedFromNewSourceAddress`, `TestReplayWindow_PublishersSharingKeyAccepted`, `TestHandle_SameSPDUFromSeveralSenders`, `TestStreamOf`, `TestControlBlockRef`, `FuzzTransportHandle` |
+| R-GOOSE/R-SV replay window per key | per stream (off). With it, one window per SI and key ID whatever the payloads, for a key used by one publisher | `rsession.Config.SingleSenderPerKey` | `rsession.Transport` | `TestHandle_SameSPDUFromSeveralSenders`, `TestSingleSenderPerKey_OneWindowPerKey` |
 | R-GOOSE/R-SV replay window | 64 SPDU numbers below the highest accepted, compared as plain 32-bit unsigned values: a number below the window is old, never ahead. `ErrReplay` | none; `rsession.Config.ReplayResetAfter` accepts a lower number after that much silence | `rsession.Transport` | `TestReplayWindow`, `TestReplayWrap`, `TestReplayOldNumberFarBehind`, `TestReplayRestartAfterSilenceBelowTop` |
 | SPDU numbers sent under one key | 2^32: numbers do not repeat under a key. After 0xffffffff, `Send` fails with `ErrLimitExceeded` until a key with another ID is current; numbering goes on at 0. An R-SV stream of 4800 SPDUs/s uses them up in about 10 days: rotate keys before | none | `rsession.Transport.Send` | `TestTakeNumberNoRepeatUnderKey`, `TestSendNoNumberRepeatUnderKey` |
-| R-GOOSE/R-SV replay state | 1024 senders; the least recently heard is forgotten | `rsession.Config.MaxSenders` | `rsession.Transport` | `TestReplayEviction` |
+| R-GOOSE/R-SV replay state | 1024 streams. A window is not forgotten while its key is held; the windows of a key that is no longer held (removed from a `KeyRing`, answered as not held by the provider) are forgotten. With no room, an SPDU that starts a new stream is refused, `ErrLimitExceeded`, `StreamsRefused`; the streams kept go on | `rsession.Config.MaxSenders` | `rsession.Transport` | `TestReplayEviction`, `TestReplayWindow_RefusedAfterStreamPressure`, `TestReplayWindow_FullRefusesNewStream`, `TestReplayWindow_KeyRingRemovalFreesWindows`, `TestReplayWindow_ProviderDropFreesWindows`, `TestReplayGuard_ForgetsOnlyUnheldKeys` |
 | R-GOOSE/R-SV receive queue | 1024 frames; dropped and counted | `rsession.Config.Queue` | `rsession.Transport` | `TestQueueFull` |
+| R-GOOSE/R-SV key IDs waiting for a lookup | 16, with an application `KeyProvider` (a `KeyRing` needs no lookup); a key ID already waiting is not queued again. The SPDUs of one source, an IPv4 address whatever the port or an IPv6 /64, hold at most 2 of them, queued or being looked up, so that it takes 8 sources to fill the queue. A key ID over either bound is not looked up and its SPDU is refused as `ErrUnknownKey`: `KeyLookupsDropped`, `KeyLookupsOverShare`. The source is the datagram's UDP source address, which a sender that forges addresses chooses: the bound per source applies to senders that do not, and the queue's bound to all | `rsession.Config.KeyLookupsPerSource` (negative: the queue's bound only) | `rsession.Transport` | `TestKeyLookupShare_OneSource`, `TestKeyLookupShare_OtherSourceServed`, `TestKeyLookupShare_EightSourcesFillQueue`, `TestKeyLookupShare_SourcePrefix`, `TestReceive_BlockingKeyLookupHoldsNoStream` |
 | SCL document size | 1 GiB: substation documents are a few hundred MB at the most. Refused, `scl.ErrLimitExceeded`; a file's size is checked before it is read | `scl.ParseOptions.MaxBytes` | `scl.ParseBytes`, `ParseFileOpts`, `Parse`, `ParseWithOptions` | `TestParse_MaxBytesBoundary`, `TestParseWithOptions_ReaderStopsAtMaxBytes`, `TestParseFileOpts_LargeFileRefusedBeforeRead` |
 | SCL element nesting, also of skipped content | 1024: the SCL schema nests about a dozen levels. Refused, `scl.ErrLimitExceeded` | `scl.ParseOptions.MaxDepth` | `scl` parse | `TestParse_MaxDepthBoundary`, `TestParse_DeepSkippedContentAllocation` |
 | SCL diagnostics returned | all; with the option, parsing and validation stop adding them once the list is full | `scl.ParseOptions.MaxDiagnostics` | `scl` parse and semantic validation | `TestParse_MaxDiagnosticsBoundary`, `TestParse_MaxDiagnosticsEveryPass` |

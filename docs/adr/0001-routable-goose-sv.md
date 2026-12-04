@@ -153,6 +153,21 @@ configurable.
   (v1.21.0 and before), under which a number more than 2^31 below the
   highest accepted one counted as ahead; a number below the window is now
   always old. The sender stops at 0xffffffff per key, as above.
+  Addendum (v1.27.0): the window follows the authenticated stream, not the
+  sender address. A stream is identified by what the signature covers: SI,
+  key ID, and the type, APPID and control block reference (gocbRef of a
+  goosePdu, IEC 61850-8-1 Annex A; svID of the first ASDU of a savPdu,
+  IEC 61850-9-2 clause 8.5) of each payload. An SPDU accepted once is
+  refused from every address by default, and publishers that share a
+  group key keep apart by their APPIDs and control blocks. A window is
+  not forgotten while its key is held, since forgetting it would accept
+  its SPDUs once more: `MaxSenders` bounds the windows, the windows of a
+  key that is no longer held (removed from a `KeyRing`, or answered as
+  not held by the provider) are forgotten, and with no room an SPDU that
+  starts a new stream is refused (`ErrLimitExceeded`,
+  `Stats.StreamsRefused`) while the streams kept go on. `AllowedSenders`
+  and `SingleSenderPerKey` stay, as further restrictions. A receiver
+  restart still forgets every window.
   Subscriptions over a transport should also filter on the publisher with
   `Src: SourceMAC(publisher address)`.
 - **Rejections** are counted (`Transport.Stats`) and reported to

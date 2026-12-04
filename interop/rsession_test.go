@@ -454,7 +454,7 @@ func openRReceiver(t *testing.T, si rsession.SessionID, keys rsession.KeyProvide
 }
 
 // dialRaw returns a function that sends one datagram to addr, always from
-// the same socket (a receiver's replay window is per sender).
+// the same socket (a peer's replay window may be per sender).
 func dialRaw(t *testing.T, addr netip.AddrPort) func([]byte) {
 	t.Helper()
 	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(addr))

@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"encoding/binary"
 	"fmt"
+	"net/netip"
 )
 
 // SessionID is the session identifier (SI) of an SPDU: the kind of
@@ -408,6 +409,12 @@ type VerifyOptions struct {
 // [ErrUnknownKey] and [ErrInvalidKey]. Replay is checked by [Transport],
 // not here.
 func Verify(b []byte, opts VerifyOptions) (*SPDU, *Key, error) {
+	return verify(b, opts, nil, netip.Addr{})
+}
+
+// verify is Verify. With cache it looks keys up in cache instead of
+// opts.Keys, for an SPDU from the address from (see keyCache.lookupFrom).
+func verify(b []byte, opts VerifyOptions, cache *keyCache, from netip.Addr) (*SPDU, *Key, error) {
 	s, err := Decode(b)
 	if err != nil {
 		return nil, nil, err
@@ -432,8 +439,15 @@ func Verify(b []byte, opts VerifyOptions) (*SPDU, *Key, error) {
 		return nil, nil, unsupported("MAC algorithm", 23, "%v", s.MAC)
 	}
 	var key *Key
-	if opts.Keys != nil {
+	var overShare bool
+	switch {
+	case cache != nil:
+		key, _, overShare = cache.lookupFrom(s.KeyID, from)
+	case opts.Keys != nil:
 		key, _ = opts.Keys.LookupKey(s.KeyID)
+	}
+	if overShare {
+		return nil, nil, fmt.Errorf("%w: %d, %w", ErrUnknownKey, s.KeyID, errLookupOverShare)
 	}
 	if key == nil {
 		return nil, nil, fmt.Errorf("%w: %d", ErrUnknownKey, s.KeyID)
