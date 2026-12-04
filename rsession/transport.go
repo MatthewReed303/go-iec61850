@@ -67,9 +67,27 @@ type Config struct {
 	// is refused from then on, and a key the provider has not confirmed
 	// for three KeyRefresh periods is refused as well. Key IDs waiting for
 	// the resolver are bounded; those that do not fit are not looked up
-	// and are counted in Stats.KeyLookupsDropped. CurrentKey is called by
-	// Send, on the caller's goroutine.
+	// and are counted in Stats.KeyLookupsDropped, and the SPDUs of one
+	// source hold at most KeyLookupsPerSource of them. A key ID already
+	// waiting is not queued again. CurrentKey is called by Send, on the
+	// caller's goroutine.
 	Keys KeyProvider
+
+	// KeyLookupsPerSource bounds the key IDs that wait for the resolver
+	// (queued or being looked up) for the SPDUs of one source: one IPv4
+	// address, whatever the port (an IPv4-mapped IPv6 address counts as
+	// the IPv4 address), or one IPv6 /64 prefix. An SPDU under a key ID
+	// that is not held, from a source that holds this many, is refused
+	// as [ErrUnknownKey] without a lookup and counted in
+	// Stats.KeyLookupsOverShare; the SPDUs of other sources are still
+	// looked up. Zero means [DefaultKeyLookupsPerSource] (2 of the queue
+	// of 16, so that it takes 8 sources to fill the queue); a negative
+	// value removes this bound and leaves only the queue's (the behaviour
+	// before v1.27.0). The source is the datagram's UDP source address,
+	// which a sender that forges addresses chooses: the bound applies to
+	// senders that do not, and the queue bounds the rest. Unused with a
+	// [KeyRing] or without Keys.
+	KeyLookupsPerSource int
 
 	// KeyRefresh is how often the keys looked up from a provider other
 	// than a [KeyRing] are looked up again; zero means
@@ -189,6 +207,12 @@ type Stats struct {
 	// the resolver's queue was full; their SPDUs are refused as
 	// UnknownKey.
 	KeyLookupsDropped uint64
+
+	// KeyLookupsOverShare counts key IDs that were not looked up because
+	// their SPDU's source held its share of the key IDs waiting for the
+	// resolver (Config.KeyLookupsPerSource); their SPDUs are refused as
+	// UnknownKey.
+	KeyLookupsOverShare uint64
 
 	// EventsDropped counts refusals and diagnostics that were not passed
 	// to OnReject and the Logger because the observer's queue was full.
@@ -340,7 +364,7 @@ func Open(cfg Config) (*Transport, error) {
 	case *KeyRing:
 		t.verifyKeys = k // library code: used on the receive goroutine
 	default:
-		t.keyCache = newKeyCache(k, cfg.KeyRefresh, cfg.Now)
+		t.keyCache = newKeyCache(k, cfg.KeyRefresh, cfg.Now, keyLookupShare(cfg.KeyLookupsPerSource))
 		t.verifyKeys = t.keyCache
 		t.resolver = &worker{done: make(chan struct{})}
 		t.refresher = &worker{done: make(chan struct{})}
@@ -481,7 +505,8 @@ func (t *Transport) Stats() Stats {
 		Unsecured: t.unsecured.Load(), UnknownKey: t.unknownKey.Load(), AuthFailed: t.authFailed.Load(),
 		Replayed: t.replayed.Load(), OtherErrors: t.otherErrors.Load(),
 		NotAllowed: t.notAllowed.Load(), CallbacksRecovered: t.callbacksRecovered.Load(),
-		KeyLookupsDropped: t.keyLookupsDropped(), EventsDropped: t.eventsDropped.Load(),
+		KeyLookupsDropped: t.keyLookupsDropped(), KeyLookupsOverShare: t.keyLookupsOverShare(),
+		EventsDropped:      t.eventsDropped.Load(),
 		CallbacksAbandoned: t.callbacksAbandoned.Load(),
 	}
 }
@@ -491,6 +516,26 @@ func (t *Transport) keyLookupsDropped() uint64 {
 		return 0
 	}
 	return t.keyCache.dropped.Load()
+}
+
+func (t *Transport) keyLookupsOverShare() uint64 {
+	if t.keyCache == nil {
+		return 0
+	}
+	return t.keyCache.overShare.Load()
+}
+
+// keyLookupShare is the share of Config.KeyLookupsPerSource n: 0 (no
+// share) for a negative n.
+func keyLookupShare(n int) int {
+	switch {
+	case n == 0:
+		return DefaultKeyLookupsPerSource
+	case n < 0:
+		return 0
+	default:
+		return n
+	}
 }
 
 // Send implements [l2.Transport]. frame is a layer-2 GOOSE or SV frame
@@ -714,7 +759,7 @@ func (t *Transport) handle(b []byte, from netip.AddrPort) {
 		t.reject(from, fmt.Errorf("%w: %v", ErrSenderNotAllowed, from))
 		return
 	}
-	s, key, err := Verify(b, VerifyOptions{Keys: t.verifyKeys, AllowUnsecured: t.cfg.Insecure})
+	s, key, err := verify(b, VerifyOptions{Keys: t.verifyKeys, AllowUnsecured: t.cfg.Insecure}, t.keyCache, from.Addr())
 	if err == nil && key != nil {
 		k := streamKey{si: s.SI, keyID: key.ID}
 		if !t.cfg.SingleSenderPerKey {

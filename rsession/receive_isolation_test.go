@@ -103,12 +103,14 @@ func resolve(t *testing.T, tr *Transport, b []byte) {
 // keeps its authentication and replay checks. Further unknown key IDs
 // wait in a bounded queue or are dropped and counted. Close does not wait
 // for the blocked lookup: it is counted as abandoned, and its goroutine
-// ends when the lookup returns.
+// ends when the lookup returns. Without the bound per source
+// (KeyLookupsPerSource negative, the behaviour before v1.27.0) one
+// source fills the queue.
 func TestReceive_BlockingKeyLookupHoldsNoStream(t *testing.T) {
 	good := testKey(1, MACHMACSHA256_128)
 	p := newMapProvider(good)
 	p.blockID(99)
-	tr := openWith(t, Config{Keys: p, Queue: 4096})
+	tr := openWith(t, Config{Keys: p, Queue: 4096, KeyLookupsPerSource: -1})
 	resolve(t, tr, spduUnder(t, good, 1))
 
 	tr.handle(spduUnder(t, testKey(99, MACHMACSHA256_128), 1), senderB)
@@ -137,8 +139,8 @@ func TestReceive_BlockingKeyLookupHoldsNoStream(t *testing.T) {
 	if st.UnknownKey != 1+1+unknown {
 		t.Errorf("UnknownKey %d, want %d", st.UnknownKey, 1+1+unknown)
 	}
-	if want := uint64(unknown - keyLookupQueue); st.KeyLookupsDropped != want {
-		t.Errorf("KeyLookupsDropped %d, want %d (queue %d)", st.KeyLookupsDropped, want, keyLookupQueue)
+	if want := uint64(unknown - keyLookupQueue); st.KeyLookupsDropped != want || st.KeyLookupsOverShare != 0 {
+		t.Errorf("KeyLookupsDropped %d, KeyLookupsOverShare %d; want %d (queue %d), 0", st.KeyLookupsDropped, st.KeyLookupsOverShare, want, keyLookupQueue)
 	}
 
 	if err := tr.Close(); err != nil {
@@ -368,7 +370,7 @@ func TestReceive_KeyCacheAllocs(t *testing.T) {
 func TestKeyCache_Bounds(t *testing.T) {
 	var now atomic.Int64
 	clock := func() time.Time { return time.Unix(0, now.Add(1)) }
-	c := newKeyCache(newMapProvider(), time.Hour, clock)
+	c := newKeyCache(newMapProvider(), time.Hour, clock, DefaultKeyLookupsPerSource)
 	for id := range uint32(maxCachedKeys) {
 		c.store(id, &Key{ID: id}, true, true)
 	}

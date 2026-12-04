@@ -315,7 +315,11 @@ sub, _ := goose.NewSubscriber(rx, goose.SubscriberConfig{})
   `KeyProvider` other than `KeyRing` is not called on the receive
   goroutine either: the transport verifies with the keys it holds, looks
   up an unknown key ID on a resolver goroutine (that SPDU is refused;
-  `Stats.KeyLookupsDropped` when the lookup queue is full) and looks up
+  `Stats.KeyLookupsDropped` when the lookup queue of 16 is full; a key ID
+  already waiting is not queued again; the SPDUs of one source, an IPv4
+  address or an IPv6 /64, hold at most `Config.KeyLookupsPerSource` of
+  the waiting key IDs, default 2, and its further key IDs are not looked
+  up, `Stats.KeyLookupsOverShare`) and looks up
   the held keys again every `Config.KeyRefresh`, refusing a key the
   provider no longer holds or has not confirmed for three periods. A
   blocking `OnReject`, `Logger` or `KeyProvider` does not hold the

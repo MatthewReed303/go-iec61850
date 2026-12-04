@@ -4,6 +4,7 @@ package rsession
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/netip"
 	"runtime/debug"
@@ -36,6 +37,12 @@ const DefaultKeyRefresh = time.Second
 const (
 	// keyLookupQueue bounds the key IDs waiting for the resolver.
 	keyLookupQueue = 16
+	// DefaultKeyLookupsPerSource is how many of the key IDs pending for
+	// the resolver (queued or being looked up) the datagrams of one
+	// source hold at most when Config.KeyLookupsPerSource is zero: an
+	// eighth of the resolver's queue of 16, so that it takes at least 8
+	// sources to fill it.
+	DefaultKeyLookupsPerSource = max(1, keyLookupQueue/8)
 	// maxCachedKeys bounds the keys a transport holds; maxKeyMisses
 	// the key IDs it remembers as not held.
 	maxCachedKeys = 1024
@@ -47,6 +54,11 @@ const (
 	// for without being confirmed by the provider.
 	keyLifetimes = 3
 )
+
+// errLookupOverShare is wrapped, with ErrUnknownKey, by the refusal of an
+// SPDU whose key ID was not looked up because its source held its share
+// of the key IDs waiting for the resolver.
+var errLookupOverShare = errors.New("not looked up: key lookups of its source pending")
 
 // worker is a goroutine of a Transport that runs application code.
 type worker struct {
@@ -208,13 +220,22 @@ type keyCache struct {
 	refresh time.Duration
 	now     func() time.Time
 
-	mu      sync.RWMutex
-	keys    map[uint32]*cachedKey
-	misses  map[uint32]time.Time // key IDs the provider did not hold, until
-	pending map[uint32]struct{}  // key IDs queued for the resolver
+	// share is how many pending key IDs one source holds at most; 0 for
+	// no bound but the queue's.
+	share int
 
-	requests chan uint32
-	dropped  atomic.Uint64 // key IDs not looked up: the queue was full
+	mu     sync.RWMutex
+	keys   map[uint32]*cachedKey
+	misses map[uint32]time.Time // key IDs the provider did not hold, until
+	// pending holds the key IDs queued for the resolver or being looked
+	// up, each with the source whose share it takes (not valid for
+	// none); bySource counts them by source.
+	pending  map[uint32]netip.Prefix
+	bySource map[netip.Prefix]int
+
+	requests  chan uint32
+	dropped   atomic.Uint64 // key IDs not looked up: the queue was full
+	overShare atomic.Uint64 // key IDs not looked up: their source held its share
 
 	// resolved and refreshed, when set, are called after a lookup of
 	// the resolver and a round of the refresher. Tests only.
@@ -227,24 +248,34 @@ type cachedKey struct {
 	used    atomic.Int64
 }
 
-func newKeyCache(p KeyProvider, refresh time.Duration, now func() time.Time) *keyCache {
+// newKeyCache returns the key cache over p. share bounds the pending key
+// IDs of one source; 0 leaves only the queue's bound.
+func newKeyCache(p KeyProvider, refresh time.Duration, now func() time.Time, share int) *keyCache {
 	return &keyCache{
-		KeyProvider: p, refresh: refresh, now: now,
+		KeyProvider: p, refresh: refresh, now: now, share: share,
 		keys:     make(map[uint32]*cachedKey),
 		misses:   make(map[uint32]time.Time),
-		pending:  make(map[uint32]struct{}),
+		pending:  make(map[uint32]netip.Prefix),
+		bySource: make(map[netip.Prefix]int),
 		requests: make(chan uint32, keyLookupQueue),
 	}
 }
 
-// LookupKey answers from the keys held. For a key ID it does not hold
-// (or no longer holds) it queues a lookup and reports it as unknown: the
-// SPDU is refused, later ones verify once the provider answered.
+// LookupKey answers from the keys held, as lookupFrom without a source.
 func (c *keyCache) LookupKey(id uint32) (*Key, bool) {
+	k, ok, _ := c.lookupFrom(id, netip.Addr{})
+	return k, ok
+}
+
+// lookupFrom answers from the keys held. For a key ID it does not hold
+// (or no longer holds) it queues a lookup for an SPDU from the address
+// from and reports it as unknown: the SPDU is refused, later ones verify
+// once the provider answered. overShare reports that the lookup was not
+// queued because from's source held its share of the pending lookups.
+func (c *keyCache) lookupFrom(id uint32, from netip.Addr) (k *Key, ok, overShare bool) {
 	now := c.now()
 	c.mu.RLock()
 	e := c.keys[id]
-	var k *Key
 	if e != nil && now.Before(e.expires) {
 		k = e.key
 		e.used.Store(now.UnixNano())
@@ -252,27 +283,58 @@ func (c *keyCache) LookupKey(id uint32) (*Key, bool) {
 	until, miss := c.misses[id]
 	c.mu.RUnlock()
 	if k != nil {
-		return k, true
+		return k, true, false
 	}
 	if !miss || !now.Before(until) {
-		c.request(id)
+		overShare = !c.request(id, from)
 	}
-	return nil, false
+	return nil, false, overShare
 }
 
-// request queues id for the resolver once, or counts it as dropped.
-func (c *keyCache) request(id uint32) {
+// request queues id for the resolver once: a key ID already pending is
+// not queued again and takes no further place, whatever its source. A
+// key ID whose source (sourceOf(from)) holds its share of the pending
+// ones is counted in overShare and request reports false; one that does
+// not fit the queue is counted in dropped.
+func (c *keyCache) request(id uint32, from netip.Addr) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.pending[id]; ok {
-		return
+		return true
+	}
+	src := sourceOf(from)
+	if c.share > 0 && src.IsValid() && c.bySource[src] >= c.share {
+		c.overShare.Add(1)
+		return false
 	}
 	select {
 	case c.requests <- id:
-		c.pending[id] = struct{}{}
+		c.pending[id] = src
+		if src.IsValid() {
+			c.bySource[src]++
+		}
 	default:
 		c.dropped.Add(1)
 	}
+	return true
+}
+
+// sourceOf is the source whose share of the pending key lookups the
+// SPDUs from the address a take: an IPv4 address (an IPv4 address mapped
+// into IPv6 counts as the IPv4 address), or the /64 prefix of an IPv6
+// address, which one host commonly holds whole. It is not valid for an
+// address that is not valid.
+func sourceOf(a netip.Addr) netip.Prefix {
+	a = a.Unmap().WithZone("")
+	if !a.IsValid() {
+		return netip.Prefix{}
+	}
+	bits := 32
+	if a.Is6() {
+		bits = 64
+	}
+	p, _ := a.Prefix(bits) // cannot fail: bits is within the address
+	return p
 }
 
 // store records the provider's answer for id; without an answer (the
@@ -281,7 +343,14 @@ func (c *keyCache) store(id uint32, k *Key, ok, answered bool) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.pending, id)
+	if src, ok := c.pending[id]; ok {
+		delete(c.pending, id)
+		if src.IsValid() {
+			if c.bySource[src]--; c.bySource[src] == 0 {
+				delete(c.bySource, src)
+			}
+		}
+	}
 	if !answered {
 		return
 	}

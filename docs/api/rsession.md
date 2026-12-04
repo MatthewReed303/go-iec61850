@@ -50,6 +50,28 @@ Only HMAC-SHA256 (80, 128 and 256 bits) is implemented: AES-GMAC and encryption 
 ## Constants
 
 ```go
+const (
+	// keyLookupQueue bounds the key IDs waiting for the resolver.
+
+	// DefaultKeyLookupsPerSource is how many of the key IDs pending for
+	// the resolver (queued or being looked up) the datagrams of one
+	// source hold at most when Config.KeyLookupsPerSource is zero: an
+	// eighth of the resolver's queue of 16, so that it takes at least 8
+	// sources to fill it.
+	DefaultKeyLookupsPerSource = max(1, keyLookupQueue/8)
+	// maxCachedKeys bounds the keys a transport holds; maxKeyMisses
+	// the key IDs it remembers as not held.
+
+	// eventQueue bounds the refusals and diagnostics waiting for the
+	// observer.
+
+	// keyLifetimes is how many refresh periods a looked-up key is used
+	// for without being confirmed by the provider.
+
+)
+```
+
+```go
 const DefaultKeyRefresh = time.Second
 ```
 
@@ -254,9 +276,27 @@ type Config struct {
 	// is refused from then on, and a key the provider has not confirmed
 	// for three KeyRefresh periods is refused as well. Key IDs waiting for
 	// the resolver are bounded; those that do not fit are not looked up
-	// and are counted in Stats.KeyLookupsDropped. CurrentKey is called by
-	// Send, on the caller's goroutine.
+	// and are counted in Stats.KeyLookupsDropped, and the SPDUs of one
+	// source hold at most KeyLookupsPerSource of them. A key ID already
+	// waiting is not queued again. CurrentKey is called by Send, on the
+	// caller's goroutine.
 	Keys KeyProvider
+
+	// KeyLookupsPerSource bounds the key IDs that wait for the resolver
+	// (queued or being looked up) for the SPDUs of one source: one IPv4
+	// address, whatever the port (an IPv4-mapped IPv6 address counts as
+	// the IPv4 address), or one IPv6 /64 prefix. An SPDU under a key ID
+	// that is not held, from a source that holds this many, is refused
+	// as [ErrUnknownKey] without a lookup and counted in
+	// Stats.KeyLookupsOverShare; the SPDUs of other sources are still
+	// looked up. Zero means [DefaultKeyLookupsPerSource] (2 of the queue
+	// of 16, so that it takes 8 sources to fill the queue); a negative
+	// value removes this bound and leaves only the queue's (the behaviour
+	// before v1.27.0). The source is the datagram's UDP source address,
+	// which a sender that forges addresses chooses: the bound applies to
+	// senders that do not, and the queue bounds the rest. Unused with a
+	// [KeyRing] or without Keys.
+	KeyLookupsPerSource int
 
 	// KeyRefresh is how often the keys looked up from a provider other
 	// than a [KeyRing] are looked up again; zero means
@@ -680,6 +720,12 @@ type Stats struct {
 	// the resolver's queue was full; their SPDUs are refused as
 	// UnknownKey.
 	KeyLookupsDropped uint64
+
+	// KeyLookupsOverShare counts key IDs that were not looked up because
+	// their SPDU's source held its share of the key IDs waiting for the
+	// resolver (Config.KeyLookupsPerSource); their SPDUs are refused as
+	// UnknownKey.
+	KeyLookupsOverShare uint64
 
 	// EventsDropped counts refusals and diagnostics that were not passed
 	// to OnReject and the Logger because the observer's queue was full.

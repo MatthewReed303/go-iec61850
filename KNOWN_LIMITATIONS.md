@@ -237,6 +237,10 @@ from a peer stack is listed in [INTEROP.md](INTEROP.md) and
   (accepted here on the last element only); see COMPATIBILITY.md⁹. A restarted publisher's SPDUs are
   refused as replays until the key changes, unless `ReplayResetAfter` or
   `InitialSPDUNumber` is used. Multicast needs Linux, macOS or a BSD.
+  The bound per source of the key IDs waiting for a lookup
+  (`Config.KeyLookupsPerSource`) counts by UDP source address, which the
+  signature does not cover and a sender can forge; the queue's own bound
+  holds whatever the address.
 - **Raw Ethernet only on Linux, macOS and the BSDs** — Linux uses
   `AF_PACKET` and needs `CAP_NET_RAW` (or root); macOS/BSD use BPF and need
   read/write access to `/dev/bpf*`. Other platforms (Windows) return

@@ -1,5 +1,34 @@
 # go-iec61850 Releases
 
+## v1.27.0
+
+**Date:** 2026-12-04
+**Previous release:** v1.26.0
+
+The key IDs that an `rsession.Transport` looks up from an application `KeyProvider` are now bounded per source as well as in total. The release is minor because of the new `rsession.Config.KeyLookupsPerSource`, `rsession.DefaultKeyLookupsPerSource` and `rsession.Stats.KeyLookupsOverShare` (gorelease: v1.27.0). It still builds on go-mms v1.14.0. A `KeyRing` and keys the transport already holds are unaffected.
+
+### Changed
+
+- **`rsession`: the key IDs waiting for a lookup are bounded per source.**
+  - **Before:** an SPDU under a key ID the transport did not hold queued that key ID for the resolver, up to 16 key IDs waiting in all, whatever their source; a key ID that did not fit was not looked up (`Stats.KeyLookupsDropped`).
+  - **Now:** the SPDUs of one source, one IPv4 address whatever the port (an IPv4-mapped IPv6 address counts as the IPv4 address) or one IPv6 /64 prefix, hold at most `Config.KeyLookupsPerSource` of the key IDs waiting, queued or being looked up: by default `DefaultKeyLookupsPerSource`, 2 of the 16, so that it takes 8 sources to fill the queue. A further key ID of that source is not looked up, its SPDU is refused as `ErrUnknownKey` with an error that says so, through `OnReject` and the `Logger` on the observer goroutine as before, and it is counted in `Stats.KeyLookupsOverShare`; the key IDs of other sources are still queued. A key ID already waiting is not queued again and takes no further place, whichever source sends it, as before.
+  - The source is the datagram's UDP source address, which the signature does not cover and a sender can forge: the bound per source applies to senders that do not, and the queue's bound of 16 to all (SECURITY.md, KNOWN_LIMITATIONS.md).
+  - **Who notices:** a deployment in which more than 2 key IDs not yet held arrive from one address before the provider has answered, for example several publishers behind one address that start, or rotate keys, at the same time. Their SPDUs under the key IDs over the bound are refused until a lookup of that source has completed, and verify from then on.
+  - **To keep the previous behaviour:** set `Config.KeyLookupsPerSource` to a negative value, which leaves only the queue's bound of 16.
+
+### Added
+
+- `rsession.Config.KeyLookupsPerSource` and `rsession.DefaultKeyLookupsPerSource` (2).
+- `rsession.Stats.KeyLookupsOverShare`: key IDs not looked up because their source held its share of the key IDs waiting.
+
+### Tests
+
+- `rsession/lookup_share_test.go`: with the resolver held, one source, from several ports, has 2 key IDs waiting and its others refused, counted and reported to `OnReject` as over its share, and a key ID already waiting takes no place of another source (`TestKeyLookupShare_OneSource`); a second source's key ID is still looked up and its SPDUs verify (`TestKeyLookupShare_OtherSourceServed`); 7 sources over their share leave the eighth's, and only then is the queue full (`TestKeyLookupShare_EightSourcesFillQueue`); IPv6 sources share by /64 and an IPv4-mapped address is the IPv4 address (`TestKeyLookupShare_SourcePrefix`). Each fails at v1.26.0.
+- `rsession/lookup_share_api_test.go`: `Config.KeyLookupsPerSource` zero, positive and negative (`TestKeyLookupShare_Config`); a lookup without a source takes the queue's bound only (`TestKeyLookupShare_NoSource`).
+- `TestReceive_BlockingKeyLookupHoldsNoStream` sets `KeyLookupsPerSource` negative: it checks the queue's bound with one source, the behaviour before this release.
+
+---
+
 ## v1.26.0
 
 **Date:** 2026-12-04
