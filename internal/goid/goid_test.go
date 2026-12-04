@@ -40,3 +40,16 @@ func TestParse(t *testing.T) {
 		}
 	}
 }
+
+// Into allocates nothing: an observation lane calls it whenever its
+// goroutine starts.
+func TestIntoAllocatesNothing(t *testing.T) {
+	buf := new([64]byte)
+	id := ID()
+	if got := Into(buf); got != id {
+		t.Fatalf("Into = %d, ID = %d", got, id)
+	}
+	if n := testing.AllocsPerRun(100, func() { _ = Into(buf) }); n != 0 {
+		t.Fatalf("%v allocations per Into", n)
+	}
+}

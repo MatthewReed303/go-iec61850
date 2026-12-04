@@ -138,7 +138,7 @@ type sampledClock struct{ s *stamp.Sampler }
 
 func newSampledClock(c Clock) sampledClock {
 	read := stampFunc(c)
-	return sampledClock{s: stamp.NewWait(read, encodeTimeQuality(systemClockQuality), serverClockFirstWait)}
+	return sampledClock{s: stamp.NewWait(read, encodeTimeQuality(systemClockQuality), serverClockFirstWait).Prime()}
 }
 
 func (c sampledClock) stamp() (time.Time, uint8) { return c.s.Now(time.Now(), true) }

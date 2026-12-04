@@ -237,9 +237,9 @@ func (o *observer) flush(ctx context.Context) error {
 func stampSource(clock func() (time.Time, uint8), now func() time.Time, tq uint8) *stamp.Sampler {
 	switch {
 	case clock != nil:
-		return stamp.New(clock, tq)
+		return stamp.New(clock, tq).Prime()
 	case now != nil:
-		return stamp.New(func() (time.Time, uint8) { return now(), tq }, tq)
+		return stamp.New(func() (time.Time, uint8) { return now(), tq }, tq).Prime()
 	}
 	return nil
 }

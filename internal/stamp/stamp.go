@@ -66,8 +66,8 @@ func NewTime(now func() time.Time) *Sampler {
 
 // New returns a Sampler of clock; fallback is the TimeQuality octet of
 // the host time when no recent reading is available (NotSynchronized is
-// added to it). The first reading is started at once, on the Sampler's
-// goroutine.
+// added to it). The first reading starts with the first Now, or with
+// Prime.
 func New(clock func() (time.Time, uint8), fallback uint8) *Sampler {
 	return NewWait(clock, fallback, FirstWait)
 }
@@ -76,6 +76,12 @@ func New(clock func() (time.Time, uint8), fallback uint8) *Sampler {
 func NewWait(clock func() (time.Time, uint8), fallback uint8, firstWait time.Duration) *Sampler {
 	s := &Sampler{clock: clock, fallback: fallback | NotSynchronized, firstWait: firstWait, first: make(chan struct{})}
 	s.readFn = s.read
+	return s
+}
+
+// Prime starts the first reading, on the Sampler's goroutine, and
+// returns s.
+func (s *Sampler) Prime() *Sampler {
 	s.refresh()
 	return s
 }

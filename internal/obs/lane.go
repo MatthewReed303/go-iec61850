@@ -71,7 +71,8 @@ type Lane[T any] struct {
 	taken    uint64    // observations taken off the ring so far
 	barriers []barrier // Flush calls waiting for taken to reach a count
 
-	id atomic.Uint64 // the delivering goroutine
+	id    atomic.Uint64 // the delivering goroutine
+	idBuf [64]byte      // goid.Into's scratch space, used by the delivering goroutine
 
 	delivered, dropped, recovered, exited, abandoned atomic.Uint64
 }
@@ -250,7 +251,7 @@ func (q *Lane[T]) stoppedLocked() {
 }
 
 func (q *Lane[T]) loop() {
-	q.id.Store(goid.ID())
+	q.id.Store(goid.Into(&q.idBuf))
 	normal := false
 	defer func() {
 		if normal {

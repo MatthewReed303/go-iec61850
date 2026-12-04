@@ -304,7 +304,7 @@ type Publisher struct {
 	enabled  bool
 	started  bool // a first state has been sent
 	sent     uint64
-	spare    []byte // a frame buffer free for reuse
+	spares   [][]byte // frame buffers free for reuse, at most SendQueue+1
 	frame    Frame
 	fx       *fixedLength // non-nil for FixedOffs
 
@@ -549,13 +549,28 @@ func (p *Publisher) queueLocked(retrans bool) error {
 			AllData:           p.values,
 		},
 	}
-	buf, err := appendFrame(p.spare[:0], &p.frame, p.fx)
-	p.spare = nil
+	var spare []byte
+	if n := len(p.spares); n > 0 {
+		spare, p.spares[n-1] = p.spares[n-1], nil
+		p.spares = p.spares[:n-1]
+	}
+	buf, err := appendFrame(spare[:0], &p.frame, p.fx)
 	if err != nil {
+		p.keepLocked(spare)
 		return err
 	}
-	p.sender.Put(outFrame{buf: buf, stNum: p.stNum, sqNum: p.sqNum, retrans: retrans})
+	if !p.sender.Put(outFrame{buf: buf, stNum: p.stNum, sqNum: p.sqNum, retrans: retrans}) {
+		p.keepLocked(buf) // dropped, counted by the queue
+	}
 	return nil
+}
+
+// keepLocked keeps buf for a later frame, unless enough are kept.
+// Must be called with p.mu held.
+func (p *Publisher) keepLocked(buf []byte) {
+	if buf != nil && len(p.spares) <= p.cfg.SendQueue {
+		p.spares = append(p.spares, buf)
+	}
 }
 
 // sendFrame sends f on the sender goroutine, with no lock held, keeps
@@ -563,7 +578,7 @@ func (p *Publisher) queueLocked(retrans bool) error {
 func (p *Publisher) sendFrame(f outFrame) {
 	err := p.t.Send(f.buf)
 	p.mu.Lock()
-	p.spare = f.buf
+	p.keepLocked(f.buf)
 	if err == nil {
 		p.sent++
 	}
