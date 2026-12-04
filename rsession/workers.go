@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/otfabric/go-iec61850/internal/panicval"
 )
 
 // The receive goroutine of a Transport runs no application code (policy
@@ -131,7 +133,7 @@ func (t *Transport) call(w *worker, fn func()) bool {
 		defer func() {
 			if r := recover(); r != nil {
 				t.callbacksRecovered.Add(1)
-				t.logger.Error("rsession: callback recovered", "value", r, "stack", string(debug.Stack()))
+				t.logger.Error("rsession: callback recovered", "value", panicval.String(r), "stack", string(debug.Stack()))
 			}
 		}()
 		fn()

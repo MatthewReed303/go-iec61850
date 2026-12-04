@@ -14,6 +14,7 @@ import (
 
 	"github.com/otfabric/go-mms"
 
+	"github.com/otfabric/go-iec61850/internal/panicval"
 	"github.com/otfabric/go-iec61850/internal/servermodel"
 )
 
@@ -33,9 +34,9 @@ func (e *SettingGroupEngine) callSGHandler(ctx context.Context, name string, fn 
 			if e.cb != nil {
 				_ = e.cb.recovered("SettingGroupHandler."+name, r, "ld", ld, "group", sg)
 			} else {
-				e.logger.Error("iec61850: SettingGroupHandler callback recovered", "callback", name, "ld", ld, "group", sg, "recovered", r)
+				e.logger.Error("iec61850: SettingGroupHandler callback recovered", "callback", name, "ld", ld, "group", sg, "recovered", panicval.String(r))
 			}
-			err = fmt.Errorf("%w: %s: %v", errSGHandlerRecovered, name, r)
+			err = fmt.Errorf("%w: %s: %v", errSGHandlerRecovered, name, panicval.String(r))
 		}
 	}()
 	return fn(ctx, ld, sg)
@@ -193,6 +194,11 @@ func (e *SettingGroupEngine) settleLocked(rt *sgcbRuntime) {
 // loss of the owner's association takes effect when it has returned.
 // [Server.Close] does not wait for a running callback: it is counted as
 // abandoned, and when it returns, the write it decided changes nothing.
+// Close may be called from a callback. [Server.Shutdown] called from a
+// callback on a request's goroutine behaves as from a [ControlHandler]
+// callback: with the callback's context, or one derived from it, it does
+// not wait for that request, which gets no response; with another context
+// it waits for it until that context ends.
 type SettingGroupHandler struct {
 	// OnActiveSGChanged is called when a client selects a new active
 	// setting group. Return a non-nil error to reject the activation.

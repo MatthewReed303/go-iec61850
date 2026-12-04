@@ -57,7 +57,7 @@ type Demux struct {
 	done   chan struct{}
 	closed bool
 
-	received, unmatched, overflow atomic.Uint64
+	received, unmatched, overflow, closeAbandoned atomic.Uint64
 }
 
 // DemuxStats counts demultiplexer activity.
@@ -70,6 +70,11 @@ type DemuxStats struct {
 
 	// Overflow counts frames dropped because a port queue was full.
 	Overflow uint64
+
+	// CloseAbandoned counts the [Demux.CloseContext] calls that returned
+	// at their context before the transport's Close or the receive
+	// goroutine had ended.
+	CloseAbandoned uint64
 }
 
 // NewDemux starts demultiplexing t. The Demux owns t: [Demux.Close]
@@ -198,11 +203,17 @@ func (d *Demux) Err() error {
 
 // Stats returns a snapshot of the counters.
 func (d *Demux) Stats() DemuxStats {
-	return DemuxStats{Received: d.received.Load(), Unmatched: d.unmatched.Load(), Overflow: d.overflow.Load()}
+	return DemuxStats{Received: d.received.Load(), Unmatched: d.unmatched.Load(), Overflow: d.overflow.Load(),
+		CloseAbandoned: d.closeAbandoned.Load()}
 }
 
 // Close closes the shared transport and every port, and waits for the
 // receive goroutine to stop. It is idempotent.
+//
+// Close waits without a bound: for the transport's Close, and for its
+// Recv to return after it. A Transport whose Recv does not return once it
+// is closed keeps Close from returning; [Demux.CloseContext] bounds the
+// wait.
 func (d *Demux) Close() error {
 	d.mu.Lock()
 	if d.closed {
@@ -215,6 +226,39 @@ func (d *Demux) Close() error {
 	err := d.t.Close()
 	<-d.done
 	return err
+}
+
+// CloseContext is [Demux.Close] with a bound: it waits for the
+// transport's Close and for the receive goroutine only until ctx is done.
+// It then returns ctx's error and counts the call in
+// DemuxStats.CloseAbandoned; the transport's Close goes on on a goroutine
+// of its own, and the receive goroutine closes the ports when the
+// transport's Recv returns.
+func (d *Demux) CloseContext(ctx context.Context) error {
+	d.mu.Lock()
+	first := !d.closed
+	d.closed = true
+	d.mu.Unlock()
+	closed := make(chan error, 1)
+	if first {
+		go func() { closed <- d.t.Close() }()
+	} else {
+		closed <- nil
+	}
+	var err error
+	select {
+	case err = <-closed:
+	case <-ctx.Done():
+		d.closeAbandoned.Add(1)
+		return ctx.Err()
+	}
+	select {
+	case <-d.done:
+		return err
+	case <-ctx.Done():
+		d.closeAbandoned.Add(1)
+		return ctx.Err()
+	}
 }
 
 func (d *Demux) remove(p *DemuxPort) {

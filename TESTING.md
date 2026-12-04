@@ -200,6 +200,47 @@ root package for Client and Server); the `TestLifecycle_*` tests are in
 Goroutines left by any of these tests fail the package: root, goose, sv,
 l2 and rsession end their `TestMain` with `internal/leakcheck`.
 
+## Callback isolation (C1–C12)
+
+The rows of the callback regression evidence (otfabric/engineering
+`standards/concurrency.md`, CONC-R01 and CONC-R02) and the tests that
+hold them. Each callback, its goroutine and what it may call are in
+[ARCHITECTURE.md](ARCHITECTURE.md#application-callbacks). Tests are in
+the root package unless a directory is given. The new tests are in
+`callback_isolation_test.go` of their package.
+
+Where a default runs application code on a shared goroutine (see
+[KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md#concurrency)), the bounded
+behaviour is opt-in: `DialOptions.MMS.ReportQueue`,
+`SubscriberConfig.DecodeErrorQueue` (GOOSE, SV), `CloseContext` (GOOSE
+subscription and subscriber, `l2.Demux`). The tests show that each holds
+under a callback that blocks; `TestReportQueue_BlockedOnOverflow/default`
+pins the documented default.
+
+| Row | Scenario | Tests |
+|---|---|---|
+| C1 | A callback blocks | `TestReportQueue_BlockedOnOverflow` (`ReportQueue`), `TestReportBuffer_BlockingAppendLeavesServerResponsive`, `TestReportEngine_BlockingLogHandlerLeavesServerResponsive`, `TestReportEngine_BlockingClockOnGILeavesServerResponsive`, `TestReportBufferStage_DeliversWhileAppendWaits`, `TestSettingGroupActivationTransportHoldsNoLock`, `TestLifecycle_SlowControlHandlerHoldsOnlyItsAssociation`, `TestSettingGroupReservation_HeldCallback`, `TestLifecycle_SlowHandlerHoldsOnlyItsSubscription` (`goose`), `TestDecodeErrorQueue_BlockedCallback` (`goose`, `sv`), `TestReceive_BlockingObserverHoldsNoStream`, `TestReceive_BlockingKeyLookupHoldsNoStream` (`rsession`) |
+| C2 | Same-API reentrancy | `TestReportOnOverflow_MayCloseItsSubscription`, `TestLifecycle_ControlHandlerCallsServerMethods`, `TestSettingGroupReservation_CallbackCallsEngine`, `TestLifecycle_HandlerCallsPublicMethods` (`goose`), `TestLifecycle_OnASDUCallsPublicMethods` (`sv`), `TestLifecycle_OnRejectCallsPublicMethods` (`rsession`); a `slog.Handler` or `Metrics` that calls back finds no lock held: `TestReportLogging_NotUnderSubscriptionLock`, `TestControlReportLogging_NotUnderCtlMu`, `TestRegisterControl_LogsNotUnderControlMu`, `TestSubscription_ObservationsNotUnderLock` (`goose`), `TestSubscription_EventMetricsNotUnderLock` (`sv`) |
+| C3 | Cross-API reentrancy | `TestLifecycle_ControlHandlerCallsServerMethods` (a control callback calls `SetValue` and the engines), `TestGOOSEEngineHookHoldsNoLock`, `TestGOOSEEngineGoEnaLogHoldsNoLock`, `TestGOOSEEngineGoEnaSetupHoldsNoLock`, `TestSVEngineSvEnaLogHoldsNoLock`, `TestSVEngineSvEnaSetupHoldsNoLock`, `TestSettingGroupLogHoldsNoLock`, `TestPublisherHookOutsideLock` (`goose`), `TestPublisher_ApplicationCodeNotUnderLock` (`sv`: the `Transport`, `Metrics`, `Logger`, `Now`, `Clock` and `Source` without the publisher's lock, which `Update` takes under the MSVCB's), `TestSubscription_ObservationsNotUnderLock` (`goose`: the clock, `Metrics` and `Logger`) |
+| C4 | `Close` from a callback | `TestReportOnOverflow_MayCloseItsSubscription`, `TestClose_FromOnExecute`, `TestShutdown_FromOnExecute`, `TestClose_FromTimeActivatedCallbacks`, `TestSettingGroupReservation_CloseFromCallback`, `TestServerShutdown_FromOnDisconnect`, `TestLifecycle_ShutdownFromOnConnect`, `TestShutdown_FromRequestCallback` (with the request's context it does not wait for its own request; with another it waits until that context ends), `TestShutdown_FromSettingGroupCallback`, `TestClose_FromHandler`, `TestSubscription_CloseContext/from_the_Handler` (`goose`), `TestLifecycle_OnASDUClosesSubscriber` (`sv`), `TestClose_FromOnReject`, `TestReceive_CloseFromKeyProvider` (`rsession`) |
+| C5 | Every reservation occupied | `TestServer_MaxConnections`, `TestReportSubscription_StatsCountDrops`, `TestMaxStreams_Boundaries` (`goose`, `sv`), `TestDecodeErrorQueue_BlockedCallback` (`goose`, `sv`: the queue full, drops counted), `TestQueue_OrderBlockAndDrop` (`internal/callq`), `TestReportBufferStage_OverflowSetsBufOvfl`, `TestQueueFull`, `TestKeyLookupShare_EightSourcesFillQueue` (`rsession`) |
+| C6 | Repeated timeouts | `TestShutdown_OnExecuteIgnoresContext`, `TestClose_OnExecuteIgnoresContext` (abandoned tasks counted), `TestReceive_BlockingRefreshAbandoned` (`rsession`). The client does not reconnect |
+| C7 | A late result | `TestShutdown_OnExecuteIgnoresContext` (the late result is discarded, no CommandTermination), `TestSettingGroupReservation_CloseWhileHeld` (the late write changes nothing) |
+| C8 | An observer blocks or fails | `TestGuardMetrics_KeepsReportDropObserver` (the drops of go-mms's report queue reach `Metrics`; a panic is recovered), `TestSubscription_ObservationsNotUnderLock` (`goose`), `TestSubscription_EventMetricsNotUnderLock` (`sv`), `TestReceive_BlockingObserverHoldsNoStream` (`rsession`) |
+| C9 | A store commits and fails | `TestSettingGroupEngine_ConfirmEdit_Rejected` (`OnConfirmEdit` refuses: the edit stays, nothing is copied), `TestReportBuffer_UnstorableEntrySetsBufOvfl` |
+| C10 | Panic or `runtime.Goexit` | `TestGoexit_ControlHandlerCallbacks`, `TestGoexit_BackgroundControlCallbacks`, `TestReportBuffer_PanicAndGoexit`, `TestSettingGroupReservation_CallbackGoexit`, `TestReportOnOverflow_CallbackIsRecovered`, `TestReportQueue_OnOverflowGoexitCounted`, `TestCallbackPanicValue_NotFormatted`, `TestDecodeErrorQueue_Goexit` (`goose`, `sv`), `TestQueue_Goexit` (`internal/callq`), `TestPublisherTransportGoexitPassesTurn` (`goose`), `TestOnDecodeError_CallbackRecovered` (`goose`, `sv`) |
+| C11 | Shutdown while a callback is abandoned | `TestClose_OnExecuteIgnoresContext`, `TestReportEngine_StopBoundedWithBlockedBuffer`, `TestShutdown_OnExecuteIgnoresContext`, `TestSettingGroupReservation_ShutdownWhileHeld`, `TestSubscription_CloseContext` (`goose`), `TestDemux_CloseContext` (`l2`), `TestReceive_BlockingRefreshAbandoned` (`rsession`) |
+| C12 | No callback configured | `TestAllocs_SecurityUnset`; `TestMaxStreams_NewStreamAtLimitAllocatesNothing` (`goose`, `sv`) |
+
+Open in the default configuration, kept on v1 for compatibility (the
+bounded behaviour is opt-in, KNOWN_LIMITATIONS.md#concurrency): the
+client's report callbacks run on go-mms's reader without
+`DialOptions.MMS.ReportQueue`; GOOSE and SV `OnDecodeError` runs on the
+receiving goroutine without `DecodeErrorQueue`; `Close` of a GOOSE
+subscription or subscriber and of `l2.Demux` waits without a bound
+without `CloseContext`. The repository stays on policy 1.7 until these
+defaults change.
+
 ## Golden frames and test vectors
 
 - `goose/testdata/golden` and `sv/testdata/golden` hold the octets of

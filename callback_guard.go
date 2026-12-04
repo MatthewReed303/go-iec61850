@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/otfabric/go-mms"
+
+	"github.com/otfabric/go-iec61850/internal/panicval"
 )
 
 // errCallbackRecovered is the error of a call of application code that
@@ -37,9 +39,9 @@ func (g *callbackGuard) recovered(callback string, r any, attrs ...any) error {
 	if g != nil {
 		g.n.Add(1)
 		g.logger.Error("iec61850: callback did not return normally",
-			append([]any{"callback", callback, "value", r, "stack", string(debug.Stack())}, attrs...)...)
+			append([]any{"callback", callback, "value", panicval.String(r), "stack", string(debug.Stack())}, attrs...)...)
 	}
-	return fmt.Errorf("%w: %s: %v", errCallbackRecovered, callback, r)
+	return fmt.Errorf("%w: %s: %v", errCallbackRecovered, callback, panicval.String(r))
 }
 
 // errCallbackExited is the error of a call of application code that
@@ -230,13 +232,28 @@ func (m *guardedMetrics) ObserveConnection(ev mms.ConnectionEvent) {
 	m.m.ObserveConnection(ev)
 }
 
-// guardMetrics returns m under g, or nil for a nil m.
+// guardedDropMetrics is a guardedMetrics whose Metrics implements
+// [mms.ReportDropObserver]: it keeps that interface, so the report drops
+// of [mms.DialOptions.ReportQueue] reach the application's Metrics.
+type guardedDropMetrics struct {
+	guardedMetrics
+	d mms.ReportDropObserver
+}
+
+func (m *guardedDropMetrics) ObserveReportDropped(ev mms.ReportDroppedEvent) {
+	defer m.done("ObserveReportDropped")
+	m.d.ObserveReportDropped(ev)
+}
+
+// guardMetrics returns m under g, or nil for a nil m. The result
+// implements [mms.ReportDropObserver] when m does.
 func guardMetrics(m mms.Metrics, g *callbackGuard) mms.Metrics {
-	if m == nil {
-		return nil
-	}
-	if _, ok := m.(*guardedMetrics); ok {
+	switch m.(type) {
+	case nil, *guardedMetrics, *guardedDropMetrics:
 		return m
+	}
+	if d, ok := m.(mms.ReportDropObserver); ok {
+		return &guardedDropMetrics{guardedMetrics: guardedMetrics{m: m, g: g}, d: d}
 	}
 	return &guardedMetrics{m: m, g: g}
 }

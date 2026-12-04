@@ -572,7 +572,22 @@ differ, or a member is in two segments): it is not delivered.
 
 `OnOverflow` is called under a recover: a call that does not return
 normally is logged with its stack at error level and counted in
-`Stats().CallbacksRecovered`, and the subscription goes on.
+`Stats().CallbacksRecovered`. After a panic the subscription goes on; a
+`runtime.Goexit` ends the goroutine the callback runs on (see below).
+
+`OnOverflow`, and the wait of `OverflowBlock` for a consumer, run on the
+goroutine that go-mms delivers InformationReports on. By default that is
+go-mms's reader, which reads no response of the association while they
+run: a callback that blocks, or a consumer that stops reading under
+`OverflowBlock`, holds every request of the client until its context
+ends, and a `runtime.Goexit` there ends the association. With
+`DialOptions.MMS.ReportQueue` (go-mms `ReportQueueOptions`), go-mms hands
+the reports to a goroutine of its own through a bounded queue: such a
+callback holds only that goroutine and the reports behind it (dropped by
+the queue's policy), a `Goexit` loses the report in hand and delivery
+goes on, and the reports of the control model (LastApplError,
+CommandTermination) are still taken on the reader in order with the
+responses.
 
 ### ReportSubscription
 
@@ -1886,11 +1901,12 @@ func (p *Publisher) Close() error
 
 ```go
 type SubscriberConfig struct {
-    Limits        Limits
-    Logger        *slog.Logger
-    Metrics       Metrics
-    OnDecodeError func(raw []byte, err error)
-    Now           func() time.Time
+    Limits           Limits
+    Logger           *slog.Logger
+    Metrics          Metrics
+    OnDecodeError    func(raw []byte, err error)
+    DecodeErrorQueue int // > 0: OnDecodeError on a goroutine of its own, through a queue
+    Now              func() time.Time
 }
 
 type SubscriptionConfig struct {
@@ -1913,6 +1929,7 @@ const DefaultMaxStreams = 4096
 type SubscriptionCounters struct {
     StreamsRefused     uint64 // frames of a new stream beyond MaxStreams
     CallbacksRecovered uint64 // Handler calls that did not return normally
+    CloseAbandoned     uint64 // CloseContext calls that stopped waiting for the Handler
 }
 
 func NewSubscriber(t Transport, cfg SubscriberConfig) (*Subscriber, error)
@@ -1920,11 +1937,14 @@ func (s *Subscriber) Subscribe(cfg SubscriptionConfig) (*Subscription, error)
 func (s *Subscriber) Run(ctx context.Context) error
 func (s *Subscriber) HandleFrame(raw []byte)
 func (s *Subscriber) Close() error
+func (s *Subscriber) CloseContext(ctx context.Context) error // waits for the Handlers within ctx
 func (s *Subscriber) CallbacksRecovered() uint64 // OnDecodeError and Metrics calls
+func (s *Subscriber) DecodeErrorsDropped() uint64 // with DecodeErrorQueue
 func (sub *Subscription) Events() <-chan Event
 func (sub *Subscription) Supervision() []Supervision
 func (sub *Subscription) Counters() SubscriptionCounters
 func (sub *Subscription) Close() error
+func (sub *Subscription) CloseContext(ctx context.Context) error // waits for the Handler within ctx
 
 type EventKind int // EventMessage, EventTimeout, EventStNumGap, EventSqNumGap,
                    // EventDuplicate, EventOutOfOrder, EventRestart,
@@ -2216,6 +2236,7 @@ type SubscriberConfig struct {
     AcceptSimulation    bool
     SupervisionInterval time.Duration // default 10 ms
     OnDecodeError       func(frame []byte, err error)
+    DecodeErrorQueue    int // > 0: OnDecodeError on a goroutine of its own, through a queue
     Now                 func() time.Time
     Logger              *slog.Logger
     Metrics             Metrics
@@ -2284,6 +2305,7 @@ func (s *Subscriber) HandleFrame(raw []byte)
 func (s *Subscriber) CheckTimeouts()
 func (s *Subscriber) Close() error
 func (s *Subscriber) CallbacksRecovered() uint64 // OnDecodeError and Metrics calls
+func (s *Subscriber) DecodeErrorsDropped() uint64 // with DecodeErrorQueue
 func (sub *Subscription) Events() <-chan Event
 func (sub *Subscription) Samples() <-chan Sample
 func (sub *Subscription) Stats() []Stats
@@ -2298,6 +2320,19 @@ to `Metrics.FrameDropped("streams")`. `OnASDU`, `OnDecodeError` and the
 return normally is logged with its stack at error level and counted, and
 the subscriber goes on. The GOOSE subscriber does the same for frames
 and its `Handler`.
+
+By default `OnDecodeError` runs on the goroutine that received the frame
+(`Run`'s), which receives nothing until it returns. With a positive
+`DecodeErrorQueue` (GOOSE and SV), the calls go through a queue of that
+length to one goroutine of the subscriber, in order, each with its own
+copy of the frame; a call beyond the queue is dropped and counted in
+`DecodeErrorsDropped`. The `Metrics` and `Logger` of a subscription are
+called after its lock is released, so they may call `Supervision`,
+`Stats` or `Counters`. `Close` of a GOOSE subscription (and of the
+subscriber) waits for its `Handler` without a bound; `CloseContext`
+waits only until its context ends, returns the context's error and
+counts `CloseAbandoned`. `l2.Demux.CloseContext` does the same for a
+transport whose `Close` or `Recv` does not return.
 
 ### SCL binding
 
@@ -2404,9 +2439,10 @@ func Open(iface string, opts TransportOptions) (Transport, error)
 func NewDemux(t Transport, queue int) *Demux // queue < 1: DefaultDemuxQueue
 func EtherTypeOf(frame []byte) (uint16, bool)
 func (d *Demux) Port(etherTypes ...uint16) (*DemuxPort, error) // a Transport
-func (d *Demux) Stats() DemuxStats // Received, Unmatched, Overflow
+func (d *Demux) Stats() DemuxStats // Received, Unmatched, Overflow, CloseAbandoned
 func (d *Demux) Err() error
 func (d *Demux) Close() error
+func (d *Demux) CloseContext(ctx context.Context) error // waits for the transport within ctx
 
 type Hub struct { /* in-memory segment */ }
 func NewHub() *Hub

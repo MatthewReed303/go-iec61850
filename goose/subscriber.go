@@ -15,7 +15,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-iec61850/internal/callq"
 	"github.com/otfabric/go-iec61850/internal/goid"
+	"github.com/otfabric/go-iec61850/internal/panicval"
 	"github.com/otfabric/go-iec61850/l2"
 	"github.com/otfabric/go-mms"
 )
@@ -265,6 +267,10 @@ type SubscriptionCounters struct {
 	// return normally. Each is logged at error level with its stack;
 	// the Handler goes on receiving the following events.
 	CallbacksRecovered uint64
+
+	// CloseAbandoned counts the [Subscription.CloseContext] calls that
+	// returned at their context while the Handler's goroutine still ran.
+	CloseAbandoned uint64
 }
 
 // SubscriberConfig configures a [Subscriber].
@@ -287,6 +293,25 @@ type SubscriberConfig struct {
 	// subscriber goes on.
 	OnDecodeError func(raw []byte, err error)
 
+	// DecodeErrorQueue, when positive, makes the subscriber call
+	// OnDecodeError on a goroutine of its own instead of the goroutine
+	// that received the frame (Run's): the calls are queued, at most
+	// DecodeErrorQueue of them, and made one at a time in the order of
+	// the frames; one that arrives while the queue is full is dropped and
+	// counted in [Subscriber.DecodeErrorsDropped]. raw is then a copy
+	// that the call owns. The goroutine is started for a queued call and
+	// ends when the queue is empty; Close does not wait for it, so a call
+	// may run after Close returned. A call that calls runtime.Goexit is
+	// counted in [Subscriber.CallbacksRecovered] and the next call runs
+	// on a new goroutine.
+	//
+	// Zero, the default, calls OnDecodeError on the receiving goroutine,
+	// which receives no frame until the call returns: a callback that
+	// blocks stops the reception of every subscription, and one that
+	// calls runtime.Goexit ends that goroutine (Run does not return).
+	// Negative values are invalid.
+	DecodeErrorQueue int
+
 	// Now returns the current time; nil uses [time.Now].
 	Now func() time.Time
 }
@@ -306,6 +331,10 @@ type Subscriber struct {
 	// recovered counts OnDecodeError and Metrics calls that did not
 	// return normally.
 	recovered atomic.Uint64
+
+	// decodeErrs queues the OnDecodeError calls with
+	// SubscriberConfig.DecodeErrorQueue; nil without.
+	decodeErrs *callq.Queue
 }
 
 // NewSubscriber returns a subscriber reading from t. Call
@@ -320,11 +349,17 @@ func NewSubscriber(t Transport, cfg SubscriberConfig) (*Subscriber, error) {
 	if cfg.Limits.MaxElements <= 0 {
 		cfg.Limits.MaxElements = DefaultLimits.MaxElements
 	}
+	if cfg.DecodeErrorQueue < 0 {
+		return nil, configErr("DecodeErrorQueue", "negative")
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	s := &Subscriber{t: t, cfg: cfg, logger: orDiscard(cfg.Logger)}
 	s.metrics = guardMetrics(cfg.Metrics, s.logger, &s.recovered)
+	if cfg.DecodeErrorQueue > 0 && cfg.OnDecodeError != nil {
+		s.decodeErrs = callq.New(cfg.DecodeErrorQueue, nil)
+	}
 	return s, nil
 }
 
@@ -363,6 +398,7 @@ func (s *Subscriber) Subscribe(cfg SubscriptionConfig) (*Subscription, error) {
 	s.subs = append(s.subs, sub)
 	s.mu.Unlock()
 	if cfg.Handler != nil {
+		sub.handlerDone = make(chan struct{})
 		sub.wg.Go(sub.handleEvents)
 	}
 	s.logger.Info("goose: subscription created", "gocbRef", cfg.GocbRef, "dst", cfg.Dst.String(), "appIDs", cfg.AppIDs)
@@ -452,6 +488,25 @@ func (s *Subscriber) Close() error {
 	return nil
 }
 
+// CloseContext is [Subscriber.Close] with a bound on the waits for the
+// Handlers: it closes every subscription as
+// [Subscription.CloseContext] does, waiting for the Handlers' goroutines
+// only until ctx is done, and then returns ctx's error.
+func (s *Subscriber) CloseContext(ctx context.Context) error {
+	s.mu.Lock()
+	subs := s.subs
+	s.subs = nil
+	s.closed = true
+	s.mu.Unlock()
+	var err error
+	for _, sub := range subs {
+		if e := sub.CloseContext(ctx); e != nil && err == nil {
+			err = e
+		}
+	}
+	return err
+}
+
 func (s *Subscriber) remove(sub *Subscription) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -480,6 +535,11 @@ type Subscription struct {
 	// handlerID identifies the goroutine that calls the Handler, so that
 	// a Close called from the Handler does not wait for itself.
 	handlerID atomic.Uint64
+	// handlerDone is closed when the Handler's goroutine has ended after
+	// the event channel was closed; nil without a Handler.
+	handlerDone chan struct{}
+	// closeAbandoned counts CloseContext calls that stopped waiting.
+	closeAbandoned atomic.Uint64
 }
 
 type stream struct {
@@ -523,7 +583,7 @@ func (sub *Subscription) Counters() SubscriptionCounters {
 	sub.mu.Lock()
 	refused := sub.refused
 	sub.mu.Unlock()
-	return SubscriptionCounters{StreamsRefused: refused, CallbacksRecovered: sub.recovered.Load()}
+	return SubscriptionCounters{StreamsRefused: refused, CallbacksRecovered: sub.recovered.Load(), CloseAbandoned: sub.closeAbandoned.Load()}
 }
 
 // handleEvents hands the queued events to the Handler until the queue is
@@ -544,6 +604,7 @@ func (sub *Subscription) handleEvents() {
 		sub.callHandler(ev)
 	}
 	returned = true
+	close(sub.handlerDone)
 }
 
 // callHandler hands ev to the Handler. A call that does not return
@@ -554,22 +615,51 @@ func (sub *Subscription) callHandler(ev Event) {
 		if r := recover(); r != nil {
 			sub.recovered.Add(1)
 			sub.s.logger.Error("goose: Handler callback recovered", "gocbRef", ev.State.Stream.GocbRef,
-				"kind", ev.Kind.String(), "value", r, "stack", string(debug.Stack()))
+				"kind", ev.Kind.String(), "value", panicval.String(r), "stack", string(debug.Stack()))
 		}
 	}()
 	sub.cfg.Handler(ev)
 }
 
-// callOnDecodeError calls OnDecodeError and recovers a call that does
-// not return normally.
+// callOnDecodeError calls OnDecodeError, on the receiving goroutine or,
+// with DecodeErrorQueue, through the queue with a copy of raw.
 func (s *Subscriber) callOnDecodeError(raw []byte, err error) {
+	if q := s.decodeErrs; q != nil {
+		owned := slices.Clone(raw)
+		q.Put(func() { s.runOnDecodeError(owned, err) })
+		return
+	}
+	s.runOnDecodeError(raw, err)
+}
+
+// runOnDecodeError makes one OnDecodeError call. A call that does not
+// return normally is logged and counted: a panic is recovered; a
+// runtime.Goexit cannot be stopped and ends the goroutine.
+func (s *Subscriber) runOnDecodeError(raw []byte, err error) {
+	normal := false
 	defer func() {
 		if r := recover(); r != nil {
 			s.recovered.Add(1)
-			s.logger.Error("goose: OnDecodeError callback recovered", "value", r, "stack", string(debug.Stack()))
+			s.logger.Error("goose: OnDecodeError callback recovered", "value", panicval.String(r), "stack", string(debug.Stack()))
+			return
+		}
+		if !normal {
+			s.recovered.Add(1)
+			s.logger.Error("goose: OnDecodeError callback called runtime.Goexit")
 		}
 	}()
 	s.cfg.OnDecodeError(raw, err)
+	normal = true
+}
+
+// DecodeErrorsDropped returns the number of OnDecodeError calls dropped
+// because the queue of [SubscriberConfig.DecodeErrorQueue] was full;
+// zero without a queue.
+func (s *Subscriber) DecodeErrorsDropped() uint64 {
+	if q := s.decodeErrs; q != nil {
+		return q.Dropped()
+	}
+	return 0
 }
 
 // Close removes the subscription, stops its timers and closes the event
@@ -581,13 +671,52 @@ func (s *Subscriber) callOnDecodeError(raw []byte, err error) {
 // Handler after the current call returns, and the goroutine ends then. A
 // Close from another goroutine waits for that. Close is safe to call more
 // than once and from multiple goroutines.
+//
+// Close waits for the Handler without a bound: a Handler that does not
+// return keeps Close from returning. [Subscription.CloseContext] bounds
+// the wait.
 func (sub *Subscription) Close() error {
 	sub.s.remove(sub)
 	sub.close()
 	return nil
 }
 
+// CloseContext is [Subscription.Close] with a bound on the wait for the
+// Handler: it waits for the Handler's goroutine only until ctx is done.
+// It then returns ctx's error and counts the call in
+// SubscriptionCounters.CloseAbandoned; the subscription is closed all the
+// same (no event is queued any more), and the Handler's goroutine hands
+// the events still queued to the Handler and ends once the Handler
+// returns. Called from the Handler, CloseContext returns at once, as
+// Close does. Without a Handler there is nothing to wait for.
+func (sub *Subscription) CloseContext(ctx context.Context) error {
+	sub.s.remove(sub)
+	sub.shut()
+	if sub.handlerDone == nil || goid.ID() == sub.handlerID.Load() {
+		return nil
+	}
+	select {
+	case <-sub.handlerDone:
+		return nil
+	case <-ctx.Done():
+		sub.closeAbandoned.Add(1)
+		return ctx.Err()
+	}
+}
+
 func (sub *Subscription) close() {
+	sub.shut()
+	if goid.ID() == sub.handlerID.Load() {
+		// Called from the Handler: its goroutine ends when the Handler
+		// returns. (Without a Handler handlerID is zero, which is no
+		// goroutine's identifier, and there is nothing to wait for.)
+		return
+	}
+	sub.wg.Wait()
+}
+
+// shut closes the subscription without waiting for the Handler.
+func (sub *Subscription) shut() {
 	sub.closeOnce.Do(func() {
 		sub.mu.Lock()
 		sub.closed = true
@@ -600,13 +729,6 @@ func (sub *Subscription) close() {
 		sub.mu.Unlock()
 		close(sub.done)
 	})
-	if goid.ID() == sub.handlerID.Load() {
-		// Called from the Handler: its goroutine ends when the Handler
-		// returns. (Without a Handler handlerID is zero, which is no
-		// goroutine's identifier, and there is nothing to wait for.)
-		return
-	}
-	sub.wg.Wait()
 }
 
 func (sub *Subscription) matches(f *Frame) bool {
@@ -626,35 +748,101 @@ func (sub *Subscription) matches(f *Frame) bool {
 	return true
 }
 
+// observations holds the Metrics calls and log lines of one frame or one
+// timeout of a subscription. They are taken while sub.mu is held and made
+// by report once it is released, so that the application's Metrics and
+// slog.Handler never run under sub.mu (they may call Supervision or
+// Counters). It lives on the caller's stack: a frame allocates nothing
+// for it.
+type observations struct {
+	events  [4]eventObservation // a frame emits at most 4 events (process)
+	n       int
+	more    []eventObservation // never used while process emits at most 4
+	dropped string             // the FrameDropped reason, "" for none
+
+	refused    bool // log the first frame refused at MaxStreams
+	maxStreams int
+	key        StreamKey
+	timeout    bool // log the expiry of timeAllowedToLive of key
+}
+
+type eventObservation struct {
+	gocbRef string
+	kind    EventKind
+	dropped bool
+}
+
+func (o *observations) event(e eventObservation) {
+	if o.n < len(o.events) {
+		o.events[o.n] = e
+		o.n++
+		return
+	}
+	o.more = append(o.more, e)
+}
+
+// report makes the observations; sub.mu is not held.
+func (o *observations) report(s *Subscriber) {
+	for _, e := range o.events[:o.n] {
+		e.report(s)
+	}
+	for _, e := range o.more {
+		e.report(s)
+	}
+	if o.dropped != "" {
+		s.metrics.FrameDropped(o.dropped)
+	}
+	if o.refused {
+		s.logger.Warn("goose: subscription supervises MaxStreams streams, frames of further streams are dropped",
+			"maxStreams", o.maxStreams, "gocbRef", o.key.GocbRef, "src", o.key.Src.String())
+	}
+	if o.timeout {
+		s.logger.Warn("goose: timeAllowedToLive expired", "gocbRef", o.key.GocbRef, "src", o.key.Src.String())
+	}
+}
+
+func (e eventObservation) report(s *Subscriber) {
+	s.metrics.Event(e.gocbRef, e.kind, e.dropped)
+	if e.dropped {
+		s.logger.Warn("goose: event queue full, event dropped", "gocbRef", e.gocbRef, "kind", e.kind.String())
+	}
+}
+
 // emit queues an event; the caller holds sub.mu.
-func (sub *Subscription) emit(st *stream, ev Event) {
+func (sub *Subscription) emit(st *stream, ev Event, o *observations) {
 	if sub.closed {
 		return
 	}
 	ev.State = st.sup
 	select {
 	case sub.events <- ev:
-		sub.s.metrics.Event(st.sup.Stream.GocbRef, ev.Kind, false)
+		o.event(eventObservation{gocbRef: st.sup.Stream.GocbRef, kind: ev.Kind})
 	default:
 		st.sup.DroppedEvents++
-		sub.s.metrics.Event(st.sup.Stream.GocbRef, ev.Kind, true)
-		sub.s.logger.Warn("goose: event queue full, event dropped", "gocbRef", st.sup.Stream.GocbRef, "kind", ev.Kind.String())
+		o.event(eventObservation{gocbRef: st.sup.Stream.GocbRef, kind: ev.Kind, dropped: true})
 	}
 }
 
 // setStatus updates the status and emits EventSupervision on change.
-func (sub *Subscription) setStatus(st *stream, s Status, now time.Time, f *Frame) {
+func (sub *Subscription) setStatus(st *stream, s Status, now time.Time, f *Frame, o *observations) {
 	st.sup.Status = s
 	st.sup.St = s == StatusOK
 	if s != st.lastSent {
 		st.lastSent = s
-		sub.emit(st, Event{Kind: EventSupervision, Received: now, Frame: f})
+		sub.emit(st, Event{Kind: EventSupervision, Received: now, Frame: f}, o)
 	}
 }
 
+// process supervises one frame of the subscription.
 func (sub *Subscription) process(f *Frame, now time.Time) {
+	var o observations
 	sub.mu.Lock()
-	defer sub.mu.Unlock()
+	sub.processLocked(f, now, &o)
+	sub.mu.Unlock()
+	o.report(sub.s)
+}
+
+func (sub *Subscription) processLocked(f *Frame, now time.Time, o *observations) {
 	if sub.closed {
 		return
 	}
@@ -662,7 +850,7 @@ func (sub *Subscription) process(f *Frame, now time.Time) {
 	// subscription does not accept is dropped before it can create a
 	// stream, so it takes none of the MaxStreams slots.
 	if f.Simulation && !sub.cfg.AcceptSimulation {
-		sub.s.metrics.FrameDropped("simulation")
+		o.dropped = "simulation"
 		return
 	}
 	key := StreamKey{Src: f.Src, AppID: f.AppID, GocbRef: f.PDU.GocbRef}
@@ -674,10 +862,9 @@ func (sub *Subscription) process(f *Frame, now time.Time) {
 			sub.refused++
 			if !sub.refusedLogged {
 				sub.refusedLogged = true
-				sub.s.logger.Warn("goose: subscription supervises MaxStreams streams, frames of further streams are dropped",
-					"maxStreams", sub.cfg.MaxStreams, "gocbRef", key.GocbRef, "src", key.Src.String())
+				o.refused, o.maxStreams, o.key = true, sub.cfg.MaxStreams, key
 			}
-			sub.s.metrics.FrameDropped("streams")
+			o.dropped = "streams"
 			return
 		}
 		st = &stream{sup: Supervision{Stream: key, ConfRevNum: sub.cfg.ConfRev}}
@@ -688,7 +875,7 @@ func (sub *Subscription) process(f *Frame, now time.Time) {
 		st.simSeen = true
 		st.sup.SimSt = true
 	} else if st.simSeen && sub.cfg.AcceptSimulation {
-		sub.s.metrics.FrameDropped("simulation")
+		o.dropped = "simulation"
 		return
 	}
 
@@ -706,8 +893,8 @@ func (sub *Subscription) process(f *Frame, now time.Time) {
 		if errors.Is(verr, ErrNeedsCommissioning) {
 			status = StatusNeedsCommissioning
 		}
-		sub.emit(st, Event{Kind: EventInvalid, Received: now, Frame: f, Err: verr, PrevStNum: st.sup.LastStNum, PrevSqNum: st.sup.LastSqNum})
-		sub.setStatus(st, status, now, f)
+		sub.emit(st, Event{Kind: EventInvalid, Received: now, Frame: f, Err: verr, PrevStNum: st.sup.LastStNum, PrevSqNum: st.sup.LastSqNum}, o)
+		sub.setStatus(st, status, now, f, o)
 		return
 	}
 	st.sup.LastErr = nil
@@ -734,8 +921,8 @@ func (sub *Subscription) process(f *Frame, now time.Time) {
 			switch {
 			case p.SqNum == prevSq:
 				st.sup.Duplicates++
-				sub.emit(st, withKind(base, EventDuplicate))
-				sub.setStatus(st, StatusOK, now, f)
+				sub.emit(st, withKind(base, EventDuplicate), o)
+				sub.setStatus(st, StatusOK, now, f, o)
 				return
 			case seqAfter(p.SqNum, prevSq):
 				if p.SqNum != nextSeq(prevSq) {
@@ -744,8 +931,8 @@ func (sub *Subscription) process(f *Frame, now time.Time) {
 				}
 			default:
 				st.sup.OutOfOrder++
-				sub.emit(st, withKind(base, EventOutOfOrder))
-				sub.setStatus(st, StatusOK, now, f)
+				sub.emit(st, withKind(base, EventOutOfOrder), o)
+				sub.setStatus(st, StatusOK, now, f, o)
 				return
 			}
 		case p.StNum == nextSeq(prevSt):
@@ -778,8 +965,8 @@ func (sub *Subscription) process(f *Frame, now time.Time) {
 			newState = true
 		default:
 			st.sup.OutOfOrder++
-			sub.emit(st, withKind(base, EventOutOfOrder))
-			sub.setStatus(st, StatusOK, now, f)
+			sub.emit(st, withKind(base, EventOutOfOrder), o)
+			sub.setStatus(st, StatusOK, now, f, o)
 			return
 		}
 	}
@@ -790,14 +977,14 @@ func (sub *Subscription) process(f *Frame, now time.Time) {
 	if newState {
 		st.sup.StateChanges++
 	}
-	sub.setStatus(st, StatusOK, now, f)
+	sub.setStatus(st, StatusOK, now, f, o)
 	for _, k := range extra {
-		sub.emit(st, withKind(base, k))
+		sub.emit(st, withKind(base, k), o)
 	}
 	if newState || !sub.cfg.OnlyStateChanges {
 		ev := withKind(base, EventMessage)
 		ev.NewState = newState
-		sub.emit(st, ev)
+		sub.emit(st, ev, o)
 	}
 }
 
@@ -867,18 +1054,24 @@ func (sub *Subscription) armTimer(key StreamKey, st *stream) {
 }
 
 func (sub *Subscription) expire(key StreamKey, gen uint64) {
+	now := sub.s.cfg.Now() // the clock may be the application's: not under sub.mu
+	var o observations
 	sub.mu.Lock()
-	defer sub.mu.Unlock()
+	sub.expireLocked(key, gen, now, &o)
+	sub.mu.Unlock()
+	o.report(sub.s)
+}
+
+func (sub *Subscription) expireLocked(key StreamKey, gen uint64, now time.Time, o *observations) {
 	st := sub.streams[key]
 	if sub.closed || st == nil || st.gen != gen {
 		return
 	}
-	now := sub.s.cfg.Now()
 	st.sup.Timeouts++
 	st.timer = nil
-	sub.emit(st, Event{Kind: EventTimeout, Received: now, PrevStNum: st.sup.LastStNum, PrevSqNum: st.sup.LastSqNum})
-	sub.setStatus(st, StatusTimeout, now, nil)
-	sub.s.logger.Warn("goose: timeAllowedToLive expired", "gocbRef", key.GocbRef, "src", key.Src.String())
+	sub.emit(st, Event{Kind: EventTimeout, Received: now, PrevStNum: st.sup.LastStNum, PrevSqNum: st.sup.LastSqNum}, o)
+	sub.setStatus(st, StatusTimeout, now, nil, o)
+	o.timeout, o.key = true, key
 }
 
 // MatchesType reports whether v conforms to the MMS type ts. Sizes are

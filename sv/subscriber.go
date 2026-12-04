@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-iec61850/internal/callq"
+	"github.com/otfabric/go-iec61850/internal/panicval"
 	"github.com/otfabric/go-iec61850/l2"
 )
 
@@ -50,6 +52,25 @@ type SubscriberConfig struct {
 	// stack and counted in [Subscriber.CallbacksRecovered], and the
 	// subscriber goes on.
 	OnDecodeError func(raw []byte, err error)
+
+	// DecodeErrorQueue, when positive, makes the subscriber call
+	// OnDecodeError on a goroutine of its own instead of the goroutine
+	// that received the frame (Run's): the calls are queued, at most
+	// DecodeErrorQueue of them, and made one at a time in the order of
+	// the frames; one that arrives while the queue is full is dropped and
+	// counted in [Subscriber.DecodeErrorsDropped]. raw is then a copy
+	// that the call owns. The goroutine is started for a queued call and
+	// ends when the queue is empty; Close does not wait for it, so a call
+	// may run after Close returned. A call that calls runtime.Goexit is
+	// counted in [Subscriber.CallbacksRecovered] and the next call runs
+	// on a new goroutine.
+	//
+	// Zero, the default, calls OnDecodeError on the receiving goroutine,
+	// which receives no frame until the call returns: a callback that
+	// blocks stops the reception of every subscription, and one that
+	// calls runtime.Goexit ends that goroutine (Run does not return).
+	// Negative values are invalid.
+	DecodeErrorQueue int
 
 	// Now is the clock (default time.Now).
 	Now func() time.Time
@@ -337,6 +358,10 @@ type Subscriber struct {
 	// return normally.
 	recovered atomic.Uint64
 
+	// decodeErrs queues the OnDecodeError calls with
+	// SubscriberConfig.DecodeErrorQueue; nil without.
+	decodeErrs *callq.Queue
+
 	// Receive-goroutine state.
 	frame Frame
 	smp   Sample
@@ -354,6 +379,9 @@ func NewSubscriber(t Transport, cfg SubscriberConfig) (*Subscriber, error) {
 	if cfg.Limits.MaxASDUs < 0 || cfg.Limits.MaxSample < 0 {
 		return nil, configErr("Limits", "negative limit")
 	}
+	if cfg.DecodeErrorQueue < 0 {
+		return nil, configErr("DecodeErrorQueue", "negative")
+	}
 	if cfg.SupervisionInterval <= 0 {
 		cfg.SupervisionInterval = 10 * time.Millisecond
 	}
@@ -362,6 +390,9 @@ func NewSubscriber(t Transport, cfg SubscriberConfig) (*Subscriber, error) {
 	}
 	s := &Subscriber{t: t, cfg: cfg, logger: orDiscard(cfg.Logger), done: make(chan struct{})}
 	s.metrics = guardMetrics(cfg.Metrics, s.logger, &s.recovered)
+	if cfg.DecodeErrorQueue > 0 && cfg.OnDecodeError != nil {
+		s.decodeErrs = callq.New(cfg.DecodeErrorQueue, nil)
+	}
 	return s, nil
 }
 
@@ -897,18 +928,22 @@ func (sub *Subscription) checkTimeouts(now time.Time) {
 
 func (sub *Subscription) emit(ev Event) {
 	sub.mu.Lock()
-	defer sub.mu.Unlock()
 	if sub.closed {
+		sub.mu.Unlock()
 		return
 	}
 	// Non-blocking send under the lock, so shut cannot close the
 	// channel concurrently.
+	dropped := false
 	select {
 	case sub.events <- ev:
-		sub.s.metrics.Event(ev.Stream.SvID, ev.Kind, false)
 	default:
-		sub.s.metrics.Event(ev.Stream.SvID, ev.Kind, true)
+		dropped = true
 	}
+	sub.mu.Unlock()
+	// The application's Metrics runs without sub.mu: it may call Stats
+	// or Counters.
+	sub.s.metrics.Event(ev.Stream.SvID, ev.Kind, dropped)
 }
 
 // callOnASDU hands smp to OnASDU. A call that does not return normally
@@ -924,20 +959,49 @@ func (sub *Subscription) callOnASDU(smp *Sample) {
 func (sub *Subscription) recoverOnASDU(smp *Sample) {
 	if r := recover(); r != nil {
 		sub.recovered.Add(1)
-		sub.s.logger.Error("sv: OnASDU callback recovered", "stream", smp.Stream.String(), "value", r, "stack", string(debug.Stack()))
+		sub.s.logger.Error("sv: OnASDU callback recovered", "stream", smp.Stream.String(), "value", panicval.String(r), "stack", string(debug.Stack()))
 	}
 }
 
-// callOnDecodeError calls OnDecodeError and recovers a call that does
-// not return normally.
+// callOnDecodeError calls OnDecodeError, on the receiving goroutine or,
+// with DecodeErrorQueue, through the queue with a copy of raw.
 func (s *Subscriber) callOnDecodeError(raw []byte, err error) {
+	if q := s.decodeErrs; q != nil {
+		owned := slices.Clone(raw)
+		q.Put(func() { s.runOnDecodeError(owned, err) })
+		return
+	}
+	s.runOnDecodeError(raw, err)
+}
+
+// runOnDecodeError makes one OnDecodeError call. A call that does not
+// return normally is logged and counted: a panic is recovered; a
+// runtime.Goexit cannot be stopped and ends the goroutine.
+func (s *Subscriber) runOnDecodeError(raw []byte, err error) {
+	normal := false
 	defer func() {
 		if r := recover(); r != nil {
 			s.recovered.Add(1)
-			s.logger.Error("sv: OnDecodeError callback recovered", "value", r, "stack", string(debug.Stack()))
+			s.logger.Error("sv: OnDecodeError callback recovered", "value", panicval.String(r), "stack", string(debug.Stack()))
+			return
+		}
+		if !normal {
+			s.recovered.Add(1)
+			s.logger.Error("sv: OnDecodeError callback called runtime.Goexit")
 		}
 	}()
 	s.cfg.OnDecodeError(raw, err)
+	normal = true
+}
+
+// DecodeErrorsDropped returns the number of OnDecodeError calls dropped
+// because the queue of [SubscriberConfig.DecodeErrorQueue] was full;
+// zero without a queue.
+func (s *Subscriber) DecodeErrorsDropped() uint64 {
+	if q := s.decodeErrs; q != nil {
+		return q.Dropped()
+	}
+	return 0
 }
 
 // Counters returns the counters of the subscription as a whole.

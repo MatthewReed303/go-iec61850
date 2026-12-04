@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
@@ -58,6 +60,23 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.WaitFor(t, "SPCSO1 operated: true", time.Second)
+
+	// The process values change on the ticks: GGIO1.Ind1 turns true on
+	// the tenth.
+	ind1, _ := iec61850.ParseRef("DemoIEDLD1/GGIO1.Ind1.stVal[ST]")
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		v, err := c.Read(ctx, ind1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if on, _ := v.Bool(); on {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("GGIO1.Ind1 not updated")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	_ = c.Close(ctx)
 
 	select {
@@ -75,4 +94,50 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	out.WaitFor(t, "shut down", 0)
+}
+
+// TestWait_ShutdownWhenServeReturnsFirst: once ctx is cancelled, the
+// result of ListenAndServe (the cancellation) and ctx.Done are ready
+// together and select picks either. Each round makes both ready; every
+// one must end as a shutdown. An error other than the cancellation is
+// returned.
+func TestWait_ShutdownWhenServeReturnsFirst(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := range 1000 {
+		serveErr := make(chan error, 1)
+		serveErr <- ctx.Err()
+		var out bytes.Buffer
+		if err := wait(ctx, serveErr, nil, &out, func(int) {}); err != nil {
+			t.Fatalf("round %d: wait = %v, want nil after a cancelled ctx", i, err)
+		}
+		if out.String() != "shut down\n" {
+			t.Fatalf("round %d: output %q, want \"shut down\"", i, out.String())
+		}
+	}
+
+	// A tick updates; ListenAndServe's error then ends the wait.
+	tick := make(chan time.Time, 1)
+	tick <- time.Now()
+	serveErr := make(chan error, 1)
+	var ticks []int
+	stopped := errors.New("stopped")
+	if err := wait(context.Background(), serveErr, tick, io.Discard, func(n int) {
+		ticks = append(ticks, n)
+		serveErr <- stopped
+	}); !errors.Is(err, stopped) || len(ticks) != 1 || ticks[0] != 1 {
+		t.Errorf("wait = %v after ticks %v, want the error of ListenAndServe after tick 1", err, ticks)
+	}
+
+	failed := errors.New("listener failed")
+	for _, c := range []struct {
+		name string
+		ctx  context.Context
+	}{{"cancelled", ctx}, {"running", context.Background()}} {
+		serveErr := make(chan error, 1)
+		serveErr <- failed
+		if err := wait(c.ctx, serveErr, nil, io.Discard, func(int) {}); !errors.Is(err, failed) {
+			t.Errorf("%s: wait = %v, want the error of ListenAndServe", c.name, err)
+		}
+	}
 }

@@ -364,6 +364,30 @@ from a peer stack is listed in [INTEROP.md](INTEROP.md) and
   documented and verified with race-detector stress tests.
 - **Server.Model() returns shared state** — the returned model pointer must
   not be mutated after server creation.
+- **Application code on shared goroutines by default** — for compatibility
+  on v1 the defaults are kept, and the bounded behaviour is opt-in:
+  - the client's report callbacks (`OnOverflow`, the wait of
+    `OverflowBlock` for a consumer) run on go-mms's reader unless
+    `DialOptions.MMS.ReportQueue` is set; on the reader a callback that
+    blocks holds every response of the association (API.md,
+    "Report subscription");
+  - the GOOSE and SV `OnDecodeError` run on the receiving goroutine unless
+    `SubscriberConfig.DecodeErrorQueue` is set;
+  - `Close` of a GOOSE subscription or subscriber waits for a `Handler`
+    without a bound, and `l2.Demux.Close` for its transport's `Close` and
+    `Recv`; `CloseContext` bounds the wait.
+- **Close of the server and its control tasks** — `Server.Close` waits up
+  to 5 seconds for the background tasks of controls (`OnExecute`, a
+  time-activated operate and its checks), and `Shutdown` within its
+  context; neither waits for the task it is called on, which it
+  recognises by the goroutine. A `Close` called from a goroutine that
+  such a task waits for is not recognised: it waits for that task until
+  its bound. Not waiting for a task that is already in application code
+  when `Close` is called, whatever goroutine calls it, would change what
+  `Close` waits for, and is not done on v1. `Shutdown` called from a
+  callback on a request's goroutine with a context that is not the
+  callback's, nor derived from it, waits for that request until the
+  context ends (see `ControlHandler` and `SettingGroupHandler`).
 
 ## Interoperability
 

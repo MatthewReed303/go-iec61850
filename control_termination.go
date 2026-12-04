@@ -174,6 +174,14 @@ func (c *Client) handleControlReport(report *mms.InformationReportIndication) bo
 		return false
 	}
 
+	// The Debug lines are written once ctlMu is released: the
+	// application's slog.Handler never runs under it.
+	var debug func()
+	defer func() {
+		if debug != nil {
+			debug()
+		}
+	}()
 	c.ctlMu.Lock()
 	defer c.ctlMu.Unlock()
 	if operIdx < 0 {
@@ -187,7 +195,8 @@ func (c *Client) handleControlReport(report *mms.InformationReportIndication) bo
 				w.lae = lae
 			}
 		}
-		c.logger.Debug("iec61850: LastApplError", "cntrlObj", cntrlObjOf(lae))
+		cntrlObj := cntrlObjOf(lae)
+		debug = func() { c.logger.Debug("iec61850: LastApplError", "cntrlObj", cntrlObj) }
 		return true
 	}
 
@@ -195,7 +204,7 @@ func (c *Client) handleControlReport(report *mms.InformationReportIndication) bo
 	key := controlKey(string(v.Domain), string(v.ItemID))
 	ws := c.ctlWaiters[key]
 	if len(ws) == 0 {
-		c.logger.Debug("iec61850: CommandTermination without a waiter", "oper", key)
+		debug = func() { c.logger.Debug("iec61850: CommandTermination without a waiter", "oper", key) }
 		return true
 	}
 	// The Oper of the termination carries the ctlNum of the operate it
