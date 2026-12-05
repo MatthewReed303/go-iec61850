@@ -31,7 +31,6 @@ type gate struct {
 	mu      sync.Mutex
 	held    int
 	maxHeld int
-	calls   int
 }
 
 func newGate() *gate { return &gate{release: make(chan struct{})} }
@@ -41,7 +40,6 @@ func (g *gate) wait() {
 		return
 	}
 	g.mu.Lock()
-	g.calls++
 	g.held++
 	g.maxHeld = max(g.maxHeld, g.held)
 	g.mu.Unlock()
@@ -51,10 +49,11 @@ func (g *gate) wait() {
 	g.mu.Unlock()
 }
 
-func (g *gate) stats() (calls, maxHeld int) {
+// maxHeldCalls returns how many calls were held at once at most.
+func (g *gate) maxHeldCalls() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.calls, g.maxHeld
+	return g.maxHeld
 }
 
 // open releases every held call and lets later calls through.
@@ -155,7 +154,7 @@ func TestWorkers_SubscriberObservationsOffWorkers(t *testing.T) {
 				if sups := sub.Supervision(); len(sups) != 1 || sups[0].Status != StatusTimeout || sups[0].Timeouts != 1 {
 					t.Errorf("supervision %+v after timeAllowedToLive, want a timeout", sups)
 				}
-				if _, held := g.stats(); held > 1 {
+				if held := g.maxHeldCalls(); held > 1 {
 					t.Errorf("the %s held %d goroutines at once, want at most 1", o.name, held)
 				}
 				g.open()
@@ -232,7 +231,7 @@ func TestWorkers_PublisherObservationsOffWorkers(t *testing.T) {
 						t.Errorf("Publish is held by the %s", o.name)
 					}
 				}
-				if _, held := g.stats(); held > 1 {
+				if held := g.maxHeldCalls(); held > 1 {
 					t.Errorf("the %s held %d goroutines at once, want at most 1", o.name, held)
 				}
 				g.open()

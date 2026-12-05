@@ -33,11 +33,25 @@ func (p *lockedProbe) probe() {
 		return
 	}
 	p.n.Add(1)
-	if sub.mu.TryLock() {
-		sub.mu.Unlock()
-		return
+	if !lockFreeWithin(&sub.mu) {
+		p.held.Add(1)
 	}
-	p.held.Add(1)
+}
+
+// lockFreeWithin reports whether mu can be taken within a second. A hook
+// called with mu held by its own goroutine never can; since v1.32.0 the
+// Metrics, Logger and clock run on goroutines of their own, where the
+// receiving goroutine may hold mu for a moment.
+func lockFreeWithin(mu *sync.Mutex) bool {
+	deadline := time.Now().Add(time.Second)
+	for !mu.TryLock() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mu.Unlock()
+	return true
 }
 
 func (p *lockedProbe) check(t *testing.T, what string) {

@@ -46,7 +46,7 @@ func BenchmarkObservedPublisherFrame(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 	t0 := time.Now()
 	b.ReportAllocs()
 	b.ResetTimer()

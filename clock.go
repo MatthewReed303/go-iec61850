@@ -138,6 +138,9 @@ type sampledClock struct{ s *stamp.Sampler }
 
 func newSampledClock(c Clock) sampledClock {
 	read := stampFunc(c)
+	if gc, ok := c.(*guardedClock); ok {
+		read = gc.sample // a call that fails fails the reading
+	}
 	return sampledClock{s: stamp.NewWait(read, encodeTimeQuality(systemClockQuality), serverClockFirstWait).Prime()}
 }
 

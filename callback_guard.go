@@ -445,6 +445,38 @@ func (c *guardedClock) Now() (t time.Time) {
 	return c.c.Now()
 }
 
+// errClockFailed tells the server's sampler that a reading failed.
+var errClockFailed = errors.New("iec61850: Clock did not return normally")
+
+// sample is one reading of the Clock for the server's sampler. A call
+// that does not return normally is logged and counted as by Now and
+// Quality, and then fails the reading: the sampler keeps its previous
+// reading (or stamps the host time, not synchronised) and calls the
+// Clock again stamp.Refresh later. Since v1.32.0.
+func (c *guardedClock) sample() (time.Time, uint8) {
+	callback, normal := "Clock.Now", false
+	t, q := func() (time.Time, uint8) {
+		defer func() {
+			if !normal {
+				if r := recover(); r != nil {
+					_ = c.g.recovered(callback, r) // here, with the Clock's frames in the stack
+				} else {
+					c.g.exited(callback) // runtime.Goexit: the reading fails as the goroutine ends
+				}
+			}
+		}()
+		t := c.c.Now()
+		callback = "Clock.Quality"
+		q := encodeTimeQuality(c.c.Quality())
+		normal = true
+		return t, q
+	}()
+	if !normal {
+		panic(errClockFailed)
+	}
+	return t, q
+}
+
 func (c *guardedClock) Quality() (q TimeQuality) {
 	defer func() {
 		if r := recover(); r != nil {

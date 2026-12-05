@@ -31,11 +31,9 @@ func (m *lockMetrics) Event(string, EventKind, bool) {
 		return
 	}
 	m.n.Add(1)
-	if sub.mu.TryLock() {
-		sub.mu.Unlock()
-		return
+	if !lockFreeWithin(&sub.mu) {
+		m.held.Add(1)
 	}
-	m.held.Add(1)
 }
 
 // C1, C2, C8 (IEC-6): Metrics.Event is called without the subscription's
@@ -187,11 +185,25 @@ func (pr *pubProbe) check(hook string) {
 		return
 	}
 	pr.calls.Add(1)
-	if !p.mu.TryLock() {
+	if !lockFreeWithin(&p.mu) {
 		pr.held.Store(hook, true)
-		return
 	}
-	p.mu.Unlock()
+}
+
+// lockFreeWithin reports whether mu can be taken within a second. A hook
+// called with mu held by its own goroutine never can; since v1.32.0 the
+// Metrics, Logger and clocks run on goroutines of their own, where the
+// sending goroutine may hold mu for a moment.
+func lockFreeWithin(mu *sync.Mutex) bool {
+	deadline := time.Now().Add(time.Second)
+	for !mu.TryLock() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mu.Unlock()
+	return true
 }
 
 func (pr *pubProbe) FrameSent(string, int)   { pr.check("Metrics.FrameSent") }
