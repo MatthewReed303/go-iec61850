@@ -842,19 +842,11 @@ func (s *Server) close(ctx context.Context) error {
 	// The publishers' goroutines are waited for within ctx: an SV
 	// publisher's Transport or Source that does not return is abandoned
 	// (before v1.32.0 Close waited for it without a bound).
-	if s.gooseEngine != nil {
-		if gerr := s.gooseEngine.stop(ctx); gerr != nil {
-			s.logger.Warn("iec61850: close stopped waiting for the GOOSE publishers", "error", gerr)
+	for _, e := range s.publishingEngines() {
+		if perr := e.stop(ctx); perr != nil {
+			s.logger.Warn("iec61850: close stopped waiting for the publishers", "engine", e.name, "error", perr)
 			if err == nil {
-				err = gerr
-			}
-		}
-	}
-	if s.svEngine != nil {
-		if serr := s.svEngine.stop(ctx); serr != nil {
-			s.logger.Warn("iec61850: close stopped waiting for the SV publishers", "error", serr)
-			if err == nil {
-				err = serr
+				err = perr
 			}
 		}
 	}
@@ -875,6 +867,24 @@ func (s *Server) close(ctx context.Context) error {
 	// that does not return holds only this wait (since v1.32.0).
 	_ = s.FlushLogs(ctx)
 	return err
+}
+
+// publishingEngine is an engine whose publishers Close stops.
+type publishingEngine struct {
+	name string
+	stop func(context.Context) error
+}
+
+// publishingEngines returns the GOOSE and SV engines that are enabled.
+func (s *Server) publishingEngines() []publishingEngine {
+	var out []publishingEngine
+	if s.gooseEngine != nil {
+		out = append(out, publishingEngine{"GOOSE", s.gooseEngine.stop})
+	}
+	if s.svEngine != nil {
+		out = append(out, publishingEngine{"SV", s.svEngine.stop})
+	}
+	return out
 }
 
 // Shutdown stops the server gracefully: it closes the listeners of

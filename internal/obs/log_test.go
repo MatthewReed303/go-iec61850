@@ -91,7 +91,7 @@ func TestLogs_DeliversOffTheCallerAndDerivesOnce(t *testing.T) {
 		h := newAppHandler()
 		x := NewLogs(slog.New(h), nil)
 		l := x.Logger().With("k", "v").WithGroup("g")
-		if l != l.WithGroup("") || x.Logger().Handler().WithAttrs(nil) != x.Logger().Handler() {
+		if hd := x.Logger().Handler(); l != l.WithGroup("") || hd.WithAttrs(nil) != hd || hd.WithGroup("") != hd {
 			t.Error("an empty group or attribute list derives a new handler")
 		}
 		if h.derives.Load() != 0 {
