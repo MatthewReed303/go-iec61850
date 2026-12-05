@@ -34,16 +34,19 @@ package interop
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1071,6 +1074,69 @@ type goIEDServer struct {
 	srv  *iec61850.Server
 }
 
+// goIEDLogger returns the logger of a go-iec61850 test server and of its
+// listener. What they log is written to the test's log when the test
+// fails, so that a peer adapter that cannot connect or loses its
+// association shows the server's side: whether its connection arrived,
+// its handshake, the association and how it ended.
+func goIEDLogger(t *testing.T) *slog.Logger {
+	t.Helper()
+	w := &syncBuffer{}
+	// Registered before the server's cleanup, so it runs after the server
+	// is closed and its log queue flushed.
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("go-iec61850 server log:\n%s", w.String())
+		}
+	})
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
+
+// syncBuffer is a bytes.Buffer safe for concurrent use.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// serveGoIED serves srv on an ISO listener on a port of its own, bound
+// before it returns: a peer that dials the port once serveGoIED returned is
+// accepted by the kernel and handshaken by the listener whether or not
+// ListenAndServe has reached Accept. When the test fails, the listener's
+// counts (refused, handshaking, admitted) are logged with the server's log.
+func serveGoIED(t *testing.T, srv *iec61850.Server, log *slog.Logger, lnOpts ...iso.Option) *goIEDServer {
+	t.Helper()
+	ln, err := iso.Listen("0.0.0.0:0", append(lnOpts, iso.WithLogger(log))...)
+	if err != nil {
+		t.Fatalf("iso.Listen: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { _ = srv.ListenAndServe(ctx, ln) }()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	t.Cleanup(func() {
+		cancel()
+		srv.Close()
+		if t.Failed() {
+			t.Logf("go-iec61850 listener %s: %+v", ln.Addr(), ln.Stats())
+		}
+	})
+
+	return &goIEDServer{port: port, srv: srv}
+}
+
 func startGoIEDServer(t *testing.T) *goIEDServer {
 	t.Helper()
 	return startGoIEDServerOpts(t)
@@ -1091,7 +1157,9 @@ func startGoIEDServerOpts(t *testing.T, lnOpts ...iso.Option) *goIEDServer {
 		t.Fatalf("NewServerModelFromSCL: %v", err)
 	}
 
+	log := goIEDLogger(t)
 	srv, err := iec61850.NewServer(model, iec61850.ServerOptions{
+		Logger: log,
 		// The interop fixtures drive status values (dchg reports,
 		// dataset writes) by writing ST attributes over MMS.
 		AllowReadOnlyFCWrites: true,
@@ -1107,21 +1175,7 @@ func startGoIEDServerOpts(t *testing.T, lnOpts ...iso.Option) *goIEDServer {
 
 	setGoIEDInitialValues(t, srv)
 
-	ln, err := iso.Listen("0.0.0.0:0", lnOpts...)
-	if err != nil {
-		t.Fatalf("iso.Listen: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { _ = srv.ListenAndServe(ctx, ln) }()
-
-	port := ln.Addr().(*net.TCPAddr).Port
-	t.Cleanup(func() {
-		cancel()
-		srv.Close()
-	})
-
-	return &goIEDServer{port: port, srv: srv}
+	return serveGoIED(t, srv, log, lnOpts...)
 }
 
 func startGoIEDServerWithReports(t *testing.T) *goIEDServer {
@@ -1137,7 +1191,9 @@ func startGoIEDServerWithReports(t *testing.T) *goIEDServer {
 		t.Fatalf("NewServerModelFromSCL: %v", err)
 	}
 
+	log := goIEDLogger(t)
 	srv, err := iec61850.NewServer(model, iec61850.ServerOptions{
+		Logger: log,
 		// The interop fixtures drive status values (dchg reports,
 		// dataset writes) by writing ST attributes over MMS.
 		AllowReadOnlyFCWrites: true,
@@ -1154,21 +1210,7 @@ func startGoIEDServerWithReports(t *testing.T) *goIEDServer {
 	setGoIEDInitialValues(t, srv)
 	srv.EnableReports()
 
-	ln, err := iso.Listen("0.0.0.0:0")
-	if err != nil {
-		t.Fatalf("iso.Listen: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { _ = srv.ListenAndServe(ctx, ln) }()
-
-	port := ln.Addr().(*net.TCPAddr).Port
-	t.Cleanup(func() {
-		cancel()
-		srv.Close()
-	})
-
-	return &goIEDServer{port: port, srv: srv}
+	return serveGoIED(t, srv, log)
 }
 
 func setGoIEDInitialValues(t *testing.T, srv *iec61850.Server) {
@@ -1484,7 +1526,9 @@ func startGoIEDServerWithControls(t *testing.T) *goIEDServer {
 		t.Fatalf("NewServerModelFromSCL: %v", err)
 	}
 
+	log := goIEDLogger(t)
 	srv, err := iec61850.NewServer(model, iec61850.ServerOptions{
+		Logger: log,
 		// The interop fixtures drive status values (dchg reports,
 		// dataset writes) by writing ST attributes over MMS.
 		AllowReadOnlyFCWrites: true,
@@ -1538,21 +1582,7 @@ func startGoIEDServerWithControls(t *testing.T) *goIEDServer {
 		t.Fatalf("RegisterControl SPCSO3: %v", err)
 	}
 
-	ln, err := iso.Listen("0.0.0.0:0")
-	if err != nil {
-		t.Fatalf("iso.Listen: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { _ = srv.ListenAndServe(ctx, ln) }()
-
-	port := ln.Addr().(*net.TCPAddr).Port
-	t.Cleanup(func() {
-		cancel()
-		srv.Close()
-	})
-
-	return &goIEDServer{port: port, srv: srv}
+	return serveGoIED(t, srv, log)
 }
 
 // startGoIEDServerWithShortSBOTimeout starts the same server as
@@ -1571,7 +1601,8 @@ func startGoIEDServerWithShortSBOTimeout(t *testing.T, timeout time.Duration) *g
 		t.Fatalf("NewServerModelFromSCL: %v", err)
 	}
 
-	srv, err := iec61850.NewServer(model, iec61850.ServerOptions{AllowReadOnlyFCWrites: true}) // fixtures write ST
+	log := goIEDLogger(t)
+	srv, err := iec61850.NewServer(model, iec61850.ServerOptions{Logger: log, AllowReadOnlyFCWrites: true}) // fixtures write ST
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -1619,19 +1650,5 @@ func startGoIEDServerWithShortSBOTimeout(t *testing.T, timeout time.Duration) *g
 		t.Fatalf("RegisterControl SPCSO3: %v", err)
 	}
 
-	ln, err := iso.Listen("0.0.0.0:0")
-	if err != nil {
-		t.Fatalf("iso.Listen: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { _ = srv.ListenAndServe(ctx, ln) }()
-
-	port := ln.Addr().(*net.TCPAddr).Port
-	t.Cleanup(func() {
-		cancel()
-		_ = ln.Close()
-	})
-
-	return &goIEDServer{port: port, srv: srv}
+	return serveGoIED(t, srv, log)
 }
