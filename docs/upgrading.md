@@ -1,8 +1,7 @@
 # Upgrading
 
-Behaviour changes between minor releases of go-iec61850 v1, and the
-option that restores the previous behaviour where there is one. The
-release notes are in [RELEASE.md](../RELEASE.md).
+Behaviour changes between minor releases of go-iec61850 v1, and how to
+migrate. The release notes are in [RELEASE.md](../RELEASE.md).
 
 ## v1.35.0: the per-source share stays below the bound; the Authorizer is bounded
 
@@ -18,7 +17,7 @@ release notes are in [RELEASE.md](../RELEASE.md).
 
 **Why.** With a share of the bound, or a transport without an address, one source could take every association place; a blocking Authorizer held its association without a bound.
 
-**To restore the previous behaviour.** None. A device that serves one upstream with every association sets `MaxConnections` (or `MMS.MaxAssociations`) to 1, or lets that upstream take its share; a transport of the application's own implements `mms.RemoteAddrTransport` so that each peer is counted apart; an Authorizer that needs longer sets `MMS.AuthorizeTimeout`, up to `mms.MaxAuthorizeTimeout`.
+**Migration.** `MMS.MaxAssociations` (or `MaxConnections`) is from 1 to `mms.MaxAssociationsLimit`; `MMS.MaxAssociationsPerSource` is from 1 to the bound less one when the bound is above 1, zero for the default. A device that serves one upstream with every association sets `MaxConnections` (or `MMS.MaxAssociations`) to 1; a transport of the application's own implements `mms.RemoteAddrTransport` so that each peer is counted apart; an Authorizer that needs longer sets `MMS.AuthorizeTimeout`, up to `mms.MaxAuthorizeTimeout`.
 
 ```go
 srv, err := iec61850.NewServer(model, iec61850.ServerOptions{
@@ -64,14 +63,13 @@ set one of these timeouts negative: `NewServer` and `Dial` now fail.
 for as long as the association lasted; with a small negotiated limit of
 outstanding requests every later request waited for it.
 
-**To restore the previous behaviour.** Set `AbandonedRequestTimeout` to
-the longest late answer you accept; 24 h comes closest to the behaviour
-before, and no value disables the bound. Replace a negative timeout by
-zero (the default) or a positive value.
+**Migration.** `AbandonedRequestTimeout` is zero (30 s) or a positive
+bound; no value disables the bound. Replace a negative timeout by zero
+(the default) or a positive value.
 
 ```go
 c, err := iec61850.Dial(ctx, addr, iec61850.DialOptions{
-	MMS: mms.DialOptions{MMS: mms.MMSOptions{AbandonedRequestTimeout: 24 * time.Hour}},
+	MMS: mms.DialOptions{MMS: mms.MMSOptions{AbandonedRequestTimeout: time.Minute}},
 })
 ```
 
@@ -117,9 +115,9 @@ clients, or tests that connect many clients from one host.
 **Why.** With the default options one source could take every
 association place of the server, and other clients were refused.
 
-**To restore the previous behaviour.** Withdrawn in v1.35.0: go-mms
-v1.25.0 refuses a share of the association bound or more, and no option
-restores the behaviour before. See v1.35.0.
+**Migration.** The advice given here before v1.35.0 is withdrawn.
+`MMS.MaxAssociationsPerSource` is from 1 to the association bound less
+one when the bound is above 1, zero for the default. See v1.35.0.
 
 ## v1.32.0: application code off the protocol goroutines
 

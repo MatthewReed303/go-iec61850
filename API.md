@@ -88,9 +88,10 @@ This includes the requests the client gives up itself: the remote cleanup
 of `ReportSubscription.Close` and `Close` (5 s). Against a server that
 never answers, a `ReportSubscription.Close` ends the association 35 s
 after it began, that of an `mms.Client` given to `NewClient` too.
-`Client.MMS().AbandonedRequestStats()` counts these requests. A large
-value, such as 24 h, comes closest to the behaviour before; no value
-disables the bound.
+`Client.MMS().AbandonedRequestStats()` counts these requests.
+`DialOptions.MMS.MMS.AbandonedRequestTimeout` sets the bound: zero means
+30 s, a positive value is the bound, a negative value is refused; no
+value disables the bound.
 
 ### DialOptions
 

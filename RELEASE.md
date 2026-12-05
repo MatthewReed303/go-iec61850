@@ -21,11 +21,12 @@ Bumps go-mms to v1.25.0, which fixes [GHSA-h5f3-phw8-869q](https://github.com/ot
 
 ### Corrections
 
-- v1.33.0 stated under Breaking: "Restoring the behaviour before: set `ServerOptions.MMS.MaxAssociationsPerSource` to `MaxConnections`". That recommendation is withdrawn: such a share lets one source take every association, and `NewServer` refuses it since v1.35.0. The documentation of `ServerOptions.MaxConnections` and docs/upgrading.md (v1.33.0) said the same and are rewritten.
+- Correction to earlier notes: the v1.33.0 advice under Breaking to set `ServerOptions.MMS.MaxAssociationsPerSource` to `MaxConnections` (or `MMS.MaxAssociations`) is withdrawn. `MMS.MaxAssociationsPerSource` is from 1 to the association bound less one when the bound is above 1, zero for the default.
+- Correction to earlier notes: the v1.34.0 advice under Breaking to set `DialOptions.MMS.MMS.AbandonedRequestTimeout` to 24 h is withdrawn. `AbandonedRequestTimeout` is zero (30 s) or a positive bound; no value disables the bound.
 
 ### Documentation
 
-- `ServerOptions.MaxConnections`, `NewServer`, `Authorizer`; API.md (ServerOptions, the Authorizer), docs/upgrading.md: v1.35.0, v1.33.0. docs/api regenerated.
+- `ServerOptions.MaxConnections`, `NewServer`, `Authorizer`; API.md (ServerOptions, the Authorizer, `AbandonedRequestTimeout`), SECURITY.md (association limits), README.md (docs index), docs/upgrading.md: v1.35.0, v1.34.0, v1.33.0. docs/api regenerated.
 
 ### Testing
 
