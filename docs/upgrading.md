@@ -4,6 +4,54 @@ Behaviour changes between minor releases of go-iec61850 v1, and the
 option that restores the previous behaviour where there is one. The
 release notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.34.0: requests given up end the association; negative timeouts refused
+
+**What changed.**
+
+- go-mms v1.24.0: a request whose context ended before the server
+  answered keeps its place on the association until it is answered, as
+  before, but when it is still unanswered
+  `DialOptions.MMS.MMS.AbandonedRequestTimeout` after the give-up (30 s
+  by default) the association ends. `Client.Done` is closed, the pending
+  requests fail, `Client.Err` matches `ErrClosed` and
+  `mms.ErrInvokeTimeout`, and `Client.MMS().AbandonedRequestStats()`
+  counts the request. Before, such a request held its place for as long
+  as the association lasted. This includes the requests go-iec61850 gives
+  up itself: the remote cleanup of `ReportSubscription.Close` and
+  `Client.Close` (RptEna=false, the release of a URCB) after 5 s. Against
+  an IED that never answers, a `ReportSubscription.Close` now ends the
+  association 35 s after it began, also the association of an
+  `mms.Client` given to `NewClient`, which `Client.Close` does not end.
+  `Client.Close` of a client made by `Dial` closes the connection itself,
+  so nothing changes there.
+- A negative timeout is refused: `NewServer` returns an error for a
+  negative `ServerOptions.MMS.AssociationTimeout` or
+  `MMS.WriteTimeout` (in v1.33.0 it meant the default), and `Dial` for a
+  negative `DialOptions.MMS.MMS.AbandonedRequestTimeout` or a negative
+  `iso.WithHandshakeTimeout` in `DialOptions.ISO`, before it dials. The
+  errors match `ErrInvalidArgument` and `mms.ErrInvalidArgument`. Zero
+  means the default for each.
+
+**Who notices.** Clients whose requests time out (their context, or
+`MMS.RequestTimeout`) against an IED that answers more than 30 s later or
+never: their association now ends where it went on before. Programs that
+set one of these timeouts negative: `NewServer` and `Dial` now fail.
+
+**Why.** A server that never answers held the client's request window
+for as long as the association lasted; with a small negotiated limit of
+outstanding requests every later request waited for it.
+
+**To restore the previous behaviour.** Set `AbandonedRequestTimeout` to
+the longest late answer you accept; 24 h comes closest to the behaviour
+before, and no value disables the bound. Replace a negative timeout by
+zero (the default) or a positive value.
+
+```go
+c, err := iec61850.Dial(ctx, addr, iec61850.DialOptions{
+	MMS: mms.DialOptions{MMS: mms.MMSOptions{AbandonedRequestTimeout: 24 * time.Hour}},
+})
+```
+
 ## v1.33.0: associations per source, control results, waits for callback goroutines
 
 **What changed.**

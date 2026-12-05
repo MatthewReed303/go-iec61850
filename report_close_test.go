@@ -44,6 +44,12 @@ func (q *quietTransport) Receive(ctx context.Context) ([]byte, error) {
 // association and the server side.
 func sharedAssociation(t *testing.T, srv *Server) (*mms.Client, *quietTransport, func()) {
 	t.Helper()
+	return sharedAssociationWith(t, srv, mms.DialOptions{})
+}
+
+// sharedAssociationWith is sharedAssociation with the client's options.
+func sharedAssociationWith(t *testing.T, srv *Server, opts mms.DialOptions) (*mms.Client, *quietTransport, func()) {
+	t.Helper()
 	sctx, cancel := context.WithCancel(context.Background())
 	clientT, serverT := loopbackPair(t)
 	qt := &quietTransport{Transport: clientT, quiet: make(chan struct{})}
@@ -52,7 +58,7 @@ func sharedAssociation(t *testing.T, srv *Server) (*mms.Client, *quietTransport,
 		defer close(served)
 		_ = srv.Serve(sctx, serverT)
 	}()
-	mc, err := mms.NewClient(context.Background(), qt, mms.DialOptions{})
+	mc, err := mms.NewClient(context.Background(), qt, opts)
 	if err != nil {
 		cancel()
 		t.Fatal(err)

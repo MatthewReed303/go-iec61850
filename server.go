@@ -340,6 +340,12 @@ type ServerOptions struct {
 	// MMS holds the underlying MMS server options. Fields set here
 	// take precedence over convenience fields above (FileProvider,
 	// Authenticate) when both are set.
+	//
+	// A negative MMS.AssociationTimeout or MMS.WriteTimeout is an error
+	// of [NewServer], matching [ErrInvalidArgument] and
+	// [mms.ErrInvalidArgument] ([mms.ServerOptions.Validate]); zero means
+	// the default (30 s, 10 s). Before v1.34.0 a negative value meant the
+	// default (go-mms v1.23.0), and before v1.33.0 no bound.
 	MMS mms.ServerOptions
 
 	// Clock stamps the protocol times the server sets: the `t` the
@@ -577,9 +583,18 @@ func (s *Server) logStats() obs.Stats {
 // The model is typically built via [NewServerModelFromSCL]. After
 // construction, call [Server.Serve] or [Server.ListenAndServe] to
 // accept client connections.
+//
+// Options go-mms refuses ([mms.ServerOptions.Validate]: a negative
+// MMS.AssociationTimeout or MMS.WriteTimeout) are an error matching
+// [ErrInvalidArgument] and [mms.ErrInvalidArgument]. Since v1.34.0.
 func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 	if model == nil {
 		return nil, fmt.Errorf("iec61850: nil server model")
+	}
+	// go-mms refuses a negative timeout (v1.24.0); NewServer refuses it
+	// here, where it can return an error, before anything is built.
+	if err := opts.MMS.Validate(); err != nil {
+		return nil, optionsError{what: "ServerOptions.MMS", err: err}
 	}
 
 	if errs := model.ValidateWith(servermodel.ValidateOptions{AllowEmptyReportDatSet: opts.AllowEmptyReportDatSet}); len(errs) > 0 {
