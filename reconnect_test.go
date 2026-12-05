@@ -83,13 +83,19 @@ func testServerSCLWithURCB() *scl.SCL {
 // runs at the end of the test if the test does not call it.
 func startIECServer(t *testing.T, s *scl.SCL) (*Server, string, context.CancelFunc) {
 	t.Helper()
+	return startIECServerWith(t, s, ServerOptions{})
+}
+
+// startIECServerWith is startIECServer with the server's options.
+func startIECServerWith(t *testing.T, s *scl.SCL, opts ServerOptions) (*Server, string, context.CancelFunc) {
+	t.Helper()
 
 	model, err := NewServerModelFromSCL(s, "IED1", "")
 	if err != nil {
 		t.Fatalf("NewServerModelFromSCL: %v", err)
 	}
 
-	srv, err := NewServer(model, ServerOptions{})
+	srv, err := NewServer(model, opts)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

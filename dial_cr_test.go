@@ -54,6 +54,9 @@ func dialCapturingCR(t *testing.T, opts DialOptions) *cotp.CR {
 		_ = c.Close(ctx)
 		t.Fatal("Dial succeeded against a listener that closes after the CR")
 	}
+	// A Dial that failed before it connected leaves Accept waiting:
+	// closing the listener ends it (a connection accepted is not closed).
+	_ = ln.Close()
 	cr := <-got
 	if cr == nil {
 		t.Fatal("no CR received")

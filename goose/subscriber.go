@@ -838,7 +838,7 @@ const DefaultCloseTimeout = 5 * time.Second
 
 // CloseContext is [Subscription.Close] with a bound on the wait for the
 // Handler: it waits for the Handler's goroutine only until ctx is done,
-// and at most DefaultCloseTimeout whatever ctx (since v1.32.1). It then
+// and at most DefaultCloseTimeout whatever ctx (since v1.33.0). It then
 // returns ctx's error or context.DeadlineExceeded and counts the call in
 // SubscriptionCounters.CloseAbandoned; the subscription is closed all the
 // same (no event is queued any more), and the Handler's goroutine hands

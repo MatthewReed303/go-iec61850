@@ -285,6 +285,10 @@ func TestPublisher_ApplicationCodeNotUnderLock(t *testing.T) {
 				cancel()
 				<-done
 				_ = p.Close()
+				// A Metrics call queued before Close may still be probing
+				// the lock (lockFreeWithin sleeps between tries); fake time
+				// past its bound lets it return before the bubble ends.
+				time.Sleep(2 * time.Second)
 				if pr.calls.Load() == 0 {
 					t.Fatal("no application code was called")
 				}

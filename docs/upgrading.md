@@ -4,6 +4,47 @@ Behaviour changes between minor releases of go-iec61850 v1, and the
 option that restores the previous behaviour where there is one. The
 release notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.33.0: associations per source, control results, waits for callback goroutines
+
+**What changed.**
+
+- go-mms v1.22.0 bounds the associations of one source: a server holds
+  at most `ServerOptions.MMS.MaxAssociationsPerSource` associations of
+  one source (an IPv4 address, an IPv6 /64), 8 when it is zero or less.
+  Before, one source could hold every association (`MaxConnections`,
+  1024 by default). The next association of that source is refused with
+  AARE rejected-transient; other sources are still served. Associations
+  over transports without a remote address are not counted.
+- The client takes the LastApplError of a control write and the
+  CommandTermination of `OperateWait` through go-mms report watches;
+  unwatched control reports reach the report handler and update
+  `ReadLastApplError`.
+- A `Close`, `Flush` or `Shutdown` called from a callback of another
+  instance of the same kind (for example the `Handler` of one GOOSE
+  subscription closing another subscription whose `Handler` runs) does
+  not wait for that instance's goroutine and counts the call as
+  abandoned. `goose.Subscription.CloseContext` waits for the `Handler`
+  at most `DefaultCloseTimeout` whatever its context.
+
+**Who notices.** A server that serves more than 8 associations at a time
+from one address over TCP: a gateway, a proxy or NAT in front of many
+clients, or tests that connect many clients from one host.
+
+**Why.** With the default options one source could take every
+association place of the server, and other clients were refused.
+
+**To restore the previous behaviour.** Set
+`ServerOptions.MMS.MaxAssociationsPerSource` to `MaxConnections` (or to
+`MMS.MaxAssociations` when that is set): one source may then hold every
+association again. No zero or negative value restores it.
+
+```go
+srv, err := iec61850.NewServer(model, iec61850.ServerOptions{
+	MaxConnections: 1024,
+	MMS:            mms.ServerOptions{MaxAssociationsPerSource: 1024},
+})
+```
+
 ## v1.32.0: application code off the protocol goroutines
 
 **What changed.** The goroutines that send, receive and supervise GOOSE

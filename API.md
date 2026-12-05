@@ -1535,6 +1535,11 @@ stopped waiting; otherwise at most 5 s. It is counted in
 at a time, those of connections given to `Serve` included: `NewServer`
 passes it to go-mms as `MMS.MaxAssociations` when that is zero. Set
 `MMS.MaxAssociations` for another bound (`math.MaxInt` for none).
+One source (an IPv4 address, an IPv6 /64) holds at most
+`MMS.MaxAssociationsPerSource` of them, 8 when it is zero or less (go-mms
+v1.22.0, since v1.33.0); the next association of that source is refused
+with AARE rejected-transient. Set it to `MaxConnections` to let one
+source, such as a gateway, hold every association.
 
 The server calls application code under a recover: `OnConnect`,
 `OnDisconnect`, the `FileProvider`, `Authenticate`, `Metrics` and a

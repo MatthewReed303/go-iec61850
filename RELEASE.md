@@ -1,15 +1,20 @@
 # go-iec61850 Releases
 
-## v1.32.1
+## v1.33.0
 
 **Date:** 2026-12-05
 **Previous release:** v1.32.0
 
-Bumps go-mms to v1.21.1 (go-mms v1.20.0 fixed GHSA-933x-v2w2-8wqf) and go-cotp to v1.4.4, and adapts the client's control results to go-mms. The library's waits for its own callback goroutines no longer identify goroutines by reading their stacks. No API change (gorelease: compatible).
+Bumps go-mms to v1.22.0 (go-mms v1.20.0 fixed GHSA-933x-v2w2-8wqf) and go-cotp to v1.4.4, and adapts the client's control results to go-mms. The library's waits for its own callback goroutines no longer identify goroutines by reading their stacks. A minor release under otfabric/engineering ADR-0021 (Decision 1): go-mms v1.22.0 changes a v1 default that the server passes through, the associations one source may hold (see Breaking and [docs/upgrading.md](docs/upgrading.md#v1330-associations-per-source-control-results-waits-for-callback-goroutines)). No API change (gorelease: compatible).
+
+### Breaking
+
+- **A server holds at most 8 associations of one source by default** (go-mms v1.22.0 `ServerOptions.MaxAssociationsPerSource`, reached through `ServerOptions.MMS`). One source is an IPv4 address or an IPv6 /64; an IPv4-mapped IPv6 address is its IPv4 address. The next association of that source is refused with AARE rejected-transient (Initiate-ErrorPDU resource capability-unavailable), and other sources are still served. Before, one source could hold every association the server holds (`MaxConnections`, 1024 by default). Associations over transports without a remote address are not counted. Servers that serve more than 8 associations at a time from one address, such as behind a gateway, or tests that connect many clients over TCP from one host, set it.
+  - **Restoring the behaviour before:** set `ServerOptions.MMS.MaxAssociationsPerSource` to `MaxConnections` (or to `MMS.MaxAssociations` when that is set). No zero or negative value restores it.
 
 ### Changed
 
-- **Dependencies: go-mms v1.21.1** (from v1.18.0) **and go-cotp v1.4.4** (from v1.4.2). Inherited behaviour, see go-mms's notes for v1.19.0 to v1.21.1:
+- **Dependencies: go-mms v1.22.0** (from v1.18.0) **and go-cotp v1.4.4** (from v1.4.2). Inherited behaviour, see go-mms's notes for v1.19.0 to v1.22.0 (the per-source default is in Breaking):
   - The MMS server's records and `SecurityEvents` reach the application on a goroutine of the server.
   - An `iso.Listener` hands its log records and security events to the application on a goroutine of its own.
   - The MMS server's `Shutdown` waits for its handlers at most `ServerOptions.DrainTimeout` (5 s by default). go-iec61850's `Server.Shutdown` and `ListenAndServe` were already bounded and counted in v1.32.0 (`ConnectionsAbandoned`).
@@ -25,6 +30,10 @@ Bumps go-mms to v1.21.1 (go-mms v1.20.0 fixed GHSA-933x-v2w2-8wqf) and go-cotp t
   - A `Close`, `Flush` or `Shutdown` called from a callback of another instance of the same kind, while this instance's goroutine runs (for example, from the `Handler` of one GOOSE subscription, `CloseContext` of another subscription whose `Handler` runs), cannot tell the two goroutines apart. It does not wait for this instance's goroutine and counts the call as abandoned (`CloseAbandoned`, `ObservationsAbandoned`, `ConnectionsAbandoned`). Before, it waited, within its bound where it had one. Two such callbacks can no longer wait for each other.
   - `goose.Subscription.CloseContext` waits for the `Handler` at most `DefaultCloseTimeout` (5 s) whatever its context, as `Close` does. It then returns `context.DeadlineExceeded` and counts `CloseAbandoned`. Before, it waited until its context ended.
 
+### Documentation
+
+- `ServerOptions.MaxConnections`, API.md and SECURITY.md (limits): the associations of one source. docs/upgrading.md: v1.33.0. docs/api regenerated.
+
 ### Testing
 
 - `TestNoGoroutineIdentity`: no non-test code of the module reads goroutine stacks with `runtime.Stack`, and none imports a goroutine-identity package.
@@ -33,7 +42,10 @@ Bumps go-mms to v1.21.1 (go-mms v1.20.0 fixed GHSA-933x-v2w2-8wqf) and go-cotp t
 - Bounds without a deadline: `TestLane_FlushBoundWithoutDeadline`, `TestSubscription_CloseContext/held_Handler,_no_deadline`.
 - `TestControl_ResultsWhileReportHandlerHeld`: with the report handler held by an unwatched CommandTermination, a refused `OperateWait` carries its LastApplError, and an `OperateWait` receives its CommandTermination.
 - `TestTermination_ByCtlNum`, control_lastapplerror_test.go: the decoding and matching of watched reports.
-- control_watch_test.go: a control write and an `OperateWait` after the association ended, an `Oper` name that is no MMS Identifier, the end of the wait for a CommandTermination at a closed watch and at `Close`.
+- control_watch_test.go: a control write and an `OperateWait` after the association ended, an `Oper` name that is no MMS Identifier, the end of the wait for a CommandTermination at a closed watch and at `Close`, a watch that lost LastApplError reports, and a CommandTermination of another ctlNum skipped.
+- `TestServer_AssociationsPerSource` (fails with go-mms v1.21.1): with the default options the ninth association of one source is refused and another source is served; `MMS.MaxAssociationsPerSource` sets the share, up to every association. `TestResourceExhaust_ConcurrentConnections` connects 20 clients from one host and sets the share to 20.
+- `TestDialCRAddressing` no longer waits without end when its Dial fails before it connects.
+- `TestPublisher_ApplicationCodeNotUnderLock` (sv) lets a Metrics call queued before `Close` finish its lock probe before the synctest bubble ends (an intermittent "blocked goroutines remain" under `-race`).
 - `TestReportBuffer_SynchronousOptionIgnored` no longer reports the RCB's lock as held by `Append`'s caller when another goroutine held it for a moment (the probe was a `TryLock`, an intermittent failure).
 
 ---

@@ -51,11 +51,13 @@ func TestResourceExhaust_ManyConnections(t *testing.T) {
 // handshake at most 8 connections at a time (go-mms v1.15.0; a further
 // connection is closed at once). The clients therefore handshake at most
 // 8 at a time, which is what a client application of one host must do too;
-// the associations themselves are all open together.
+// the associations themselves are all open together. The server lets one
+// source hold all of them (MMS.MaxAssociationsPerSource; 8 by default since
+// go-mms v1.22.0).
 func TestResourceExhaust_ConcurrentConnections(t *testing.T) {
-	_, addr, _ := startIECServer(t, testServerSCLWithURCB())
-
 	const clients = 20
+	_, addr, _ := startIECServerWith(t, testServerSCLWithURCB(), ServerOptions{MMS: mms.ServerOptions{MaxAssociationsPerSource: clients}})
+
 	const handshakesPerPeer = 8
 	var wg sync.WaitGroup
 	errs := make([]error, clients)
