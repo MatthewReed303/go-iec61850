@@ -105,6 +105,8 @@ func returnsWithin(fn func()) bool {
 // While the Transport, the Metrics or the Logger of a frame does not
 // return, State, Config and the state changes of other goroutines do not
 // wait for it, and the frames still go out one at a time in state order.
+// Publish does not wait for the Transport: the second Publish returns
+// while the first frame is held.
 func TestPublisherHookOutsideLock(t *testing.T) {
 	for _, hook := range []string{"transport", "metrics", "logger"} {
 		t.Run(hook, func(t *testing.T) {
@@ -148,18 +150,19 @@ func TestPublisherHookOutsideLock(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
-			select {
-			case err := <-second:
-				t.Fatalf("the second Publish returned (%v) before the first frame was sent", err)
-			default:
+			for _, c := range []chan error{first, second} {
+				select {
+				case err := <-c:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("Publish waits for the held " + hook)
+				}
 			}
 
 			g.open()
-			for _, c := range []chan error{first, second} {
-				if err := <-c; err != nil {
-					t.Fatal(err)
-				}
-			}
+			flushSends(t, p)
 			frames := tr.sent()
 			if len(frames) != 2 {
 				t.Fatalf("%d frames sent, want 2", len(frames))
@@ -180,7 +183,7 @@ func TestPublisherHookOutsideLock(t *testing.T) {
 	}
 }
 
-// SetEnabled(false) returns after the frames built before it have been
+// SetEnabled(false) returns after the frames queued before it have been
 // sent, so no frame follows it, and does not hold the publisher's lock
 // while it waits.
 func TestPublisherDisableWaitsForBuiltFrames(t *testing.T) {
@@ -197,6 +200,10 @@ func TestPublisherDisableWaitsForBuiltFrames(t *testing.T) {
 	published := make(chan error, 1)
 	go func() { published <- p.Publish([]*mms.Value{mms.NewBoolean(true), mms.NewInteger(2)}) }()
 	g.waitEntered(t)
+	// A second state waits in the queue behind the held frame.
+	if err := p.Publish([]*mms.Value{mms.NewBoolean(false), mms.NewInteger(4)}); err != nil {
+		t.Fatal(err)
+	}
 
 	disabled := make(chan error, 1)
 	go func() { disabled <- p.SetEnabled(false) }()
@@ -227,6 +234,9 @@ func TestPublisherDisableWaitsForBuiltFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := len(tr.sent())
+	if n != 2 {
+		t.Fatalf("%d frames sent before SetEnabled(false) returned, want 2", n)
+	}
 	if err := p.Publish([]*mms.Value{mms.NewBoolean(false), mms.NewInteger(3)}); err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +246,8 @@ func TestPublisherDisableWaitsForBuiltFrames(t *testing.T) {
 }
 
 // Concurrent Publish calls and the retransmissions of Run reach the
-// transport in the order of their (stNum, sqNum).
+// transport in the order of their (stNum, sqNum). A state whose frame
+// found the send queue full is counted in SendDropped and not sent.
 func TestPublisherFrameOrderConcurrent(t *testing.T) {
 	tr := &recordTransport{Transport: NewHub().NewPort(MAC{})}
 	cfg := pubConfig()
@@ -280,7 +291,7 @@ func TestPublisherFrameOrderConcurrent(t *testing.T) {
 		switch {
 		case i == 0:
 		case st == prevSt && sq == prevSq+1:
-		case st == prevSt+1 && sq == 0:
+		case st > prevSt:
 		default:
 			t.Fatalf("frame %d: (stNum %d, sqNum %d) after (%d, %d)", i, st, sq, prevSt, prevSq)
 		}
@@ -289,15 +300,17 @@ func TestPublisherFrameOrderConcurrent(t *testing.T) {
 		}
 		prevSt, prevSq = st, sq
 	}
-	// Every Publish, and the initial state of Run when Run came first.
-	if want := int(p.State().StNum); states != want || states < workers*each {
-		t.Fatalf("%d states sent, want %d (at least %d)", states, want, workers*each)
+	// Every Publish, and the initial state of Run when Run came first:
+	// sent, or dropped and counted.
+	st := p.State()
+	if got := uint64(states) + st.SendDropped; got != uint64(st.StNum) || st.StNum < workers*each {
+		t.Fatalf("%d states sent and %d dropped, want %d (at least %d)", states, st.SendDropped, st.StNum, workers*each)
 	}
 }
 
-// A Transport that ends the goroutine passes the frame's turn on: the
-// next frame is sent.
-func TestPublisherTransportGoexitPassesTurn(t *testing.T) {
+// A Transport that ends the sending goroutine is counted; the next frame
+// is sent by a new one.
+func TestPublisherTransportGoexitNextFrameSent(t *testing.T) {
 	tr := &goexitOnceTransport{recordTransport: recordTransport{Transport: NewHub().NewPort(MAC{})}}
 	p, err := NewPublisher(tr, pubConfig())
 	if err != nil {
@@ -317,8 +330,12 @@ func TestPublisherTransportGoexitPassesTurn(t *testing.T) {
 	}) {
 		t.Fatal("the frame after a Transport that ended the goroutine is not sent")
 	}
+	flushSends(t, p)
 	if n := len(tr.sent()); n != 1 {
 		t.Fatalf("%d frames sent, want 1", n)
+	}
+	if st := p.State(); st.SendErrors != 1 || st.Sent != 1 {
+		t.Fatalf("state %+v, want 1 sent and 1 send error", st)
 	}
 }
 
@@ -355,6 +372,7 @@ func TestPublisherOversizedStateNotSent(t *testing.T) {
 	if err := p.Publish([]*mms.Value{mms.NewVisibleString("ok")}); err != nil {
 		t.Fatal(err)
 	}
+	flushSends(t, p)
 	if n := len(tr.sent()); n != 1 {
 		t.Fatalf("%d frames sent, want 1", n)
 	}
@@ -404,7 +422,21 @@ func TestPublisherLoggerOnFirstUse(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	flushSends(t, p)
+	if err := p.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if n := h.withs.Load(); n != 1 {
 		t.Fatalf("WithAttrs called %d times, want 1", n)
+	}
+}
+
+// flushSends waits until the frames queued so far have been sent.
+func flushSends(t testing.TB, p *Publisher) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.sender.Flush(ctx); err != nil {
+		t.Fatal("the queued frames were not sent:", err)
 	}
 }

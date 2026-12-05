@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-mms"
@@ -47,46 +48,51 @@ func TestHandler_Goexit(t *testing.T) {
 	}
 }
 
-// A Now that calls runtime.Goexit while Run sends the initial state
-// ends Run's goroutine without holding the publisher's lock: Publish
-// still sends.
-func TestPublisher_RunGoexitReleasesLock(t *testing.T) {
-	hub := NewHub()
-	rx := hub.NewPort(MAC{})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	frames := recvFrames(ctx, t, rx)
-	var armed atomic.Bool
-	cfg := pubConfig()
-	cfg.Now = func() time.Time {
-		if armed.CompareAndSwap(true, false) {
+// A Clock that calls runtime.Goexit ends only the goroutine that reads
+// it, never Run's: Run sends the initial state and the retransmissions
+// (stamped with the host time, ClockNotSynchronized), and Publish still
+// sends.
+func TestPublisher_ClockGoexitHoldsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub := NewHub()
+		rx := hub.NewPort(MAC{})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		frames := recvFrames(ctx, t, rx)
+		var calls atomic.Int32
+		cfg := pubConfig()
+		cfg.Clock = func() (time.Time, uint8) {
+			calls.Add(1)
 			runtime.Goexit()
+			return time.Time{}, 0
 		}
-		return time.Now()
-	}
-	p, err := NewPublisher(hub.NewPort(MAC{}), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.Close() }()
-	armed.Store(true)
-	ended := make(chan struct{})
-	go func() {
-		defer close(ended)
-		_ = p.Run(ctx)
-	}()
-	<-ended
-	published := make(chan error, 1)
-	go func() { published <- p.Publish([]*mms.Value{mms.NewBoolean(true), mms.NewInteger(2)}) }()
-	select {
-	case err := <-published:
+		p, err := NewPublisher(hub.NewPort(MAC{}), cfg)
 		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			_ = p.Run(ctx)
+		}()
+		f := nextFrame(t, frames)
+		if f == nil || f.PDU.TimeQuality&0x20 == 0 {
+			t.Fatalf("initial frame %+v, want one stamped ClockNotSynchronized", f)
+		}
+		if err := p.Publish([]*mms.Value{mms.NewBoolean(true), mms.NewInteger(2)}); err != nil {
 			t.Fatalf("Publish = %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Publish blocked after the Goexit")
-	}
-	if f := nextFrame(t, frames); f == nil {
-		t.Fatal("no frame")
-	}
+		if f := nextFrame(t, frames); f == nil {
+			t.Fatal("no frame")
+		}
+		if calls.Load() == 0 {
+			t.Error("the Clock was never read")
+		}
+		if reads, failed := p.clock.Stats(); reads != 0 || failed == 0 {
+			t.Errorf("clock reads %d, failed %d; want 0 and some", reads, failed)
+		}
+		cancel()
+		<-ended
+	})
 }

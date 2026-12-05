@@ -33,11 +33,25 @@ func (p *lockedProbe) probe() {
 		return
 	}
 	p.n.Add(1)
-	if sub.mu.TryLock() {
-		sub.mu.Unlock()
-		return
+	if !lockFreeWithin(&sub.mu) {
+		p.held.Add(1)
 	}
-	p.held.Add(1)
+}
+
+// lockFreeWithin reports whether mu can be taken within a second. A hook
+// called with mu held by its own goroutine never can; since v1.32.0 the
+// Metrics, Logger and clock run on goroutines of their own, where the
+// receiving goroutine may hold mu for a moment.
+func lockFreeWithin(mu *sync.Mutex) bool {
+	deadline := time.Now().Add(time.Second)
+	for !mu.TryLock() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mu.Unlock()
+	return true
 }
 
 func (p *lockedProbe) check(t *testing.T, what string) {
@@ -103,9 +117,14 @@ func TestSubscription_ObservationsNotUnderLock(t *testing.T) {
 	}
 	sub.mu.Unlock()
 	sub.expire(key, gen)
+	if err := s.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	metrics.check(t, "Metrics")
 	logs.check(t, "Logger")
-	clock.check(t, "clock")
+	if h := clock.held.Load(); h != 0 {
+		t.Errorf("%d clock calls made under the subscription's lock", h)
+	}
 	if c := sub.Counters(); c.StreamsRefused != 1 {
 		t.Errorf("StreamsRefused = %d, want 1", c.StreamsRefused)
 	}
@@ -322,6 +341,9 @@ func TestObservations_BeyondTheArray(t *testing.T) {
 		o.event(eventObservation{gocbRef: ref})
 	}
 	o.report(s)
+	if err := s.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Equal(m.refs, want) {
 		t.Errorf("reported %v, want %v", m.refs, want)
 	}

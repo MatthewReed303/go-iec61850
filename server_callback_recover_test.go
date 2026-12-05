@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -116,6 +117,9 @@ func readMod(ctx context.Context, mc *mms.Client) error {
 // return normally.
 func wantRecovered(t *testing.T, srv *Server, logs *recordingHandler, want ...string) {
 	t.Helper()
+	if err := srv.FlushLogs(context.Background()); err != nil { // the records are queued
+		t.Fatal(err)
+	}
 	if got := srv.Stats().CallbacksRecovered; got != uint64(len(want)) {
 		t.Errorf("Stats().CallbacksRecovered = %d, want %d", got, len(want))
 	}
@@ -322,6 +326,9 @@ func TestMetricsThatDoNotReturn(t *testing.T) {
 			if got := srv.Stats().CallbacksRecovered; got != uint64(n) {
 				t.Errorf("Stats().CallbacksRecovered = %d, want %d", got, n)
 			}
+			if err := srv.FlushLogs(context.Background()); err != nil {
+				t.Fatal(err)
+			}
 			got := logs.recovered(t)
 			if !slices.Contains(got, "Metrics.ObserveRequest") || !slices.Contains(got, "Metrics.ObserveConnection") {
 				t.Errorf("logged %q, want both Metrics methods", got)
@@ -516,10 +523,11 @@ func (c *armedClock) Now() time.Time {
 
 func (c *armedClock) Quality() TimeQuality { return TimeQuality{} }
 
-// A variable write that reaches application code that does not return
-// normally (here the Clock, which stamps the journal entry of the write)
-// is answered with object-access-denied; the next write and the other
-// associations are served.
+// A Clock that does not return normally holds no write: it stamps the
+// journal entry of the write, but the server's sampler calls it (since
+// v1.32.0; before, the write called it and was answered with
+// object-access-denied). Each call is counted and logged, and every
+// write and the other associations are served.
 func TestServer_WriteThatDoesNotReturn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := &armedClock{}
@@ -539,11 +547,14 @@ func TestServer_WriteThatDoesNotReturn(t *testing.T) {
 			return err
 		}
 		clk.armed.Store(true)
+		// The last reading ages past its refresh: the write's stamp asks
+		// the sampler for a new one.
+		time.Sleep(200 * time.Millisecond)
 		err = write(a, 2)
+		synctest.Wait()
 		clk.armed.Store(false)
-		var dae *mms.DataAccessError
-		if !errors.As(err, &dae) || dae.Code != mms.DataAccessErrorObjectAccessDenied {
-			t.Fatalf("write whose Clock did not return normally = %v, want object-access-denied", err)
+		if err != nil {
+			t.Fatalf("write whose Clock did not return normally = %v, want nil", err)
 		}
 		if err := write(a, 3); err != nil {
 			t.Errorf("next write: %v", err)
@@ -554,7 +565,17 @@ func TestServer_WriteThatDoesNotReturn(t *testing.T) {
 		if err := readMod(ctx, b); err != nil {
 			t.Errorf("another association: read: %v", err)
 		}
-		wantRecovered(t, srv, logs, "Write")
+		if err := srv.FlushLogs(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// The sampler calls the armed Clock at most once per stamp.Refresh:
+		// once, or again when the bubble's time passed a refresh before
+		// the Clock was disarmed.
+		n := srv.Stats().CallbacksRecovered
+		if n == 0 {
+			t.Fatal("the Clock's failure was not counted")
+		}
+		wantRecovered(t, srv, logs, slices.Repeat([]string{"Clock.Now"}, int(n))...)
 	})
 }
 
@@ -662,4 +683,63 @@ func TestServer_ControlHandlerThatDoesNotReturn(t *testing.T) {
 		t.Errorf("another association: operate: %v", err)
 	}
 	wantRecovered(t, srv, h, "ControlHandler")
+}
+
+// failingClock panics in Now or Quality, or calls runtime.Goexit in Now.
+type failingClock struct{ mode string }
+
+func (c failingClock) Now() time.Time {
+	switch c.mode {
+	case "Now":
+		panic("Clock test value")
+	case "Goexit":
+		runtime.Goexit()
+	}
+	return time.Now()
+}
+
+func (c failingClock) Quality() TimeQuality {
+	if c.mode == "Quality" {
+		panic("Clock test value")
+	}
+	return TimeQuality{}
+}
+
+// A reading of the server's sampler whose Clock does not return normally
+// is logged and counted under the Clock's method and fails: the sampler
+// keeps no reading of it (since v1.32.0).
+func TestGuardedClock_SampleFails(t *testing.T) {
+	srv, logs := recoverServer(t, ServerOptions{})
+	for _, mode := range []string{"Now", "Quality"} {
+		gc := guardClock(failingClock{mode}, srv.cb).(*guardedClock)
+		func() {
+			defer func() {
+				if r := recover(); r != errClockFailed {
+					t.Errorf("%s: sample ended with %v, want errClockFailed", mode, r)
+				}
+			}()
+			gc.sample()
+			t.Errorf("%s: sample returned", mode)
+		}()
+	}
+	wantRecovered(t, srv, logs, "Clock.Now", "Clock.Quality")
+
+	gc := guardClock(failingClock{"Goexit"}, srv.cb).(*guardedClock)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gc.sample()
+		t.Error("sample returned after runtime.Goexit")
+	}()
+	<-done
+	if n := srv.Stats().CallbacksRecovered; n != 3 {
+		t.Errorf("CallbacksRecovered = %d after a Goexit, want 3", n)
+	}
+	sc := newSampledClock(guardClock(failingClock{"Now"}, srv.cb))
+	if _, q := sc.stamp(); q&0x20 == 0 {
+		t.Errorf("stamp of a failing Clock: quality %#x, want ClockNotSynchronized", q)
+	}
+	if reads, failed := sc.s.Stats(); reads != 0 || failed != 1 {
+		t.Errorf("sampler Stats %d %d, want 0 reads and 1 failed", reads, failed)
+	}
 }

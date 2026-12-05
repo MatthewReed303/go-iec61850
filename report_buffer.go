@@ -94,9 +94,9 @@ func (e ReportEntry) EncodedSize() int {
 // and EntryID without calling it. [Server.Close] waits for a buffer
 // call at most its bound, and the changes still staged when the engine
 // stops are applied by then if the buffer allows.
-// [ServerOptions.SynchronousReportBuffer] restores the calls under the
-// RCB's lock of releases before v1.29.0, and with them the issue that a
-// blocked buffer blocks the server.
+// Since v1.32.0 no option restores the calls under the RCB's lock of
+// releases before v1.29.0 ([ServerOptions].SynchronousReportBuffer is
+// ignored).
 //
 // A [*MemoryReportBuffer] is called directly, with the RCB's lock held.
 //

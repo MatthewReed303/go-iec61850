@@ -16,6 +16,7 @@ import (
 	"github.com/otfabric/go-mms"
 
 	"github.com/otfabric/go-iec61850/internal/goid"
+	"github.com/otfabric/go-iec61850/internal/obs"
 	"github.com/otfabric/go-iec61850/internal/servermodel"
 	"github.com/otfabric/go-iec61850/scl"
 )
@@ -61,6 +62,7 @@ import (
 // the MMS read/write callbacks. Call [Server.Close] for orderly
 // shutdown of runtime engines when the server is no longer needed.
 type Server struct {
+	logs   *obs.Logs
 	logger *slog.Logger
 	model  *servermodel.Model
 	store  *servermodel.ValueStore
@@ -80,7 +82,6 @@ type Server struct {
 	reportEngine       *ReportEngine
 	reportMaxPDU       int // MMS MaxPDUSize bounding one InformationReport
 	newReportBuffer    func(ldName, rcbItemID string) ReportBuffer
-	syncReportBuffer   bool   // ServerOptions.SynchronousReportBuffer
 	reportBufferStage  int    // ServerOptions.ReportBufferStage
 	minIntgPd          uint32 // ms; ServerOptions.MinIntegrityPeriod, 0 = no minimum
 	sgEngine           *SettingGroupEngine
@@ -106,6 +107,11 @@ type Server struct {
 	// downCh is closed when shutdown is set; it ends the accept backoff
 	// of ListenAndServe. Guarded by lnMu, created on first use.
 	downCh chan struct{}
+	// gaveUpCh is closed when a Shutdown stopped waiting for the
+	// connection goroutines (its context ended): ListenAndServe then
+	// stops waiting for them too. Guarded by lnMu, created on first use.
+	gaveUpCh   chan struct{}
+	gaveUpOnce sync.Once
 
 	// maxConns bounds conns (ServerOptions.MaxConnections, default
 	// filled in).
@@ -113,6 +119,7 @@ type Server struct {
 
 	// Counters of Stats.
 	connsRefused         atomic.Uint64
+	connsAbandoned       atomic.Uint64
 	reportStageOverflows atomic.Uint64
 
 	// cb calls application code under a recover and counts the calls
@@ -124,7 +131,12 @@ type Server struct {
 
 	// clock stamps protocol values (ServerOptions.Clock); nil is
 	// SystemClock. Timers never use it.
-	clock Clock
+	sampled lazySampledClock // engineClock
+	clock   Clock
+
+	// observers holds the lanes on which OnConnect, OnDisconnect and
+	// SecurityEvents are called (see observerLane).
+	observers observers
 
 	// sec is the Authorizer and the SecurityEvents observer.
 	sec *serverSecurity
@@ -135,10 +147,38 @@ type Server struct {
 
 // servedConn is one connection goroutine of [Server.ListenAndServe].
 type servedConn struct {
-	// goroutine identifies it, so that a Shutdown called from a hook that
-	// runs on it (OnConnect, OnDisconnect) does not wait for itself.
+	// goroutine identifies it, so that a Shutdown called from code that
+	// runs on it (a handler, the Authorizer) does not wait for itself.
 	goroutine atomic.Uint64
 	done      chan struct{} // closed when the goroutine returns
+	// abandoned is set when Shutdown or ListenAndServe stopped waiting
+	// for the goroutine; it is counted once.
+	abandoned atomic.Bool
+}
+
+// abandonConn counts sc in ConnectionsAbandoned unless it has returned
+// or was counted before.
+func (s *Server) abandonConn(sc *servedConn) {
+	select {
+	case <-sc.done:
+		return
+	default:
+	}
+	if sc.abandoned.CompareAndSwap(false, true) {
+		s.connsAbandoned.Add(1)
+		s.logger.Warn("iec61850: stopped waiting for a connection goroutine held by application code")
+	}
+}
+
+// gaveUp returns the channel closed when a Shutdown stopped waiting for
+// the connection goroutines.
+func (s *Server) gaveUp() chan struct{} {
+	s.lnMu.Lock()
+	defer s.lnMu.Unlock()
+	if s.gaveUpCh == nil {
+		s.gaveUpCh = make(chan struct{})
+	}
+	return s.gaveUpCh
 }
 
 // ServerOptions configures the IEC 61850 server.
@@ -158,21 +198,39 @@ type servedConn struct {
 // [Server.MMS] is called by go-mms as it is.
 //
 // A call that ends its goroutine with runtime.Goexit is logged and
-// counted the same way. On an association's goroutine (a hook, a
-// handler, the Authorizer) it ends that association, as go-mms ends it
+// counted the same way. On an association's goroutine (a handler, the
+// Authorizer) it ends that association, as go-mms ends it
 // ([mms.ErrCallbackExited]); a control it held is released and OnDisconnect
-// is called. On a goroutine of the server's own (a CommandTermination's
+// is called. In an observer (OnConnect, OnDisconnect, SecurityEvents) it
+// ends that call only: the observers are called on a lane of the
+// association (since v1.32.0, see SecurityEvents). On a goroutine of the
+// server's own (a CommandTermination's
 // OnExecute, a time activated operate, the report and log engines, the
-// GOOSE and SV publishers) it ends that one piece of work: a control's
-// execution ends with a negative CommandTermination, a report engine
-// loop is started again, a publisher stops. On these goroutines a Clock
-// or report buffer that panics is answered as the system clock and an
-// empty buffer (since v1.25.0); on a request it refuses the request.
+// SV publishers) it ends that one piece of work: a control's execution
+// ends with a negative CommandTermination, a report engine loop is
+// started again, an SV publisher stops. A GOOSE publisher's Transport is
+// called by a goroutine of the publisher: a call that ends it is counted
+// as a send error, and the next frame is sent (since v1.32.0). A report
+// buffer that panics is answered as an empty buffer (since v1.25.0).
+// The Clock is read by a goroutine of its own and never by a request or
+// an engine (since v1.32.0, see [ServerOptions].Clock): a Clock that
+// panics or calls runtime.Goexit is logged and counted, and the stamps
+// it would have given are the host time, flagged ClockNotSynchronized.
 type ServerOptions struct {
 	// Logger, when non-nil, enables structured logging. When
-	// [ServerOptions.MMS].Logger is also nil, this logger is passed
-	// through to the underlying [mms.Server]. ISO transport logging
-	// ([iso.WithLogger]) is independent and is not set from here.
+	// [ServerOptions.MMS].Logger is also nil, the server's logger is
+	// passed through to the underlying [mms.Server]. ISO transport
+	// logging ([iso.WithLogger]) is independent and is not set from here.
+	//
+	// The Logger's handler is called on a goroutine of the server, one
+	// record at a time, never on the goroutine that logs: a record is
+	// queued (at most 256), and one that finds the queue full is dropped
+	// and counted ([ServerStats].LogRecordsDropped). Enabled is answered
+	// from the handler's last answer for that level (a level it declined
+	// is asked again after a second). [Server.FlushLogs] waits for the
+	// queue. Before v1.32.0 the handler was called on the goroutine that
+	// logged: the goroutines of the associations, the engines and the
+	// accept loop.
 	Logger *slog.Logger
 
 	// Identity, when non-nil, registers the MMS Identify handler so
@@ -191,17 +249,24 @@ type ServerOptions struct {
 	// field; it is equivalent to setting MMS.Authenticate.
 	Authenticate mms.Authenticator
 
-	// OnConnect, when non-nil, is called when a new transport
-	// connection is accepted, before the MMS association handshake.
-	// This fires even if the association subsequently fails.
+	// OnConnect, when non-nil, is called for each transport connection
+	// [Server.Serve] serves, queued when Serve starts, before the MMS
+	// association handshake. This fires even if the association
+	// subsequently fails. It is called on the association's observer
+	// lane, as SecurityEvents is, and the association is served
+	// meanwhile (since v1.32.0; before, Serve waited for it, and a
+	// runtime.Goexit in it closed the transport).
 	OnConnect func(ConnectionEvent)
 
-	// OnDisconnect, when non-nil, is called when a transport
-	// connection's [Server.Serve] call returns (the connection is
+	// OnDisconnect, when non-nil, is called after a transport
+	// connection's [Server.Serve] call has ended (the connection is
 	// fully closed regardless of how it ended), also when a callback of
-	// that connection called runtime.Goexit (since v1.25.0). It is not
-	// called when OnConnect called runtime.Goexit: the transport is then
-	// closed and not served.
+	// that connection called runtime.Goexit (since v1.25.0). It is
+	// queued on the association's observer lane after its OnConnect and
+	// SecurityEvents, and called there; Serve returns, and the
+	// connection's [ServerOptions.MaxConnections] place is free, without
+	// waiting for it (since v1.32.0; before, Serve returned after it).
+	// [Server.Shutdown] waits for it within its context.
 	OnDisconnect func(ConnectionEvent)
 
 	// AllowReadOnlyFCWrites, when true, lets MMS clients write data
@@ -243,15 +308,18 @@ type ServerOptions struct {
 	// [DefaultReportBufferStage] (1000). Since v1.29.0.
 	ReportBufferStage int
 
-	// SynchronousReportBuffer, when true, calls a [ReportBuffer] that
-	// [ServerOptions.NewReportBuffer] returns directly, with the report
-	// engine's locks held, as releases before v1.29.0 did. It restores
-	// the previous behaviour, and with it the issue that v1.29.0 fixed:
-	// a buffer call that does not return then blocks [Server.SetValue]
-	// of every key, the value writes and controls of every association,
-	// report delivery, the end of associations, and [Server.Close]. Set
-	// it only for a buffer that returns at once and relies on being
-	// called on the goroutine that changes the value. Since v1.29.0.
+	// SynchronousReportBuffer is ignored: a [ReportBuffer] that
+	// [ServerOptions.NewReportBuffer] returns is always staged (see
+	// NewReportBuffer).
+	//
+	// Deprecated: from v1.29.0 to v1.31.0 it made the report engine call
+	// the buffer with its locks held, on the goroutine that changed the
+	// value, as releases before v1.29.0 did; a buffer call that did not
+	// return then blocked [Server.SetValue] of every key, the writes and
+	// controls of every association, report delivery and [Server.Close].
+	// No option restores that. A buffer that relied on being called on
+	// the goroutine of SetValue reads its context from the [ReportEntry]
+	// instead.
 	SynchronousReportBuffer bool
 
 	// Metrics, when non-nil, receives the MMS request and connection
@@ -272,6 +340,18 @@ type ServerOptions struct {
 	// "clock not synchronised". Timers (sboTimeout, operTm, IntgPd,
 	// BufTm, ResvTms) run on the monotonic clock and ignore it; see
 	// [Clock].
+	//
+	// The server's goroutines (the requests of the associations, the
+	// control model, the engines) do not call the Clock: it is read on a
+	// goroutine of the server, at most one call at a time, whenever its
+	// last reading is older than 100 ms when a stamp is needed, and a
+	// stamp is that reading advanced by the host's monotonic clock. When
+	// no reading is available (the first stamp waits at most 100 ms for
+	// the first one) or the last one is older than 10 s (a Clock that
+	// blocks), the stamp is the host time with ClockNotSynchronized and
+	// 10 bits of accuracy. A step of the Clock shows in the stamps within
+	// 100 ms. Before v1.32.0 the goroutine that stamped called Now and
+	// Quality.
 	Clock Clock
 
 	// MaxConnections bounds the connections [Server.ListenAndServe]
@@ -311,11 +391,28 @@ type ServerOptions struct {
 	// SecurityEvents, when non-nil, receives the security-relevant facts
 	// of the IEC 61850 layer: the decisions of Authorize, the answers the
 	// server decided for control services and the CommandTerminations it
-	// wrote (see [SecurityEvent]). It is called synchronously on the
-	// goroutine that decided (the association's Serve, or the background
-	// goroutine of a CommandTermination) and must return at once: that
-	// association waits meanwhile. A panic in it is recovered and counted;
-	// it cannot change an outcome. Since v1.25.0.
+	// wrote (see [SecurityEvent]). Since v1.25.0.
+	//
+	// It is called on the observer lane of the association the event
+	// belongs to (since v1.32.0; before, it was called on the goroutine
+	// that decided, and the association, and a control it had reserved,
+	// waited for it). The goroutine that decided queues the event and
+	// goes on: the answer may be written before the event is delivered.
+	// Each association served by [Server.Serve] has its own lane, which
+	// calls OnConnect, SecurityEvents and OnDisconnect of that
+	// association in order, one call at a time; the lanes of different
+	// associations run independently, so a call that does not return
+	// holds only the observations of its own association. Up to 256
+	// SecurityEvents of an association wait for the observer; one more
+	// is dropped, counted in [ServerStats].ObservationsDropped, and the
+	// next one delivered carries the number lost in
+	// [SecurityEvent].LostBefore. OnConnect and OnDisconnect are never
+	// dropped for SecurityEvents. [Server.FlushObservations] waits for
+	// the lanes; [Server.Shutdown] waits for them within its context and
+	// counts a lane it stopped waiting for in
+	// [ServerStats].ObservationsAbandoned. A call that panics or calls
+	// runtime.Goexit is logged and counted in CallbacksRecovered; it
+	// cannot change an outcome, and the lane goes on.
 	SecurityEvents func(SecurityEvent)
 }
 
@@ -361,6 +458,34 @@ type ServerStats struct {
 	// the stage of an application [ReportBuffer] was full (see
 	// [ServerOptions.ReportBufferStage]). Since v1.29.0.
 	ReportBufferStageOverflows uint64
+
+	// LogRecordsDropped counts the log records of the server (and of the
+	// MMS server, when it uses the server's logger, and of the GOOSE and
+	// SV engines) that were not
+	// delivered to the Logger's handler because its queue was full
+	// (see [ServerOptions].Logger). Since v1.32.0.
+	LogRecordsDropped uint64
+
+	// ConnectionsAbandoned counts the connection goroutines of
+	// ListenAndServe that Shutdown or ListenAndServe stopped waiting for
+	// because application code on them (a handler, the Authorizer) had
+	// not returned: Shutdown when its context ended, ListenAndServe 5 s
+	// after its context ended or its listener failed. Each is counted
+	// once; it returns on its own when that code does. Since v1.32.0.
+	ConnectionsAbandoned uint64
+
+	// ObservationsDropped counts the observer calls (SecurityEvents,
+	// OnConnect, OnDisconnect) not made: a SecurityEvent that found its
+	// association's lane full, an observation queued after Shutdown
+	// closed the lanes, and the observations still queued when Shutdown
+	// stopped waiting (see [ServerOptions].SecurityEvents). Since
+	// v1.32.0.
+	ObservationsDropped uint64
+
+	// ObservationsAbandoned counts the observer lanes that Close or
+	// Shutdown stopped waiting for because an observer had not returned
+	// within its bound. Since v1.32.0.
+	ObservationsAbandoned uint64
 }
 
 // Stats returns the counters of the server. It is safe to call from any
@@ -369,12 +494,53 @@ func (s *Server) Stats() ServerStats {
 	s.lnMu.Lock()
 	n := len(s.conns)
 	s.lnMu.Unlock()
+	ost, flushAbandoned := s.observers.stats()
 	return ServerStats{
 		Connections:                n,
 		ConnectionsRefused:         s.connsRefused.Load(),
+		ConnectionsAbandoned:       s.connsAbandoned.Load(),
 		CallbacksRecovered:         s.cb.count(),
 		ReportBufferStageOverflows: s.reportStageOverflows.Load(),
+		LogRecordsDropped:          s.logStats().Dropped,
+		ObservationsDropped:        ost.Dropped,
+		ObservationsAbandoned:      ost.Abandoned + flushAbandoned,
 	}
+}
+
+// FlushLogs waits until the log records of the server queued before the
+// call have been delivered to the Logger's handler (or dropped), or
+// until ctx is done, and then returns ctx's error. It also waits for the
+// records of the GOOSE and SV engines given a Logger of their own
+// (GOOSEOptions.Logger, SVOptions.Logger). Called from a handler, it does
+// not wait for that handler's queue. Since v1.32.0.
+func (s *Server) FlushLogs(ctx context.Context) error {
+	for _, l := range s.allLogs() {
+		if err := l.Flush(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// allLogs returns the log queues of the server and of its engines.
+func (s *Server) allLogs() []*obs.Logs {
+	out := []*obs.Logs{s.logs}
+	if e := s.gooseEngine; e != nil && e.logs != nil {
+		out = append(out, e.logs)
+	}
+	if e := s.svEngine; e != nil && e.logs != nil {
+		out = append(out, e.logs)
+	}
+	return out
+}
+
+// logStats sums the counts of the server's and engines' log queues.
+func (s *Server) logStats() obs.Stats {
+	var st obs.Stats
+	for _, l := range s.allLogs() {
+		st = st.Add(l.Stats())
+	}
+	return st
 }
 
 // NewServer creates an IEC 61850 server from the given data model.
@@ -391,10 +557,11 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 		return nil, fmt.Errorf("iec61850: model validation failed (%d errors): %w", len(errs), errors.Join(errs...))
 	}
 
-	logger := opts.Logger
-	if logger == nil {
-		logger = slog.New(discardHandler{})
-	}
+	// The server's records reach the application's handler on a
+	// goroutine of their own: no request, worker or engine goroutine
+	// waits for the handler (CONC-R02).
+	logs := obs.NewLogs(opts.Logger, nil)
+	logger := logs.Logger()
 
 	mmsOpts := opts.MMS
 	if mmsOpts.Logger == nil {
@@ -459,6 +626,7 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 	}
 
 	s := &Server{
+		logs:               logs,
 		logger:             logger,
 		model:              model,
 		store:              vs,
@@ -471,7 +639,6 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 		reportMaxPDU:       mmsOpts.MMS.MaxPDUSize,
 		clock:              clockOrSystem(opts.Clock),
 		newReportBuffer:    opts.NewReportBuffer,
-		syncReportBuffer:   opts.SynchronousReportBuffer,
 		reportBufferStage:  opts.ReportBufferStage,
 		minIntgPd:          minIntgPdMillis(opts.MinIntegrityPeriod),
 		maxConns:           maxConns,
@@ -479,6 +646,13 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 		sec:                sec,
 	}
 	sec.ended = func() bool { return s.stopping.Load() || s.enginesClosed.Load() }
+	if sec.events != nil {
+		// The events of a context without an association lane (an
+		// association served by the MMS server directly) have a lane of
+		// the server.
+		sec.fallback = s.newObserverLane()
+		sec.fallback.end()
+	}
 
 	if opts.Identity != nil {
 		s.HandleIdentify(*opts.Identity)
@@ -493,13 +667,15 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 	return s, nil
 }
 
-// engineClock is the server's Clock under the guard, for the report,
-// journal, setting group, GOOSE and SV engines: their goroutines have no
-// request to refuse, so a Now or Quality that panics is logged, counted
-// and answered by [SystemClock]. On a request's goroutine the clock is
-// used as it is, and the request is refused (see [ServerOptions]).
+// engineClock is the server's Clock as the server's goroutines use it:
+// the report, journal, setting group, GOOSE and SV engines, the control
+// model and the requests of the associations. ServerOptions.Clock is read
+// by a sampler under the guard (a Now or Quality that panics is logged,
+// counted and answered by [SystemClock]); see sampledClock. Before
+// v1.32.0 these goroutines called the Clock themselves, and on a
+// request's goroutine a Clock that panicked refused the request.
 func (s *Server) engineClock() Clock {
-	return clockOrSystem(guardClock(s.clock, s.cb))
+	return s.sampled.get(clockOrSystem(guardClock(s.clock, s.cb)))
 }
 
 // Model returns the server's data model. The returned pointer is
@@ -538,7 +714,7 @@ func (s *Server) notifyValueChanged(ctx context.Context, storeKey string) {
 		s.reportEngine.NotifyValueChanged(ctx, storeKey)
 	}
 	if s.journalEngine != nil {
-		s.journalEngine.LogValueWrite(ctx, storeKey, clockOrSystem(s.clock).Now())
+		s.journalEngine.LogValueWrite(ctx, storeKey, s.engineClock().Now())
 	}
 	if s.gooseEngine != nil {
 		s.gooseEngine.notify(storeKey)
@@ -634,7 +810,7 @@ func (s *Server) installWriteInterceptor() {
 		// A client write is logged like a local one (IEC 61850-7-2
 		// §17.3.4: the log is triggered as reporting is).
 		if s.journalEngine != nil {
-			s.journalEngine.LogValueWrite(ctx, storeKey, clockOrSystem(s.clock).Now())
+			s.journalEngine.LogValueWrite(ctx, storeKey, s.engineClock().Now())
 		}
 		if s.reportEngine != nil {
 			s.reportEngine.NotifyValueChanged(ctx, storeKey)
@@ -733,6 +909,12 @@ func parseSGCBStoreKey(itemID string) (subfield string, ok bool) {
 // not sent. Close may be called from OnExecute and the other background
 // callbacks: it does not wait for the task it is called on.
 //
+// Close then waits, within the same 5 seconds, for the observer calls
+// queued before it (OnConnect, OnDisconnect, SecurityEvents) and for the
+// log records queued before it to be delivered (since v1.32.0); a lane
+// whose observer does not return is counted in
+// [ServerStats].ObservationsAbandoned.
+//
 // Note: Close does not close the underlying MMS server or any active
 // connections. Use context cancellation to stop [Server.Serve] or
 // [Server.ListenAndServe].
@@ -757,11 +939,16 @@ func (s *Server) close(ctx context.Context) error {
 			}
 		}
 	}
-	if s.gooseEngine != nil {
-		s.gooseEngine.Stop()
-	}
-	if s.svEngine != nil {
-		s.svEngine.Stop()
+	// The publishers' goroutines are waited for within ctx: an SV
+	// publisher's Transport or Source that does not return is abandoned
+	// (before v1.32.0 Close waited for it without a bound).
+	for _, e := range s.publishingEngines() {
+		if perr := e.stop(ctx); perr != nil {
+			s.logger.Warn("iec61850: close stopped waiting for the publishers", "engine", e.name, "error", perr)
+			if err == nil {
+				err = perr
+			}
+		}
 	}
 	if s.journalEngine != nil {
 		s.journalEngine.stop()
@@ -775,8 +962,37 @@ func (s *Server) close(ctx context.Context) error {
 	// The fields stay: requests of open associations still read them, and
 	// clearing them raced with those reads.
 	s.enginesClosed.Store(true)
+	// The observers' lanes are delivered within ctx; Shutdown closes the
+	// lanes of the associations that have ended (since v1.32.0).
+	if oerr := s.closeObservers(ctx, s.stopping.Load()); oerr != nil {
+		s.logger.Warn("iec61850: close stopped waiting for the observers", "error", oerr)
+		if err == nil {
+			err = oerr
+		}
+	}
 	s.logger.Info("iec61850: server closed")
+	// The log records queued so far are delivered within ctx; a handler
+	// that does not return holds only this wait (since v1.32.0).
+	_ = s.FlushLogs(ctx)
 	return err
+}
+
+// publishingEngine is an engine whose publishers Close stops.
+type publishingEngine struct {
+	name string
+	stop func(context.Context) error
+}
+
+// publishingEngines returns the GOOSE and SV engines that are enabled.
+func (s *Server) publishingEngines() []publishingEngine {
+	var out []publishingEngine
+	if s.gooseEngine != nil {
+		out = append(out, publishingEngine{"GOOSE", s.gooseEngine.stop})
+	}
+	if s.svEngine != nil {
+		out = append(out, publishingEngine{"SV", s.svEngine.stop})
+	}
+	return out
 }
 
 // Shutdown stops the server gracefully: it closes the listeners of
@@ -787,21 +1003,35 @@ func (s *Server) close(ctx context.Context) error {
 // aborted and ctx's error is returned.
 // ListenAndServe then returns [mms.ErrServerClosed].
 //
+// Shutdown waits at most until ctx ends and at most 5 s in all (since
+// v1.32.0), also for a ctx without a deadline such as
+// context.Background(): when the 5 s end first, it stops waiting as when
+// ctx ends, and returns [context.DeadlineExceeded].
+//
 // When Shutdown returns nil, every connection goroutine that
 // ListenAndServe started has returned: its [Server.Serve] has released
-// what the association held and its OnDisconnect hook has run. When ctx
-// ends while such a goroutine still runs (an OnDisconnect that has not
-// returned), Shutdown stops waiting, stops the engines and returns ctx's
-// error; a later Shutdown waits again. Connections the caller serves with
-// [Server.Serve] on goroutines of its own are the caller's to wait for.
+// what the association held, and its observer calls (OnDisconnect
+// included) have been made. When ctx ends while such a goroutine still
+// runs (held by application code that ignores its context, such as an
+// Authorizer or a variable's Read), or an observer has not returned,
+// Shutdown stops waiting, stops the engines and returns ctx's error: the
+// goroutine is counted in [ServerStats].ConnectionsAbandoned and
+// ListenAndServe stops waiting for it too; the observer's lane is
+// counted in [ServerStats].ObservationsAbandoned and what it still holds
+// is dropped (since v1.32.0); a later Shutdown waits again. Connections the caller
+// serves with [Server.Serve] on goroutines of its own are the caller's to
+// wait for; their observer lanes are flushed within ctx and stay open
+// for their OnDisconnect.
 //
-// Shutdown may be called from OnConnect or OnDisconnect: it does not wait
-// for the connection goroutine it is called on. It may be called from
+// Shutdown may be called from OnConnect, OnDisconnect or SecurityEvents:
+// it does not wait for the lane it is called on. It may be called from
 // OnExecute and the other background callbacks of controls: it does not
 // wait for the task it is called on. It waits for the other background
 // tasks within ctx, as for Close; a task still running when ctx ends is
 // abandoned and counted, and Shutdown returns ctx's error.
 func (s *Server) Shutdown(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, shutdownBudget)
+	defer cancel()
 	s.stopping.Store(true)
 	s.lnMu.Lock()
 	if !s.shutdown {
@@ -824,6 +1054,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return err
 }
 
+// shutdownBudget bounds [Server.Shutdown] in all, whatever its context:
+// the waits for in-flight requests, the connection goroutines of
+// ListenAndServe, the background tasks and the observers.
+const shutdownBudget = 5 * time.Second
+
 // waitServedConns waits until the connection goroutines of ListenAndServe
 // have returned, except the one it is called on, or until ctx ends, when
 // it returns ctx's error.
@@ -837,10 +1072,18 @@ func (s *Server) waitServedConns(ctx context.Context) error {
 		}
 	}
 	s.lnMu.Unlock()
-	for _, sc := range pending {
+	for i, sc := range pending {
 		select {
 		case <-sc.done:
 		case <-ctx.Done():
+			// The goroutines still running are held by application code
+			// (a handler, the Authorizer) that ignores its context: they
+			// are counted, and ListenAndServe stops waiting for them.
+			for _, rest := range pending[i:] {
+				s.abandonConn(rest)
+			}
+			ch := s.gaveUp()
+			s.gaveUpOnce.Do(func() { close(ch) })
 			return ctx.Err()
 		}
 	}
@@ -857,16 +1100,18 @@ func (s *Server) MMS() *mms.Server {
 // the connection is closed or the context is cancelled.
 //
 // If [ServerOptions.OnConnect] or [ServerOptions.OnDisconnect] are
-// configured, OnConnect is called when the transport is accepted
-// (before the MMS association handshake completes), and OnDisconnect
-// is called when the Serve call returns (after the connection is
-// fully closed). This means OnConnect fires even if the association
-// subsequently fails during authentication or handshake.
+// configured, OnConnect is queued when Serve starts (before the MMS
+// association handshake completes), and OnDisconnect when the
+// connection is fully closed; both are called on the association's
+// observer lane (see [ServerOptions].SecurityEvents), and Serve waits
+// for neither (since v1.32.0). This means OnConnect fires even if the
+// association subsequently fails during authentication or handshake.
 //
-// When application code called on this goroutine ends it with
-// runtime.Goexit, Serve does not return, but the connection is closed
-// and the association's selections, report control blocks and
-// OnDisconnect are handled as after a return (since v1.25.0).
+// When application code called on this goroutine (a handler, the
+// Authorizer) ends it with runtime.Goexit, Serve does not return, but
+// the connection is closed and the association's selections, report
+// control blocks and OnDisconnect are handled as after a return (since
+// v1.25.0).
 func (s *Server) Serve(ctx context.Context, conn mms.Transport) (err error) {
 	ev := ConnectionEvent{}
 	if ra, ok := conn.(mms.RemoteAddrTransport); ok {
@@ -880,6 +1125,11 @@ func (s *Server) Serve(ctx context.Context, conn mms.Transport) (err error) {
 	// then ends the association and closes the transport, and the
 	// selections, report control blocks and OnDisconnect are released
 	// here as after a return.
+	var lane *observerLane
+	if s.observed() {
+		lane = s.newObserverLane()
+		ctx = context.WithValue(ctx, observerLaneKey{}, lane)
+	}
 	served := false
 	returned := false
 	defer func() {
@@ -899,12 +1149,15 @@ func (s *Server) Serve(ctx context.Context, conn mms.Transport) (err error) {
 				s.reportEngine.reapClosedConns()
 			}
 			if s.onDisconnect != nil {
-				s.cb.hook("OnDisconnect", s.onDisconnect, ev)
+				lane.put(observation{kind: observeDisconnect, conn: ev})
 			}
+		}
+		if lane != nil {
+			lane.end()
 		}
 	}()
 	if s.onConnect != nil {
-		s.cb.hook("OnConnect", s.onConnect, ev)
+		lane.put(observation{kind: observeConnect, conn: ev})
 	}
 	// The gate orders reports after the response to the request that
 	// triggered them (see respGate).
@@ -927,10 +1180,14 @@ func (s *Server) Serve(ctx context.Context, conn mms.Transport) (err error) {
 // after a pause that starts at 5 ms and doubles up to 1 s.
 //
 // ListenAndServe returns after the connection goroutines it started have
-// returned (their OnDisconnect included): after ctx ends, which ends
-// their associations; after [Server.Shutdown], which concludes them; and
-// after an accept error that is not temporary, when it first ends the
-// connections it serves.
+// returned (their OnDisconnect queued, see [ServerOptions].OnDisconnect):
+// after ctx ends, which ends their associations; after [Server.Shutdown],
+// which concludes them; and after an accept error that is not temporary,
+// when it first ends the connections it serves. A goroutine held by
+// application code that ignores its context does not hold it beyond a
+// bound (since v1.32.0): after Shutdown it returns once Shutdown has
+// stopped waiting; otherwise it waits at most 5 s. The goroutine is
+// counted in [ServerStats].ConnectionsAbandoned and returns on its own.
 func (s *Server) ListenAndServe(ctx context.Context, ln mms.TransportListener) error {
 	return s.listenAndServeWithHooks(ctx, ln)
 }
@@ -966,12 +1223,14 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 	// the listener fails, and waited for before returning.
 	connCtx, cancelConns := context.WithCancel(ctx)
 	var served sync.WaitGroup
+	mine := make(map[*servedConn]struct{})
 	defer func() {
 		s.lnMu.Lock()
 		delete(s.hookListeners, ln)
+		down := s.shutdown
 		s.lnMu.Unlock()
 		_ = ln.Close()
-		served.Wait()
+		s.waitConnsOf(mine, &served, down)
 		cancelConns()
 	}()
 
@@ -1030,6 +1289,14 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 		}
 		s.conns[sc] = struct{}{}
 		s.lnMu.Unlock()
+		mine[sc] = struct{}{}
+		for c := range mine {
+			select {
+			case <-c.done:
+				delete(mine, c)
+			default:
+			}
+		}
 		served.Add(1)
 		go func() {
 			defer served.Done()
@@ -1045,6 +1312,36 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 				s.logger.Debug("iec61850: connection closed", "error", serveErr)
 			}
 		}()
+	}
+}
+
+// waitConnsOf waits for the connection goroutines of one ListenAndServe
+// call (mine, counted by served): after Shutdown (down) until they have
+// returned or Shutdown stopped waiting for them; otherwise (its context
+// ended or its listener failed, which ended their associations) at most
+// closeTaskBudget. A goroutine still running then is held by application
+// code that ignores its context: it is counted in ConnectionsAbandoned
+// and left to return on its own.
+func (s *Server) waitConnsOf(mine map[*servedConn]struct{}, served *sync.WaitGroup, down bool) {
+	all := make(chan struct{})
+	go func() {
+		served.Wait()
+		close(all)
+	}()
+	var bound <-chan time.Time
+	if !down {
+		t := time.NewTimer(closeTaskBudget)
+		defer t.Stop()
+		bound = t.C
+	}
+	select {
+	case <-all:
+		return
+	case <-s.gaveUp():
+	case <-bound:
+	}
+	for sc := range mine {
+		s.abandonConn(sc)
 	}
 }
 

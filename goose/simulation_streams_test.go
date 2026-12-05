@@ -36,6 +36,12 @@ func TestMaxStreams_RefusedSimulationTakesNoSlot(t *testing.T) {
 	if got := sub.Counters().StreamsRefused; got != 0 {
 		t.Fatalf("StreamsRefused = %d, want 0", got)
 	}
+	if err := s.FlushObservations(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if c := s.Counters(); c.DroppedSimulation != uint64(simulated) {
+		t.Fatalf("Counters().DroppedSimulation = %d, want %d", c.DroppedSimulation, simulated)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if got := m.dropped["simulation"]; got != simulated {

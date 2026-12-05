@@ -98,6 +98,51 @@ func resolve(t *testing.T, tr *Transport, b []byte) {
 	tr.keyCache.resolved.Store(nil)
 }
 
+// C1, C3: the receive goroutine calls no application clock. A Config.Now
+// that does not return holds neither an authenticated stream nor Close:
+// since v1.32.0 the replay windows and the key cache use the host's
+// monotonic clock, and Now is not called.
+func TestReceive_BlockingNowHoldsNothing(t *testing.T) {
+	good := testKey(1, MACHMACSHA256_128)
+	release := make(chan struct{})
+	defer close(release) // before the cleanup's Close, also when the test fails
+	var calls atomic.Int32
+	now := func() time.Time {
+		calls.Add(1)
+		<-release
+		return time.Now()
+	}
+	tr := openWith(t, Config{Keys: newMapProvider(good), Now: now})
+	first, second := spduUnder(t, good, 1), spduUnder(t, good, 2)
+	handled := make(chan struct{})
+	go func() {
+		defer close(handled)
+		resolve(t, tr, first)
+		tr.handle(second, senderA)
+	}()
+	select {
+	case <-handled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the receive goroutine's work waits for Config.Now")
+	}
+	if st := tr.Stats(); st.Received != 1 {
+		t.Errorf("Received %d, want 1", st.Received)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- tr.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Errorf("Close = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close waits for Config.Now")
+	}
+	if n := calls.Load(); n != 0 {
+		t.Errorf("Config.Now called %d times", n)
+	}
+}
+
 // C1, C11: a KeyProvider that blocks on an unknown key ID holds neither
 // the receive goroutine nor the established authenticated stream, which
 // keeps its authentication and replay checks. Further unknown key IDs
@@ -258,7 +303,7 @@ func TestReceive_KeyRefresh(t *testing.T) {
 		now.Store(time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC).UnixNano())
 		clock := func() time.Time { return time.Unix(0, now.Load()) }
 		p := newMapProvider(good)
-		tr := openWith(t, Config{Keys: p, KeyRefresh: time.Hour, Now: clock})
+		tr := openWith(t, Config{Keys: p, KeyRefresh: time.Hour, now: clock})
 		resolve(t, tr, spduUnder(t, good, 1))
 		p.blockID(1) // the provider stops answering
 		now.Add(int64(keyLifetimes*time.Hour - time.Nanosecond))

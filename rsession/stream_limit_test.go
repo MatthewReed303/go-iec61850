@@ -108,7 +108,7 @@ func TestReplayWindow_ProviderDropFreesWindows(t *testing.T) {
 		now.Store(time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC).UnixNano())
 		clock := func() time.Time { return time.Unix(0, now.Load()) }
 		p := newMapProvider(k1)
-		tr := openWith(t, Config{Keys: p, KeyRefresh: time.Hour, Now: clock})
+		tr := openWith(t, Config{Keys: p, KeyRefresh: time.Hour, now: clock})
 		resolve(t, tr, spduUnder(t, k1, 1))
 		tr.handle(spduUnder(t, k1, 2), senderA)
 		if w := windows(tr, 1); w != 1 {

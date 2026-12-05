@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("<SCL xmlns=\"http://www.iec.ch/61850/2003/SCL\">0<IED><AccessPoint><Server><LDevice><LN0 lnType=\"T\"/></LDevice>0<LDevice><LN0 lnType=\"T\"/></LDevice></Server></AccessPoint></IED><DataTypeTemplates><LNodeType id=\"T\"></LNodeType></DataTypeTemplates></SCL>")

@@ -4,6 +4,82 @@ Behaviour changes between minor releases of go-iec61850 v1, and the
 option that restores the previous behaviour where there is one. The
 release notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.32.0: application code off the protocol goroutines
+
+**What changed.** The goroutines that send, receive and supervise GOOSE
+and SV frames, and those that serve requests, reports, controls and
+R-GOOSE/R-SV datagrams, no longer call the application's observers and
+clocks (otfabric/engineering ADR-0021):
+
+- GOOSE and SV `Metrics` calls are queued for a goroutine of the
+  publisher or subscriber (`ObservationQueue`, default 1024 calls); a
+  full queue drops and counts (`ObservationStats().Dropped`).
+  `Subscriber.Counters()` and `PublisherState` count every frame without
+  application code. `FlushObservations(ctx)` waits for the queue.
+- The `Logger` of GOOSE and SV publishers and subscribers, of the server
+  and of the client is queued (256 records); its handler runs only on
+  the log goroutine. `ServerStats.LogRecordsDropped` counts the server's
+  drops; `Server.FlushLogs` and `Client.FlushLogs` wait for the queue.
+- `Now`, `Clock` and `ServerOptions.Clock` are read on a sampler
+  goroutine when the last reading is older than 100 ms; a stamp is that
+  reading advanced by the host's monotonic clock, or the host time with
+  ClockNotSynchronized when there is no reading (the first stamp waits at
+  most 10 ms, the server's 100 ms) or the last is older than 10 s.
+  Pacing, timeouts and rates use the host's monotonic clock only.
+- The GOOSE publisher queues its frames (`SendQueue`, default 32) for a
+  send goroutine: `Publish` no longer returns `Transport.Send`'s error
+  (see `PublisherState.SendErrors`), a full queue drops and counts
+  (`SendDropped`), and `SetEnabled(false)` waits for the frames queued
+  before it. The server's `SetValue`, writes, controls and setting group
+  activations no longer wait for a GoCB's or MSVCB's transport or hooks.
+- `GOOSEEngine.Stop`, `SVEngine.Stop` and `Server.Close` wait for the
+  engines' goroutines at most 5 seconds.
+- The server's `SecurityEvents`, `OnConnect` and `OnDisconnect` are
+  queued on an observer lane of the association and called there, in
+  order, one at a time; the association, the other associations and the
+  accept loop do not wait for them. Up to 256 `SecurityEvent`s per
+  association wait; one more is dropped, counted
+  (`ServerStats.ObservationsDropped`) and announced by the next
+  (`SecurityEvent.LostBefore`). `Serve` and `ListenAndServe` no longer
+  wait for `OnDisconnect`, and the connection's `MaxConnections` place
+  is free once it has ended. `Server.FlushObservations(ctx)` waits for
+  the lanes; `Close` and `Shutdown` wait within their bounds and count
+  `ObservationsAbandoned`. A `runtime.Goexit` in `OnConnect` no longer
+  closes the transport.
+- `ServerOptions.SynchronousReportBuffer` is ignored and deprecated;
+  `rsession.Config.Now` is deprecated and not called.
+
+The v1.31.0 section below says application code no longer ran on a
+goroutine that other work waits for. That was not true in v1.31.0 for the
+items above; it is since v1.32.0, except for the callbacks that run on
+the goroutine of their own request (ARCHITECTURE.md, "Application
+callbacks").
+
+**Who notices.**
+
+- Code that treats a GOOSE `Publish` error as a transport failure: read
+  `State().SendErrors` and `SendDropped` instead.
+- Tests and CLIs that read `Metrics` counts or log output right after an
+  operation: call `FlushObservations` or `FlushLogs` first, or read
+  `Counters()`.
+- Tests that drive pacing, supervision or replay windows with a fake
+  `Now`: use `testing/synctest`.
+- Code that expects a GOOSE or SV frame on the wire when `Publish` or
+  `SetValue` returns.
+- An application that set `SynchronousReportBuffer`.
+- Code that reads what `SecurityEvents`, `OnConnect` or `OnDisconnect`
+  recorded right after a request or after `Serve` returns: call
+  `Server.FlushObservations` first. Code that expects `OnConnect` to run
+  before the association's handshake completes.
+
+**Why.** Each of these calls let application code that the peer's
+traffic paces, or that the application cannot bound, hold work that does
+not belong to it: the reception of other subscriptions, the writes and
+controls of other associations, `Server.Close`.
+
+**To restore the previous behaviour.** There is no option: a selectable
+synchronous call would keep the defect selectable.
+
 ## v1.31.0: callbacks off the shared goroutines, bounded Close, announced losses
 
 **What changed.** Application code no longer runs on a goroutine that
@@ -138,7 +214,6 @@ held the report engine's locks: it blocked `SetValue` of every key, the
 value writes and controls of every association, report delivery, the end
 of associations and `Server.Close`.
 
-**To restore the previous behaviour.** Set
-`ServerOptions.SynchronousReportBuffer` to true. This reintroduces the
-issue above: a buffer call that blocks then blocks the whole server. Use
-it only for a buffer that returns at once.
+**To restore the previous behaviour.** From v1.29.0 to v1.31.0,
+`ServerOptions.SynchronousReportBuffer` set to true brought it back, with
+the issue above. Since v1.32.0 the option is ignored.

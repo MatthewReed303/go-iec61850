@@ -63,26 +63,30 @@ func TestSubscriberClose_StopsRunOnQuietTransport(t *testing.T) {
 	})
 }
 
-// Run returns only when its supervision goroutine has ended: while a
-// timeout check is still running, Run waits for it.
-func TestSubscriberRun_WaitsForSupervision(t *testing.T) {
+// The supervision goroutine runs no application code: with a Now and a
+// Metrics that block, timeouts are still detected, and Run (which waits
+// for the supervision goroutine) returns as soon as its context ends.
+func TestSubscriberRun_SupervisionRunsNoApplicationCode(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		entered := make(chan struct{})
 		release := make(chan struct{})
 		releaseOnce := sync.OnceFunc(func() { close(release) })
 		defer releaseOnce() // also when the test fails
 		var armed atomic.Bool
-		s, err := NewSubscriber(NewHub().NewPort(MAC{}), SubscriberConfig{
-			SupervisionInterval: time.Second,
-			// Without frames, Now is called by the timeout checks only.
-			Now: func() time.Time {
-				if armed.CompareAndSwap(true, false) {
-					close(entered)
-					<-release
-				}
-				return time.Now()
-			},
+		hold := func() {
+			if armed.Load() {
+				<-release
+			}
+		}
+		hub := NewHub()
+		port, tx := hub.NewPort(MAC{}), hub.NewPort(MAC{2, 0, 0, 0, 0, 9})
+		s, err := NewSubscriber(port, SubscriberConfig{
+			Now:     func() time.Time { hold(); return time.Now() },
+			Metrics: holdMetrics{hold: hold},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := s.Subscribe(SubscriptionConfig{Timeout: 50 * time.Millisecond})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -90,18 +94,17 @@ func TestSubscriberRun_WaitsForSupervision(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() { done <- s.Run(ctx) }()
-
-		armed.Store(true)
-		<-entered // the next timeout check is running and held
-		cancel()
 		synctest.Wait()
-		select {
-		case err := <-done:
-			t.Fatalf("Run returned %v while its supervision goroutine was still running", err)
-		default:
+		armed.Store(true)
+		if err := tx.Send(frameWith(t, nil, 1)); err != nil {
+			t.Fatal(err)
 		}
-
-		releaseOnce()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		if st := sub.Stats(); len(st) != 1 || st[0].Timeouts != 1 {
+			t.Errorf("stats %+v, want one timeout", st)
+		}
+		cancel()
 		synctest.Wait()
 		select {
 		case err := <-done:
@@ -109,7 +112,18 @@ func TestSubscriberRun_WaitsForSupervision(t *testing.T) {
 				t.Errorf("Run = %v, want nil", err)
 			}
 		default:
-			t.Fatal("Run has not returned after the supervision goroutine ended")
+			t.Error("Run waits for application code")
 		}
+		releaseOnce()
+		synctest.Wait()
+		_ = s.Close()
 	})
 }
+
+type holdMetrics struct {
+	NopMetrics
+	hold func()
+}
+
+func (m holdMetrics) ASDUReceived(string)           { m.hold() }
+func (m holdMetrics) Event(string, EventKind, bool) { m.hold() }

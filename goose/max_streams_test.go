@@ -33,8 +33,9 @@ func TestMaxStreams_Boundaries(t *testing.T) {
 	for _, c := range cases {
 		for _, n := range []int{c.limit - 1, c.limit, c.limit + 1} {
 			t.Run(fmt.Sprintf("MaxStreams=%d/streams=%d", c.maxStreams, n), func(t *testing.T) {
+				// Every frame's Metrics call is queued (ObservationQueue).
 				m := newCountingMetrics()
-				s, err := NewSubscriber(NewHub().NewPort(MAC{}), SubscriberConfig{Metrics: m})
+				s, err := NewSubscriber(NewHub().NewPort(MAC{}), SubscriberConfig{Metrics: m, ObservationQueue: DefaultObservationQueue + 8*n})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -53,6 +54,12 @@ func TestMaxStreams_Boundaries(t *testing.T) {
 				refused := uint64(max(n-c.limit, 0))
 				if got := sub.Counters().StreamsRefused; got != refused {
 					t.Errorf("StreamsRefused = %d, want %d", got, refused)
+				}
+				if err := s.FlushObservations(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if c := s.Counters(); c.DroppedStreams != refused {
+					t.Errorf("Counters().DroppedStreams = %d, want %d", c.DroppedStreams, refused)
 				}
 				m.mu.Lock()
 				defer m.mu.Unlock()

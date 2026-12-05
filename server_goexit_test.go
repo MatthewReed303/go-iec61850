@@ -170,9 +170,10 @@ func TestGoexit_ServeEndRuns(t *testing.T) {
 	stop()
 }
 
-// An OnConnect that calls runtime.Goexit: the transport is closed and
-// OnDisconnect, which pairs with an association, is not called.
-func TestGoexit_OnConnectClosesTransport(t *testing.T) {
+// An OnConnect that calls runtime.Goexit ends that call only (since
+// v1.32.0; before, the transport was closed): it is counted, the
+// association is served and its OnDisconnect is called.
+func TestGoexit_OnConnectEndsOnlyItsCall(t *testing.T) {
 	var disconnects atomic.Int32
 	srv := demoServer(t, ServerOptions{
 		OnConnect:    func(ConnectionEvent) { runtime.Goexit() },
@@ -184,14 +185,22 @@ func TestGoexit_OnConnectClosesTransport(t *testing.T) {
 		defer close(done)
 		_ = srv.Serve(context.Background(), serverT)
 	}()
-	<-done
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := mms.NewClient(ctx, clientT, mms.DialOptions{}); err == nil {
-		t.Error("association on a closed transport")
+	mc, err := mms.NewClient(ctx, clientT, mms.DialOptions{})
+	if err != nil {
+		t.Fatalf("association after OnConnect called runtime.Goexit: %v", err)
 	}
-	if disconnects.Load() != 0 {
-		t.Error("OnDisconnect called")
+	_ = mc.Abort(ctx)
+	<-done
+	if err := srv.FlushObservations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if disconnects.Load() != 1 {
+		t.Errorf("OnDisconnect calls = %d, want 1", disconnects.Load())
+	}
+	if srv.Stats().CallbacksRecovered == 0 {
+		t.Error("the runtime.Goexit of OnConnect is not counted")
 	}
 }
 
@@ -432,16 +441,28 @@ func (t *goexitSend) Send(frame []byte) error {
 	return t.Transport.Send(frame)
 }
 
-// A GOOSE or SV publisher whose transport calls runtime.Goexit stops, is
-// closed and is counted; the server closes.
+// A GOOSE publisher whose transport calls runtime.Goexit counts the frame
+// as a send error and goes on (its frames are sent by a goroutine of the
+// publisher since v1.32.0); an SV publisher's stops, is closed and is
+// counted. The servers close.
 func TestGoexit_Publishers(t *testing.T) {
 	gsrv := gooseServerFromCID(t)
 	gt := &goexitSend{Transport: goose.NewHub().NewPort(goose.MAC{})}
 	gt.armed.Store(true)
-	if _, err := gsrv.EnableGOOSE(GOOSEOptions{Transport: gt}); err != nil {
+	ge, err := gsrv.EnableGOOSE(GOOSEOptions{Transport: gt})
+	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return gsrv.Stats().CallbacksRecovered == 1 })
+	sendErrors := func() (n uint64) {
+		for _, ref := range ge.ControlBlocks() {
+			if p, _ := ge.Publisher(ref); p != nil {
+				st := p.State()
+				n += st.SendErrors
+			}
+		}
+		return n
+	}
+	waitFor(t, func() bool { return sendErrors() == 1 })
 	gsrv.Close()
 
 	raw, err := os.ReadFile("sv/testdata/mu-9-2le.icd")
@@ -508,11 +529,13 @@ func TestSecurityEvents_ControlRefusals(t *testing.T) {
 	if err := srv.handleControlWrite(ctx, ctlLD, "GGIO1", []string{"SPCSO1", "Oper"}, "Oper", mms.NewInteger(1)); err == nil {
 		t.Error("malformed Oper succeeded")
 	}
+	flushObs(t, srv) // reported on the server's lane: no association
 	p := boolParams(1)
 	p.OperTm = time.Now().Add(100 * time.Millisecond)
 	if term, err := c.OperateWait(ctx, mustParseRef(t, ctlTm), p); err == nil && term.Positive() {
 		t.Fatal("refused time activated operate: positive termination")
 	}
+	flushObs(t, srv)
 	ctl := rec.eventsOf(SecurityControl)
 	if len(ctl) < 3 || ctl[0].Service != ACSISelect || ctl[0].Err == nil || ctl[1].Service != ACSIOperate || ctl[1].Err == nil {
 		t.Errorf("control events = %+v", ctl)

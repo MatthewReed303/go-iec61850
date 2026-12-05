@@ -45,11 +45,12 @@ func connectTo(t *testing.T, ln *closingListener) *mms.Client {
 	return mc
 }
 
-// Shutdown waits for the connection goroutines of ListenAndServe (L15):
-// while an OnDisconnect hook has not returned, Shutdown does not return
-// nil. A context that ends first cuts the wait short and its error is
-// returned; a later Shutdown waits again and returns nil once the
-// goroutine has returned. The times are the fake time of the synctest
+// Shutdown waits for the connection goroutines of ListenAndServe and for
+// their observer lanes (L15): while an OnDisconnect hook has not
+// returned, Shutdown does not return nil. A context that ends first cuts
+// the wait short, its error is returned and the lane is counted as
+// abandoned; a later Shutdown waits again and returns nil once the hook
+// has returned. The times are the fake time of the synctest
 // bubble, and the bubble ends with no goroutine left.
 func TestServerShutdown_WaitsForConnectionGoroutines(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -88,11 +89,14 @@ func TestServerShutdown_WaitsForConnectionGoroutines(t *testing.T) {
 		if got := time.Since(start); got != limit {
 			t.Errorf("Shutdown returned after %v, want %v", got, limit)
 		}
-		// ListenAndServe waits for its connection goroutines too.
-		select {
-		case err := <-served:
-			t.Fatalf("ListenAndServe returned %v while OnDisconnect was still running", err)
-		default:
+		// OnDisconnect is called on the association's observer lane:
+		// ListenAndServe, which waits for the connection goroutines,
+		// returns (since v1.32.0), and the lane is counted as abandoned.
+		if err := <-served; !errors.Is(err, mms.ErrServerClosed) {
+			t.Errorf("ListenAndServe = %v, want ErrServerClosed", err)
+		}
+		if n := srv.Stats().ObservationsAbandoned; n != 1 {
+			t.Errorf("ObservationsAbandoned = %d, want 1", n)
 		}
 
 		// A later Shutdown waits for the goroutine that is still running.
@@ -107,9 +111,6 @@ func TestServerShutdown_WaitsForConnectionGoroutines(t *testing.T) {
 		releaseOnce()
 		if err := <-second; err != nil {
 			t.Errorf("second Shutdown = %v, want nil", err)
-		}
-		if err := <-served; !errors.Is(err, mms.ErrServerClosed) {
-			t.Errorf("ListenAndServe = %v, want ErrServerClosed", err)
 		}
 		if !finished.Load() {
 			t.Error("Shutdown returned nil before OnDisconnect had returned")

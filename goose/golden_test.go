@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-mms"
@@ -186,53 +187,59 @@ func TestGoldenPublisher(t *testing.T) {
 			name = "publisher-fixed-length"
 		}
 		t.Run(name, func(t *testing.T) {
-			now := time.Date(2026, 1, 2, 3, 4, 5, 250_000_000, time.UTC)
-			tr := &goldenTransport{}
-			cfg := PublisherConfig{
-				Dst:     MAC{0x01, 0x0c, 0xcd, 0x01, 0x00, 0x07},
-				VLAN:    &VLAN{Priority: 4, ID: 0x00a},
-				AppID:   0x3001,
-				GocbRef: "IED1LD0/LLN0$GO$gcb1",
-				DatSet:  "IED1LD0/LLN0$ds1",
-				GoID:    "gcb1",
-				ConfRev: 7,
-				MinTime: 4 * time.Millisecond,
-				MaxTime: time.Second,
-				Now:     func() time.Time { return now },
-			}
-			if fixed {
-				cfg.FixedOffs = true
-				cfg.MemberTypes = []mms.TypeSpec{{Type: mms.ValueTypeBoolean}, {Type: mms.ValueTypeInteger, Size: 32}}
-			}
-			p, err := NewPublisher(tr, cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = p.Close() }()
-			if err := p.Publish([]*mms.Value{mms.NewBoolean(false), mms.NewInteger(10)}); err != nil {
-				t.Fatal(err)
-			}
-			now = now.Add(4 * time.Millisecond)
-			p.retransmit(now)
-			now = now.Add(time.Millisecond)
-			if err := p.Publish([]*mms.Value{mms.NewBoolean(true), mms.NewInteger(-10)}); err != nil {
-				t.Fatal(err)
-			}
-			now = now.Add(time.Millisecond)
-			if err := p.SetFlags(true, true, false); err != nil {
-				t.Fatal(err)
-			}
-			if len(tr.frames) != 4 {
-				t.Fatalf("%d frames sent, want 4", len(tr.frames))
-			}
-			for i, fr := range tr.frames {
-				checkGolden(t, name+"-"+string(rune('1'+i)), fr)
-				d, err := Decode(fr)
-				if err != nil {
-					t.Fatalf("frame %d: %v", i+1, err)
+			// In a synctest bubble the host clock advances only with
+			// time.Sleep, so T (the Clock's reading advanced by it) is
+			// exact.
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Date(2026, 1, 2, 3, 4, 5, 250_000_000, time.UTC)
+				tr := &goldenTransport{}
+				cfg := PublisherConfig{
+					Dst:     MAC{0x01, 0x0c, 0xcd, 0x01, 0x00, 0x07},
+					VLAN:    &VLAN{Priority: 4, ID: 0x00a},
+					AppID:   0x3001,
+					GocbRef: "IED1LD0/LLN0$GO$gcb1",
+					DatSet:  "IED1LD0/LLN0$ds1",
+					GoID:    "gcb1",
+					ConfRev: 7,
+					MinTime: 4 * time.Millisecond,
+					MaxTime: time.Second,
+					Clock:   func() (time.Time, uint8) { return now, DefaultTimeQuality },
 				}
-				checkUnsecured(t, fr, d.Reserved1, d.Reserved2)
-			}
+				if fixed {
+					cfg.FixedOffs = true
+					cfg.MemberTypes = []mms.TypeSpec{{Type: mms.ValueTypeBoolean}, {Type: mms.ValueTypeInteger, Size: 32}}
+				}
+				p, err := NewPublisher(tr, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = p.Close() }()
+				if err := p.Publish([]*mms.Value{mms.NewBoolean(false), mms.NewInteger(10)}); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(4 * time.Millisecond)
+				p.retransmit(time.Now())
+				time.Sleep(time.Millisecond)
+				if err := p.Publish([]*mms.Value{mms.NewBoolean(true), mms.NewInteger(-10)}); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Millisecond)
+				if err := p.SetFlags(true, true, false); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait() // the sender goroutine has sent the queued frames
+				if len(tr.frames) != 4 {
+					t.Fatalf("%d frames sent, want 4", len(tr.frames))
+				}
+				for i, fr := range tr.frames {
+					checkGolden(t, name+"-"+string(rune('1'+i)), fr)
+					d, err := Decode(fr)
+					if err != nil {
+						t.Fatalf("frame %d: %v", i+1, err)
+					}
+					checkUnsecured(t, fr, d.Reserved1, d.Reserved2)
+				}
+			})
 		})
 	}
 }

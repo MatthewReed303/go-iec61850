@@ -34,9 +34,11 @@ type DialOptions struct {
 	// Logger, when non-nil, enables structured logging for IEC 61850
 	// operations. When nil (the default), no logging is emitted.
 	//
-	// When [DialOptions.MMS].Logger is also nil, this logger is passed
-	// through to the underlying [mms.Client]. ISO transport logging
-	// ([iso.WithLogger]) is independent and is not set from here.
+	// When [DialOptions.MMS].Logger is also nil, the client's logger is
+	// passed through to the underlying [mms.Client]. ISO transport
+	// logging ([iso.WithLogger]) is independent and is not set from here.
+	//
+	// The handler is called as [ClientOptions].Logger says.
 	Logger *slog.Logger
 
 	// Strictness controls validation behavior.
@@ -124,6 +126,15 @@ type DialOptions struct {
 type ClientOptions struct {
 	// Logger, when non-nil, enables structured logging for IEC 61850
 	// operations. When nil (the default), no logging is emitted.
+	//
+	// The Logger's handler is called on a goroutine of the client, one
+	// record at a time, never on the goroutine that logs: a record is
+	// queued (at most 256), and one that finds the queue full is dropped.
+	// Enabled is answered from the handler's last answer for that level
+	// (a level it declined is asked again after a second).
+	// [Client.FlushLogs] waits for the queue. Before v1.32.0 the handler
+	// was called on the goroutine that logged, the MMS client's reader
+	// among them (a LastApplError or CommandTermination it received).
 	Logger *slog.Logger
 
 	// Strictness controls validation behavior.

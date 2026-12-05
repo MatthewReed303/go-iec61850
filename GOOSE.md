@@ -146,17 +146,24 @@ err = pub.Publish(values)   // state change: stNum+1, sqNum 0, schedule restarts
 - **Flags.** `Test`, `Simulation` and `NdsCom` are set in the config or at
   runtime with `SetFlags`. `SetEnabled(false)` stops sending (GoEna).
 - **Concurrency and shutdown.** All methods are safe for concurrent use.
-  `Publish` sends synchronously and returns the transport error; `Run`
+  `Publish` queues the frame of the new state and returns; `Run`
   returns when its context ends; `Close` stops it. `State()` reports
-  stNum, sqNum, t, the current interval and the frames sent.
-- **Application code outside the lock.** The `Transport`, the `Metrics`
-  and the `Logger` are called with no lock of the publisher held: a frame
-  is built under the lock and sent after it is released, so `State`,
-  `Config` and the state changes of other goroutines do not wait for a
-  slow transport or hook. The frames reach the transport one at a time in
-  the order of their (stNum, sqNum), each frame's `Metrics` and `Logger`
-  calls before the next frame; `SetEnabled(false)` returns after the
-  frames built before it have been sent.
+  stNum, sqNum, t, the current interval, the frames sent, `SendErrors`
+  and `SendDropped`.
+- **Application code off the publishing goroutines** (since v1.32.0).
+  The `Transport` is called by a goroutine of the publisher only, never
+  by `Publish`, `SetFlags`, `SetEnabled` or `Run`, and with no lock held:
+  a frame is built under the lock and queued (at most `SendQueue`, default
+  32), and the frames reach the transport one at a time in the order of
+  their (stNum, sqNum). A transport that blocks holds only that goroutine:
+  a frame that finds the queue full is dropped and counted in
+  `SendDropped`, and no retransmission is built while a frame waits. A
+  transport error is counted in `SendErrors` and reported to the
+  `Metrics` and the `Logger`; `Publish` no longer returns it. The
+  `Metrics` calls and log records are queued for goroutines of their own
+  (`ObservationStats`, `FlushObservations`), and `Clock`/`Now` are read
+  on a sampler goroutine (OBSERVABILITY.md). `SetEnabled(false)` returns
+  after the frames built before it have been sent or dropped.
 
 ## Subscriber
 
@@ -239,8 +246,8 @@ A `Handler` call that does not return normally is recovered: it is
 logged at error level with its stack, counted in
 `Subscription.Counters().CallbacksRecovered`, and the `Handler` receives
 the following events. The same holds for `OnDecodeError` and the
-`Metrics` methods, counted in `Subscriber.CallbacksRecovered()` (a
-publisher's `Metrics` calls are logged only).
+`Metrics` methods, counted in `Subscriber.CallbacksRecovered()` and
+`ObservationStats().Recovered` (a publisher's in `ObservationStats` only).
 
 ## Transports
 
@@ -439,14 +446,15 @@ srv.SetValue(ctx, "LD0/GGIO1$ST$Ind1$stVal", mms.NewBoolean(true)) // -> new GOO
   7-2 Table 42 although 8-1 Table 73 maps them read-only (PIXIT choice).
 - `GOOSEEngine.ControlBlocks()`, `Publisher(ref)`, `SetEnabled(ref, on)`
   and `Stop()`; `Server.Close` stops the engine.
-- The engine holds no lock of its own or of a GoCB while the `Transport`,
-  the `Metrics` or the `Logger` runs. A slow transport or hook delays the
-  frames of the GoCB it is sending for and the `Server.SetValue` or write
-  that published them, not another GoCB, another data attribute or
-  another association. A GoEna write reads the transport's `HardwareAddr`
-  before it takes the GoCB's lock. The `ServerOptions.Clock` that stamps a
-  new state runs under the publisher's lock, with the same reach as the
-  `Transport`.
+- Since v1.32.0 no application code runs on the goroutine that
+  publishes a GoCB's change (`Server.SetValue`, a write, a control, a
+  setting group activation): the `Transport` is called by the
+  publisher's send goroutine, the `Metrics` and `Logger` through their
+  queues, and the `ServerOptions.Clock` that stamps a new state is read
+  by the server's sampler goroutine. A slow transport or hook delays only
+  the frames of its GoCB. The transport's `HardwareAddr` is read once, by
+  `EnableGOOSE`. `GOOSEEngine.Stop` and `Server.Close` wait for the
+  engine's goroutines within their bound.
 - The server's MMS domain is the logical device's IEC 61850-8-1 name, and
   so is the gocbRef it publishes (`IED1LD0/LLN0$GO$gcb1`): LDevice@ldName
   when the SCL has one, else the IED name followed by the instance. Before
@@ -489,7 +497,9 @@ library's `ErrInvalidArgument` and `ErrProtocol`.
 ## Logging and metrics
 
 Publisher and subscriber configs take a `*slog.Logger` (silent when nil)
-and a `goose.Metrics`:
+and a `goose.Metrics`, both delivered through bounded queues off the
+sending and receiving goroutines (`ObservationQueue`, default 1024
+calls; 256 log records):
 
 ```go
 type Metrics interface {

@@ -187,6 +187,10 @@ func TestServerOptions_ConnectionHooks(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Logf("server returned: %v", err)
 	}
+	// The hooks are called on the association's observer lane.
+	if err := srv.FlushObservations(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	if got := connectCount.Load(); got != 1 {
 		t.Errorf("OnConnect called %d times, want 1", got)

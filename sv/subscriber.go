@@ -17,6 +17,7 @@ import (
 
 	"github.com/otfabric/go-iec61850/internal/callq"
 	"github.com/otfabric/go-iec61850/internal/panicval"
+	"github.com/otfabric/go-iec61850/internal/stamp"
 	"github.com/otfabric/go-iec61850/l2"
 )
 
@@ -74,14 +75,37 @@ type SubscriberConfig struct {
 	// wait for the calls.
 	DecodeErrorQueue int
 
-	// Now is the clock (default time.Now).
+	// Now, when non-nil, is the source of the receive times (Event.Time,
+	// Sample.Received, Stats.First and Last); nil uses the host clock
+	// (time.Now). Timeouts and the rate are measured on the Go runtime's
+	// monotonic clock whatever Now returns.
+	//
+	// Now is never called on the receiving goroutine or the supervision
+	// goroutine: the subscriber reads it on a goroutine of its own, at
+	// most one call at a time, whenever its last reading is older than
+	// 100 ms when a time is needed. A receive time is that reading
+	// advanced by the host's monotonic clock since it was taken; before
+	// the first reading, or when the last one is older than 10 s (a Now
+	// that blocks), it is the host time. Before v1.32.0 Now was called on
+	// the receiving goroutine for every frame and on the supervision
+	// goroutine, and also measured timeouts and the rate.
 	Now func() time.Time
 
-	// Logger receives diagnostics; nil disables logging.
+	// Logger receives diagnostics; nil disables logging. Its records are
+	// delivered off the receiving and supervision goroutines (see
+	// [ObservationStats]).
 	Logger *slog.Logger
 
-	// Metrics receives counters; nil disables metrics.
+	// Metrics receives counters; nil disables metrics. Its calls are
+	// delivered off the receiving and supervision goroutines (see
+	// [Metrics]); [Subscriber.Counters] counts the same frames without
+	// application code.
 	Metrics Metrics
+
+	// ObservationQueue is the number of Metrics calls queued for the
+	// goroutine that makes them; zero means [DefaultObservationQueue].
+	// Negative values are invalid.
+	ObservationQueue int
 }
 
 // SubscriptionConfig selects and supervises one or more SV streams.
@@ -375,10 +399,15 @@ type Stats struct {
 // be fed with [Subscriber.HandleFrame] (for example from an l2.Demux
 // port read elsewhere).
 type Subscriber struct {
-	t       Transport
-	cfg     SubscriberConfig
-	logger  *slog.Logger
-	metrics Metrics
+	t      Transport
+	cfg    SubscriberConfig
+	logger *slog.Logger // queued: see ObservationStats
+	obs    *observer
+	clock  *stamp.Sampler // of SubscriberConfig.Now; nil: the host clock
+
+	// The library's counters (Counters).
+	asdus, droppedDecode, droppedSimulation, droppedFiltered, droppedStreams,
+	events, eventsDropped atomic.Uint64
 
 	mu     sync.RWMutex
 	subs   []*Subscription
@@ -422,14 +451,21 @@ func NewSubscriber(t Transport, cfg SubscriberConfig) (*Subscriber, error) {
 	if cfg.SupervisionInterval <= 0 {
 		cfg.SupervisionInterval = 10 * time.Millisecond
 	}
-	if cfg.Now == nil {
-		cfg.Now = time.Now
+	if cfg.ObservationQueue < 0 {
+		return nil, configErr("ObservationQueue", "negative")
 	}
 	if cfg.DecodeErrorQueue == 0 {
 		cfg.DecodeErrorQueue = DefaultDecodeErrorQueue
 	}
-	s := &Subscriber{t: t, cfg: cfg, logger: orDiscard(cfg.Logger), done: make(chan struct{})}
-	s.metrics = guardMetrics(cfg.Metrics, s.logger, &s.recovered)
+	if cfg.ObservationQueue == 0 {
+		cfg.ObservationQueue = DefaultObservationQueue
+	}
+	s := &Subscriber{t: t, cfg: cfg, done: make(chan struct{})}
+	s.obs = newObserver(cfg.Metrics, cfg.Logger, cfg.ObservationQueue, &s.recovered)
+	s.logger = s.obs.log
+	if cfg.Now != nil {
+		s.clock = stamp.NewTime(cfg.Now)
+	}
 	s.decodeErrs = callq.New(cfg.DecodeErrorQueue, nil)
 	return s, nil
 }
@@ -437,6 +473,80 @@ func NewSubscriber(t Transport, cfg SubscriberConfig) (*Subscriber, error) {
 // CallbacksRecovered returns the number of OnDecodeError and Metrics
 // calls of the subscriber that did not return normally.
 func (s *Subscriber) CallbacksRecovered() uint64 { return s.recovered.Load() }
+
+// SubscriberCounters are the subscriber's own counts of the frames and
+// ASDUs it handled and the events of its subscriptions. They are kept on
+// the receiving and supervision goroutines without application code, and
+// count what [Metrics] is told, whether or not a Metrics is configured or
+// its calls were dropped.
+type SubscriberCounters struct {
+	// ASDUs counts the received ASDUs that matched a subscription
+	// (Metrics.ASDUReceived).
+	ASDUs uint64
+
+	// DroppedDecode, DroppedSimulation, DroppedFiltered and
+	// DroppedStreams count the frames (for "streams" and a simulation
+	// mismatch of one stream: the ASDUs) dropped for the reasons
+	// Metrics.FrameDropped reports as "decode", "simulation",
+	// "filtered" and "streams".
+	DroppedDecode, DroppedSimulation, DroppedFiltered, DroppedStreams uint64
+
+	// Events counts the events of the subscriptions (Metrics.Event);
+	// EventsDropped those dropped because the event queue was full.
+	Events, EventsDropped uint64
+}
+
+// Counters returns the subscriber's counters.
+func (s *Subscriber) Counters() SubscriberCounters {
+	return SubscriberCounters{
+		ASDUs: s.asdus.Load(), DroppedDecode: s.droppedDecode.Load(), DroppedSimulation: s.droppedSimulation.Load(),
+		DroppedFiltered: s.droppedFiltered.Load(), DroppedStreams: s.droppedStreams.Load(),
+		Events: s.events.Load(), EventsDropped: s.eventsDropped.Load(),
+	}
+}
+
+// ObservationStats returns the counts of the subscriber's Metrics calls
+// and log records.
+func (s *Subscriber) ObservationStats() ObservationStats { return s.obs.stats() }
+
+// FlushObservations waits until the Metrics calls and log records queued
+// before the call have been delivered or dropped, or until ctx is done,
+// and then returns ctx's error. Called from a Metrics method or the
+// Logger's handler, it does not wait for its own queue.
+func (s *Subscriber) FlushObservations(ctx context.Context) error { return s.obs.flush(ctx) }
+
+// The reasons of Metrics.FrameDropped.
+const (
+	reasonDecode     = "decode"
+	reasonSimulation = "simulation"
+	reasonFiltered   = "filtered"
+	reasonStreams    = "streams"
+)
+
+// stampAt returns the receive time of host time mono: mono itself, or
+// the time of SubscriberConfig.Now read off this goroutine.
+func (s *Subscriber) stampAt(mono time.Time) time.Time {
+	if s.clock == nil {
+		return mono
+	}
+	t, _ := s.clock.Now(mono, false)
+	return t
+}
+
+// dropped counts a frame dropped for reason and reports it to Metrics.
+func (s *Subscriber) dropped(reason string) {
+	switch reason {
+	case reasonDecode:
+		s.droppedDecode.Add(1)
+	case reasonSimulation:
+		s.droppedSimulation.Add(1)
+	case reasonFiltered:
+		s.droppedFiltered.Add(1)
+	case reasonStreams:
+		s.droppedStreams.Add(1)
+	}
+	s.obs.frameDropped(reason)
+}
 
 // Subscription is a set of streams selected by a [SubscriptionConfig].
 type Subscription struct {
@@ -470,10 +580,13 @@ type stream struct {
 	have    bool
 	wrap    int // 0 = unknown (65536 assumed, learnable)
 	learned bool
-	ooo     int  // consecutive out-of-order counters
-	simSeen bool // a simulated ASDU was accepted (SV-07)
-	winAt   time.Time
+	ooo     int       // consecutive out-of-order counters
+	simSeen bool      // a simulated ASDU was accepted (SV-07)
+	winAt   time.Time // host time (monotonic) of the rate window
 	winN    uint64
+	// lastMono is the host time (monotonic) of the last ASDU, for the
+	// timeout.
+	lastMono time.Time
 	// dropped counts the samples dropped by the queue since the last
 	// one queued (receiving goroutine only).
 	dropped int
@@ -565,6 +678,9 @@ func (s *Subscriber) Close() error {
 	if e := s.decodeErrs.Wait(ctx); e != nil && err == nil {
 		err = e
 	}
+	if e := s.obs.close(ctx); e != nil && err == nil {
+		err = e
+	}
 	return err
 }
 
@@ -579,7 +695,7 @@ func (s *Subscriber) Run(ctx context.Context) error {
 	var supervision sync.WaitGroup
 	defer supervision.Wait() // after cancel
 	defer cancel()
-	supervision.Go(func() { s.supervise(ctx, cancel, &supervision) })
+	supervision.Go(func() { s.supervise(ctx, cancel) })
 	sr, _ := s.t.(l2.SourceReceiver)
 	for {
 		raw, from, err := s.recv(ctx, sr)
@@ -604,29 +720,17 @@ func (s *Subscriber) isClosed() bool {
 
 // supervise runs the timeout checks until ctx is done or the subscriber
 // is closed; on Close it calls stop, which ends Run's context and with it
-// a Recv that waits for a frame.
-//
-// Application code it calls (the Metrics, the configured Now) that calls
-// runtime.Goexit ends the goroutine: it is logged and counted in
-// CallbacksRecovered, and a new goroutine of wg supervises on.
-func (s *Subscriber) supervise(ctx context.Context, stop context.CancelFunc, wg *sync.WaitGroup) {
-	returned := false
-	defer func() {
-		if !returned {
-			s.recovered.Add(1)
-			s.logger.Error("sv: supervision callback called runtime.Goexit")
-			wg.Go(func() { s.supervise(ctx, stop, wg) })
-		}
-	}()
+// a Recv that waits for a frame. It calls no application code: the
+// Metrics calls and log records of a timeout are queued (see
+// ObservationStats).
+func (s *Subscriber) supervise(ctx context.Context, stop context.CancelFunc) {
 	t := time.NewTicker(s.cfg.SupervisionInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			returned = true
 			return
 		case <-s.done:
-			returned = true
 			stop()
 			return
 		case <-t.C:
@@ -637,12 +741,13 @@ func (s *Subscriber) supervise(ctx context.Context, stop context.CancelFunc, wg 
 
 // CheckTimeouts runs one timeout check (Run calls it periodically).
 func (s *Subscriber) CheckTimeouts() {
-	now := s.cfg.Now()
+	mono := time.Now()
+	now := s.stampAt(mono)
 	s.mu.RLock()
 	subs := s.subs
 	s.mu.RUnlock()
 	for _, sub := range subs {
-		sub.checkTimeouts(now)
+		sub.checkTimeouts(now, mono)
 	}
 }
 
@@ -666,13 +771,14 @@ func (s *Subscriber) HandleFrame(raw []byte) { s.HandleFrameFrom(raw, netip.Addr
 // it when the transport is an [l2.SourceReceiver]. It must not be
 // called concurrently with itself, HandleFrame or Run.
 func (s *Subscriber) HandleFrameFrom(raw []byte, from netip.AddrPort) {
-	now := s.cfg.Now()
+	mono := time.Now()
+	now := s.stampAt(mono)
 	f := &s.frame
 	if err := DecodeInto(f, raw, s.cfg.Limits); err != nil {
 		if errors.Is(err, ErrNotSV) {
 			return
 		}
-		s.metrics.FrameDropped("decode")
+		s.dropped(reasonDecode)
 		s.logger.Debug("sv: decode failed", "error", err)
 		if s.cfg.OnDecodeError != nil {
 			s.callOnDecodeError(raw, err)
@@ -681,7 +787,7 @@ func (s *Subscriber) HandleFrameFrom(raw []byte, from netip.AddrPort) {
 	}
 	f.From = from
 	if f.Simulation && !s.cfg.AcceptSimulation {
-		s.metrics.FrameDropped("simulation")
+		s.dropped(reasonSimulation)
 		return
 	}
 	s.mu.RLock()
@@ -689,12 +795,12 @@ func (s *Subscriber) HandleFrameFrom(raw []byte, from netip.AddrPort) {
 	s.mu.RUnlock()
 	matched := false
 	for _, sub := range subs {
-		if sub.process(f, now) {
+		if sub.process(f, now, mono) {
 			matched = true
 		}
 	}
 	if !matched {
-		s.metrics.FrameDropped("filtered")
+		s.dropped(reasonFiltered)
 	}
 }
 
@@ -714,7 +820,7 @@ func (sub *Subscription) matchesFrame(f *Frame) bool {
 
 // process handles the ASDUs of f that match; it reports whether any did.
 // The ASDUs accepted for OnASDU are queued together, with one copy of f.
-func (sub *Subscription) process(f *Frame, now time.Time) bool {
+func (sub *Subscription) process(f *Frame, now, mono time.Time) bool {
 	if !sub.matchesFrame(f) {
 		return false
 	}
@@ -725,8 +831,9 @@ func (sub *Subscription) process(f *Frame, now time.Time) bool {
 			continue
 		}
 		matched = true
-		sub.s.metrics.ASDUReceived(a.SvID)
-		sub.handleASDU(f, i, a, now)
+		sub.s.asdus.Add(1)
+		sub.s.obs.asduReceived(a.SvID)
+		sub.handleASDU(f, i, a, now, mono)
 	}
 	if len(sub.pend) > 0 {
 		sub.asdus.put(f, now, sub.pend)
@@ -736,7 +843,7 @@ func (sub *Subscription) process(f *Frame, now time.Time) bool {
 	return matched
 }
 
-func (sub *Subscription) handleASDU(f *Frame, idx int, a *ASDU, now time.Time) {
+func (sub *Subscription) handleASDU(f *Frame, idx int, a *ASDU, now, mono time.Time) {
 	key := StreamKey{Src: f.Src, AppID: f.AppID, SvID: a.SvID}
 	sub.mu.Lock()
 	if sub.closed {
@@ -756,7 +863,7 @@ func (sub *Subscription) handleASDU(f *Frame, idx int, a *ASDU, now time.Time) {
 				sub.s.logger.Warn("sv: subscription supervises MaxStreams streams, ASDUs of further streams are dropped",
 					"maxStreams", sub.cfg.MaxStreams, "stream", key.String())
 			}
-			sub.s.metrics.FrameDropped("streams")
+			sub.s.dropped(reasonStreams)
 			return
 		}
 		st = &stream{st: Stats{Stream: key, SmpCntWrap: 65536}}
@@ -770,7 +877,7 @@ func (sub *Subscription) handleASDU(f *Frame, idx int, a *ASDU, now time.Time) {
 		st.simSeen = true
 	} else if st.simSeen {
 		sub.mu.Unlock()
-		sub.s.metrics.FrameDropped("simulation")
+		sub.s.dropped(reasonSimulation)
 		return
 	}
 	if idx == 0 || st.st.Frames == 0 {
@@ -781,7 +888,8 @@ func (sub *Subscription) handleASDU(f *Frame, idx int, a *ASDU, now time.Time) {
 		st.st.First = now
 	}
 	st.st.Last = now
-	sub.updateRate(st, now)
+	st.lastMono = mono
+	sub.updateRate(st, mono)
 
 	if err := sub.validate(a); err != nil {
 		st.st.Invalid++
@@ -988,11 +1096,11 @@ func (sub *Subscription) validate(a *ASDU) error {
 	return nil
 }
 
-func (sub *Subscription) checkTimeouts(now time.Time) {
+func (sub *Subscription) checkTimeouts(now, mono time.Time) {
 	sub.mu.Lock()
 	var evs []Event
 	for k, st := range sub.streams {
-		if st.st.Status != StatusTimeout && now.Sub(st.st.Last) > sub.cfg.Timeout {
+		if st.st.Status != StatusTimeout && mono.Sub(st.lastMono) > sub.cfg.Timeout {
 			st.st.Status = StatusTimeout
 			st.st.Timeouts++
 			st.st.Rate = 0
@@ -1024,9 +1132,11 @@ func (sub *Subscription) emit(ev Event) {
 		sub.evLost++
 	}
 	sub.mu.Unlock()
-	// The application's Metrics runs without sub.mu: it may call Stats
-	// or Counters.
-	sub.s.metrics.Event(ev.Stream.SvID, ev.Kind, dropped)
+	sub.s.events.Add(1)
+	if dropped {
+		sub.s.eventsDropped.Add(1)
+	}
+	sub.s.obs.event(ev.Stream.SvID, ev.Kind, dropped)
 }
 
 // callOnASDU hands smp to OnASDU. A call that does not return normally

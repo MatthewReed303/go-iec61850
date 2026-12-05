@@ -18,6 +18,7 @@ import (
 	"github.com/otfabric/go-iec61850/internal/callq"
 	"github.com/otfabric/go-iec61850/internal/goid"
 	"github.com/otfabric/go-iec61850/internal/panicval"
+	"github.com/otfabric/go-iec61850/internal/stamp"
 	"github.com/otfabric/go-iec61850/l2"
 	"github.com/otfabric/go-mms"
 )
@@ -293,11 +294,21 @@ type SubscriberConfig struct {
 	// Limits bounds decoding (zero uses [DefaultLimits]).
 	Limits Limits
 
-	// Logger receives diagnostics. Nil disables logging.
+	// Logger receives diagnostics. Nil disables logging. Its records
+	// are delivered off the receiving goroutine and the supervision
+	// timers (see [ObservationStats]).
 	Logger *slog.Logger
 
-	// Metrics receives counters. Nil disables metrics.
+	// Metrics receives counters. Nil disables metrics. Its calls are
+	// delivered off the receiving goroutine and the supervision timers
+	// (see [Metrics]); [Subscriber.Counters] counts the same frames
+	// without application code.
 	Metrics Metrics
+
+	// ObservationQueue is the number of Metrics calls queued for the
+	// goroutine that makes them; zero means [DefaultObservationQueue].
+	// Negative values are invalid.
+	ObservationQueue int
 
 	// OnDecodeError, when non-nil, is called with frames that are not
 	// valid GOOSE (non-GOOSE EtherTypes are ignored silently).
@@ -329,17 +340,34 @@ type SubscriberConfig struct {
 	// wait for the calls.
 	DecodeErrorQueue int
 
-	// Now returns the current time; nil uses [time.Now].
+	// Now, when non-nil, is the source of the receive times
+	// (Event.Received, Supervision.LastRx); nil uses the host clock
+	// (time.Now). timeAllowedToLive is supervised on the Go runtime's
+	// monotonic clock whatever Now returns.
+	//
+	// Now is never called on the receiving goroutine or a supervision
+	// timer: the subscriber reads it on a goroutine of its own, at most
+	// one call at a time, whenever its last reading is older than 100
+	// ms when a frame is received. A receive time is that reading
+	// advanced by the host's monotonic clock since it was taken; before
+	// the first reading, or when the last one is older than 10 s (a Now
+	// that blocks), it is the host time. Before v1.32.0 Now was called on
+	// the receiving goroutine for every frame and on the timers.
 	Now func() time.Time
 }
 
 // Subscriber receives GOOSE frames from a transport and dispatches them
 // to subscriptions.
 type Subscriber struct {
-	t       Transport
-	cfg     SubscriberConfig
-	logger  *slog.Logger
-	metrics Metrics
+	t      Transport
+	cfg    SubscriberConfig
+	logger *slog.Logger // queued: see ObservationStats
+	obs    *observer
+	clock  *stamp.Sampler // of SubscriberConfig.Now; nil: the host clock
+
+	// The library's counters (Counters).
+	received, droppedDecode, droppedSimulation, droppedFiltered, droppedStreams,
+	events, eventsDropped atomic.Uint64
 
 	mu     sync.RWMutex
 	subs   []*Subscription
@@ -374,14 +402,21 @@ func NewSubscriber(t Transport, cfg SubscriberConfig) (*Subscriber, error) {
 	if cfg.DecodeErrorQueue < 0 {
 		return nil, configErr("DecodeErrorQueue", "negative")
 	}
-	if cfg.Now == nil {
-		cfg.Now = time.Now
+	if cfg.ObservationQueue < 0 {
+		return nil, configErr("ObservationQueue", "negative")
 	}
 	if cfg.DecodeErrorQueue == 0 {
 		cfg.DecodeErrorQueue = DefaultDecodeErrorQueue
 	}
-	s := &Subscriber{t: t, cfg: cfg, logger: orDiscard(cfg.Logger)}
-	s.metrics = guardMetrics(cfg.Metrics, s.logger, &s.recovered)
+	if cfg.ObservationQueue == 0 {
+		cfg.ObservationQueue = DefaultObservationQueue
+	}
+	s := &Subscriber{t: t, cfg: cfg}
+	s.obs = newObserver(cfg.Metrics, cfg.Logger, cfg.ObservationQueue, &s.recovered)
+	s.logger = s.obs.log
+	if cfg.Now != nil {
+		s.clock = stamp.NewTime(cfg.Now)
+	}
 	s.decodeErrs = callq.New(cfg.DecodeErrorQueue, nil)
 	return s, nil
 }
@@ -389,6 +424,80 @@ func NewSubscriber(t Transport, cfg SubscriberConfig) (*Subscriber, error) {
 // CallbacksRecovered returns the number of OnDecodeError and Metrics
 // calls of the subscriber that did not return normally.
 func (s *Subscriber) CallbacksRecovered() uint64 { return s.recovered.Load() }
+
+// SubscriberCounters are the subscriber's own counts of the frames it
+// handled and the events of its subscriptions. They are kept on the
+// receiving goroutine without application code, and count what
+// [Metrics] is told, whether or not a Metrics is configured or its calls
+// were dropped.
+type SubscriberCounters struct {
+	// Received counts the decoded frames that matched at least one
+	// subscription (Metrics.FrameReceived).
+	Received uint64
+
+	// DroppedDecode, DroppedSimulation, DroppedFiltered and
+	// DroppedStreams count the frames dropped for the reasons
+	// Metrics.FrameDropped reports as "decode", "simulation",
+	// "filtered" and "streams".
+	DroppedDecode, DroppedSimulation, DroppedFiltered, DroppedStreams uint64
+
+	// Events counts the events of the subscriptions (Metrics.Event);
+	// EventsDropped those dropped because the event queue was full.
+	Events, EventsDropped uint64
+}
+
+// Counters returns the subscriber's counters.
+func (s *Subscriber) Counters() SubscriberCounters {
+	return SubscriberCounters{
+		Received: s.received.Load(), DroppedDecode: s.droppedDecode.Load(), DroppedSimulation: s.droppedSimulation.Load(),
+		DroppedFiltered: s.droppedFiltered.Load(), DroppedStreams: s.droppedStreams.Load(),
+		Events: s.events.Load(), EventsDropped: s.eventsDropped.Load(),
+	}
+}
+
+// ObservationStats returns the counts of the subscriber's Metrics calls
+// and log records.
+func (s *Subscriber) ObservationStats() ObservationStats { return s.obs.stats() }
+
+// FlushObservations waits until the Metrics calls and log records queued
+// before the call have been delivered or dropped, or until ctx is done,
+// and then returns ctx's error. Called from a Metrics method or the
+// Logger's handler, it does not wait for its own queue.
+func (s *Subscriber) FlushObservations(ctx context.Context) error { return s.obs.flush(ctx) }
+
+// now returns the receive time: the host time, or the time of
+// SubscriberConfig.Now read off this goroutine.
+func (s *Subscriber) now() time.Time {
+	n := time.Now()
+	if s.clock == nil {
+		return n
+	}
+	t, _ := s.clock.Now(n, false)
+	return t
+}
+
+// dropped counts a frame dropped for reason and reports it to Metrics.
+func (s *Subscriber) dropped(reason string) {
+	switch reason {
+	case reasonDecode:
+		s.droppedDecode.Add(1)
+	case reasonSimulation:
+		s.droppedSimulation.Add(1)
+	case reasonFiltered:
+		s.droppedFiltered.Add(1)
+	case reasonStreams:
+		s.droppedStreams.Add(1)
+	}
+	s.obs.frameDropped(reason)
+}
+
+// The reasons of Metrics.FrameDropped.
+const (
+	reasonDecode     = "decode"
+	reasonSimulation = "simulation"
+	reasonFiltered   = "filtered"
+	reasonStreams    = "streams"
+)
 
 // Subscribe adds a subscription.
 func (s *Subscriber) Subscribe(cfg SubscriptionConfig) (*Subscription, error) {
@@ -465,13 +574,13 @@ func (s *Subscriber) HandleFrame(raw []byte) { s.HandleFrameFrom(raw, netip.Addr
 // the network address from, which is reported as Frame.From. Run calls
 // it when the transport is an [l2.SourceReceiver].
 func (s *Subscriber) HandleFrameFrom(raw []byte, from netip.AddrPort) {
-	now := s.cfg.Now()
+	now := s.now()
 	f, err := DecodeWithLimits(raw, s.cfg.Limits)
 	if err != nil {
 		if errors.Is(err, ErrNotGOOSE) {
 			return
 		}
-		s.metrics.FrameDropped("decode")
+		s.dropped(reasonDecode)
 		s.logger.Debug("goose: decode failed", "error", err)
 		if s.cfg.OnDecodeError != nil {
 			s.callOnDecodeError(raw, err)
@@ -490,9 +599,10 @@ func (s *Subscriber) HandleFrameFrom(raw []byte, from netip.AddrPort) {
 		}
 	}
 	if matched {
-		s.metrics.FrameReceived(f.PDU.GocbRef)
+		s.received.Add(1)
+		s.obs.frameReceived(f.PDU.GocbRef)
 	} else {
-		s.metrics.FrameDropped("filtered")
+		s.dropped(reasonFiltered)
 	}
 }
 
@@ -500,10 +610,10 @@ func (s *Subscriber) HandleFrameFrom(raw []byte, from netip.AddrPort) {
 // returns when the transport is closed or its context is cancelled.
 // Close may be called from a Handler: see [Subscription.Close].
 //
-// Close waits for the Handlers' goroutines and the OnDecodeError calls
-// at most [DefaultCloseTimeout] in all, as [Subscriber.CloseContext]
-// does with a context of that timeout, and then returns
-// [context.DeadlineExceeded].
+// Close waits for the Handlers' goroutines, the OnDecodeError calls and
+// the Metrics calls and log records queued before it at most
+// [DefaultCloseTimeout] in all, as [Subscriber.CloseContext] does with a
+// context of that timeout, and then returns [context.DeadlineExceeded].
 func (s *Subscriber) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultCloseTimeout)
 	defer cancel()
@@ -513,9 +623,13 @@ func (s *Subscriber) Close() error {
 // CloseContext is [Subscriber.Close] with a bound on the waits for the
 // Handlers: it closes every subscription as
 // [Subscription.CloseContext] does, stops the OnDecodeError calls (see
-// [SubscriberConfig.DecodeErrorQueue]), waits for the Handlers'
-// goroutines and the OnDecodeError calls queued only until ctx is done,
-// and then returns ctx's error.
+// [SubscriberConfig.DecodeErrorQueue]) and the observations (see
+// [ObservationStats]), waits for the Handlers' goroutines, the
+// OnDecodeError calls and the observations queued only until ctx is
+// done, and then returns ctx's error. Observations still queued then are
+// dropped and counted in ObservationStats; those of frames handled after
+// Close are dropped and counted too. Called from a Metrics method or the
+// Logger's handler, it does not wait for that call's queue.
 func (s *Subscriber) CloseContext(ctx context.Context) error {
 	s.mu.Lock()
 	subs := s.subs
@@ -530,6 +644,9 @@ func (s *Subscriber) CloseContext(ctx context.Context) error {
 		}
 	}
 	if e := s.decodeErrs.Wait(ctx); e != nil && err == nil {
+		err = e
+	}
+	if e := s.obs.close(ctx); e != nil && err == nil {
 		err = e
 	}
 	return err
@@ -771,11 +888,9 @@ func (sub *Subscription) matches(f *Frame) bool {
 }
 
 // observations holds the Metrics calls and log lines of one frame or one
-// timeout of a subscription. They are taken while sub.mu is held and made
-// by report once it is released, so that the application's Metrics and
-// slog.Handler never run under sub.mu (they may call Supervision or
-// Counters). It lives on the caller's stack: a frame allocates nothing
-// for it.
+// timeout of a subscription. They are taken while sub.mu is held and
+// queued by report once it is released. It lives on the caller's stack:
+// a frame allocates nothing for it.
 type observations struct {
 	events  [4]eventObservation // a frame emits at most 4 events (process)
 	n       int
@@ -803,7 +918,8 @@ func (o *observations) event(e eventObservation) {
 	o.more = append(o.more, e)
 }
 
-// report makes the observations; sub.mu is not held.
+// report counts the observations and queues them for the Metrics and
+// the Logger; sub.mu is not held.
 func (o *observations) report(s *Subscriber) {
 	for _, e := range o.events[:o.n] {
 		e.report(s)
@@ -812,7 +928,7 @@ func (o *observations) report(s *Subscriber) {
 		e.report(s)
 	}
 	if o.dropped != "" {
-		s.metrics.FrameDropped(o.dropped)
+		s.dropped(o.dropped)
 	}
 	if o.refused {
 		s.logger.Warn("goose: subscription supervises MaxStreams streams, frames of further streams are dropped",
@@ -824,8 +940,10 @@ func (o *observations) report(s *Subscriber) {
 }
 
 func (e eventObservation) report(s *Subscriber) {
-	s.metrics.Event(e.gocbRef, e.kind, e.dropped)
+	s.events.Add(1)
+	s.obs.event(e.gocbRef, e.kind, e.dropped)
 	if e.dropped {
+		s.eventsDropped.Add(1)
 		s.logger.Warn("goose: event queue full, event dropped", "gocbRef", e.gocbRef, "kind", e.kind.String())
 	}
 }
@@ -875,7 +993,7 @@ func (sub *Subscription) processLocked(f *Frame, now time.Time, o *observations)
 	// subscription does not accept is dropped before it can create a
 	// stream, so it takes none of the MaxStreams slots.
 	if f.Simulation && !sub.cfg.AcceptSimulation {
-		o.dropped = "simulation"
+		o.dropped = reasonSimulation
 		return
 	}
 	key := StreamKey{Src: f.Src, AppID: f.AppID, GocbRef: f.PDU.GocbRef}
@@ -889,7 +1007,7 @@ func (sub *Subscription) processLocked(f *Frame, now time.Time, o *observations)
 				sub.refusedLogged = true
 				o.refused, o.maxStreams, o.key = true, sub.cfg.MaxStreams, key
 			}
-			o.dropped = "streams"
+			o.dropped = reasonStreams
 			return
 		}
 		st = &stream{sup: Supervision{Stream: key, ConfRevNum: sub.cfg.ConfRev}}
@@ -900,7 +1018,7 @@ func (sub *Subscription) processLocked(f *Frame, now time.Time, o *observations)
 		st.simSeen = true
 		st.sup.SimSt = true
 	} else if st.simSeen && sub.cfg.AcceptSimulation {
-		o.dropped = "simulation"
+		o.dropped = reasonSimulation
 		return
 	}
 
@@ -1081,7 +1199,7 @@ func (sub *Subscription) armTimer(key StreamKey, st *stream) {
 }
 
 func (sub *Subscription) expire(key StreamKey, gen uint64) {
-	now := sub.s.cfg.Now() // the clock may be the application's: not under sub.mu
+	now := sub.s.now()
 	var o observations
 	sub.mu.Lock()
 	sub.expireLocked(key, gen, now, &o)

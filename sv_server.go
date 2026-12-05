@@ -14,6 +14,7 @@ import (
 
 	"github.com/otfabric/go-mms"
 
+	"github.com/otfabric/go-iec61850/internal/obs"
 	"github.com/otfabric/go-iec61850/internal/servermodel"
 	"github.com/otfabric/go-iec61850/sv"
 )
@@ -92,7 +93,9 @@ type SVOptions struct {
 type SVEngine struct {
 	s    *Server
 	opts SVOptions
+	src  sv.MAC // opts.Transport.HardwareAddr(), read by EnableSV
 	log  *slog.Logger
+	logs *obs.Logs // the queue of SVOptions.Logger; nil: the server's
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -126,11 +129,17 @@ func (s *Server) EnableSV(opts SVOptions) (*SVEngine, error) {
 	if s.svEngine != nil {
 		return nil, fmt.Errorf("%w: already enabled", ErrSV)
 	}
+	var logs *obs.Logs
 	if opts.Logger == nil {
 		opts.Logger = s.logger
+	} else {
+		// Queued as the server's: the engine logs on the goroutines of
+		// SetValue and of MMS writes. Server.FlushLogs flushes it too.
+		logs = obs.NewLogs(opts.Logger, nil)
+		opts.Logger = logs.Logger()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	e := &SVEngine{s: s, opts: opts, log: opts.Logger, ctx: ctx, cancel: cancel, svcbs: map[string]*svcbRuntime{}}
+	e := &SVEngine{s: s, opts: opts, src: opts.Transport.HardwareAddr(), log: opts.Logger, logs: logs, ctx: ctx, cancel: cancel, svcbs: map[string]*svcbRuntime{}}
 	for i := range s.model.LogicalDevices {
 		ld := &s.model.LogicalDevices[i]
 		for j := range ld.LogicalNodes {
@@ -220,9 +229,21 @@ func (e *SVEngine) SetEnabled(ref string, enabled bool) error {
 }
 
 // Stop stops all publishers. It is idempotent; [Server.Close] calls it.
+// It waits at most 5 seconds for the publishers' goroutines (see
+// [Server.Close]): a publisher whose Transport or Source does not return
+// is abandoned (it ends when the call returns). Before v1.32.0 Stop
+// waited for them without a bound.
 func (e *SVEngine) Stop() {
+	ctx, cancel := context.WithTimeout(context.Background(), closeTaskBudget)
+	defer cancel()
+	_ = e.stop(ctx)
+}
+
+// stop stops all publishers and waits for their goroutines until ctx
+// ends; it then returns ctx's error.
+func (e *SVEngine) stop(ctx context.Context) error {
 	e.cancel()
-	e.wg.Wait()
+	return waitGroupContext(ctx, &e.wg)
 }
 
 func (rt *svcbRuntime) key(field string) string { return rt.prefix + "$" + field }
@@ -288,14 +309,8 @@ func (rt *svcbRuntime) values() []*mms.Value {
 }
 
 // setEnabled implements SvEna. It logs the change after mu is released.
-// Enabling reads the transport address before taking mu: HardwareAddr
-// is application code.
 func (rt *svcbRuntime) setEnabled(on bool) error {
-	var src sv.MAC
-	if on {
-		src = rt.e.opts.Transport.HardwareAddr()
-	}
-	svID, leaves, changed, err := rt.enable(on, src)
+	svID, leaves, changed, err := rt.enable(on, rt.e.src)
 	switch {
 	case !changed:
 	case on:
@@ -308,7 +323,7 @@ func (rt *svcbRuntime) setEnabled(on bool) error {
 
 // enable sets SvEna under mu. It returns whether a publisher was started
 // or SvEna set to false, and the svID and dataset leaves of a started
-// publisher. src is the transport address read by the caller: the
+// publisher. src is the transport address read by EnableSV: the
 // publisher it creates calls no application code (Transport, Logger,
 // Clock) under mu.
 func (rt *svcbRuntime) enable(on bool, src sv.MAC) (svID string, leaves int, changed bool, err error) {

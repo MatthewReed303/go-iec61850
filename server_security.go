@@ -206,14 +206,20 @@ func (s ACSIService) String() string {
 //
 // It runs on the goroutine of the association's [Server.Serve]: while it
 // runs, that association's next request waits and the other associations
-// go on. A control being decided stays in its state meanwhile (Selecting
-// for a select; Testing or WaitActivation for an operate), so other
-// associations' commands for it are refused as the control model says.
-// ctx is the request's context ([mms.ServerConnFromContext],
+// go on. A control service is decided on receipt, before the control
+// leaves its state (IEC 61850-7-2:2010 20.2.1, 20.2.2 a), 20.3.3 a),
+// 20.4 a)): while the decision runs, the control stays as it was and the
+// other associations' commands for it are carried out or refused as if
+// the request had not arrived (since v1.32.0; before, the control was
+// Selecting, Testing or WaitActivation meanwhile, and the other
+// associations' commands were refused). An Operate the Authorizer refuses
+// to the client that holds an SBO selection ends that selection. ctx is
+// the request's context ([mms.ServerConnFromContext],
 // [mms.InvokeIDFromContext]); it carries no deadline of the library's and
 // ends when the association ends. A decision that blocks grants nothing
-// and holds the association, its MaxConnections place and, for a control,
-// that control until it returns or [Server.Shutdown]'s context ends. It
+// and holds the association and its MaxConnections place until it
+// returns; [Server.Shutdown] stops waiting for it when its context ends
+// and counts the connection in [ServerStats].ConnectionsAbandoned. It
 // must not call Shutdown except in a new goroutine: Shutdown waits for the
 // request.
 //
@@ -343,6 +349,12 @@ type SecurityEvent struct {
 	// WriteErr is, for SecurityCommandTermination, the error of the
 	// write to the association.
 	WriteErr error
+
+	// LostBefore is the number of SecurityEvents of the same association
+	// dropped since the one delivered before this, because the
+	// association's observer queue was full (see
+	// [ServerOptions].SecurityEvents). Since v1.32.0.
+	LostBefore uint64
 }
 
 // serverSecurity holds the decision point and the observer of a Server.
@@ -351,8 +363,11 @@ type SecurityEvent struct {
 type serverSecurity struct {
 	authorize Authorizer
 	events    func(SecurityEvent)
-	cb        *callbackGuard
-	logger    *slog.Logger
+	// fallback is the server's lane for the events of a context without
+	// an association lane (set by NewServer when events is set).
+	fallback *observerLane
+	cb       *callbackGuard
+	logger   *slog.Logger
 	// ended reports whether the server is closed or shutting down; set by
 	// NewServer once the Server exists.
 	ended func() bool
@@ -399,8 +414,9 @@ func (sec *serverSecurity) call(ctx context.Context, req AuthorizationRequest) (
 	return err
 }
 
-// observe reports e, keyed by the association of ctx, to the observer.
-// It cannot change an outcome: a panic is recovered and counted.
+// observe reports e, keyed by the association of ctx, to the observer:
+// it queues e on the association's lane and returns at once (since
+// v1.32.0; see observerLane). It cannot change an outcome.
 func (sec *serverSecurity) observe(ctx context.Context, e SecurityEvent) {
 	if sec == nil || sec.events == nil {
 		return
@@ -414,12 +430,30 @@ func (sec *serverSecurity) observe(ctx context.Context, e SecurityEvent) {
 			e.InvokeID, e.HasInvokeID = ctx.Value(requestKey{}).(mms.InvokeID)
 		}
 	}
+	if l := observerLaneOf(ctx); l != nil {
+		l.put(observation{kind: observeSecurity, sec: e})
+		return
+	}
+	if sec.fallback != nil {
+		sec.fallback.put(observation{kind: observeSecurity, sec: e})
+		return
+	}
+	sec.deliver(e)
+}
+
+// deliver calls the observer with e. A call that panics or calls
+// runtime.Goexit is logged and counted; it cannot change an outcome.
+func (sec *serverSecurity) deliver(e SecurityEvent) {
+	normal := false
 	defer func() {
 		if r := recover(); r != nil {
 			_ = sec.cb.recovered("SecurityEvents", r, "kind", e.Kind.String())
+		} else if !normal {
+			sec.cb.exited("SecurityEvents", "kind", e.Kind.String())
 		}
 	}()
 	sec.events(e)
+	normal = true
 }
 
 // requestKey is the context key of the invokeID of a control request,

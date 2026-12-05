@@ -84,10 +84,8 @@ type ReportEngine struct {
 	// by EnableReports (only logs are lost).
 	cb *callbackGuard
 
-	// syncBuffer calls application ReportBuffers under rt.mu
-	// (ServerOptions.SynchronousReportBuffer); otherwise they are staged,
-	// stageLimit changes per RCB (ServerOptions.ReportBufferStage).
-	syncBuffer bool
+	// stageLimit bounds the staged changes of an application
+	// ReportBuffer per RCB (ServerOptions.ReportBufferStage).
 	stageLimit int
 	// stageOverflows counts the entries lost to a full stage
 	// (ServerStats.ReportBufferStageOverflows); nil counts nothing.
@@ -150,11 +148,11 @@ type rcbRuntime struct {
 	// (within the buffer's limits) for a later resync; a URCB drops an
 	// entry once it is sent.
 	//
-	// An application buffer (not a *MemoryReportBuffer) is staged unless
-	// ServerOptions.SynchronousReportBuffer is set: index holds the
-	// engine's view of its entries and stage the changes not yet applied;
-	// buf is then called only by drainLoop and through stage.fetch, never
-	// under mu. Without a stage both are nil and buf is called under mu.
+	// An application buffer (not a *MemoryReportBuffer) is staged:
+	// index holds the engine's view of its entries and stage the changes
+	// not yet applied; buf is then called only by drainLoop and through
+	// stage.fetch, never under mu. The library's own buffer has no stage
+	// (both are nil) and is called under mu.
 	buf         ReportBuffer
 	stage       *bufferStage
 	index       *entryIndex
@@ -215,7 +213,6 @@ func (s *Server) EnableReports() *ReportEngine {
 		minIntgPd: s.minIntgPd,
 		cb:        s.cb,
 
-		syncBuffer:     s.syncReportBuffer,
 		stageLimit:     s.reportBufferStage,
 		stageOverflows: &s.reportStageOverflows,
 	}
@@ -352,7 +349,7 @@ func (re *ReportEngine) registerRCBRuntime(ldName, lnName string, rpt *servermod
 	if rt.buf == nil {
 		rt.buf = NewMemoryReportBuffer(defaultRCBBufMax, 0)
 	}
-	if _, own := rt.buf.(*MemoryReportBuffer); !own && !re.syncBuffer {
+	if _, own := rt.buf.(*MemoryReportBuffer); !own {
 		// The entries the buffer holds are read now, before rt.mu.
 		rt.stage = newBufferStage(rt.buf, re.stageLimit)
 		rt.index = indexBuffer(rt.buf)

@@ -123,12 +123,18 @@ func TestSubscriberSequence(t *testing.T) {
 }
 
 func TestSubscriberWrapLearningAndRate(t *testing.T) {
+	synctest.Test(t, testSubscriberWrapLearningAndRate)
+}
+
+// testSubscriberWrapLearningAndRate runs in a synctest bubble: the rate is
+// measured on the host's monotonic clock.
+func testSubscriberWrapLearningAndRate(t *testing.T) {
 	clk := newFakeClock()
 	s, _ := NewSubscriber(nil, SubscriberConfig{Now: clk.Now})
 	sub, _ := s.Subscribe(SubscriptionConfig{})
 	// 4000 samples per second, wrapping at 4000; no smpRate on the wire.
 	for i := range 4100 {
-		clk.Add(250 * time.Microsecond)
+		time.Sleep(250 * time.Microsecond)
 		handleSync(t, s, frameWith(t, nil, uint16(i%4000)))
 	}
 	st := sub.Stats()[0]
@@ -161,6 +167,12 @@ func TestSubscriberWrapLearningAndRate(t *testing.T) {
 }
 
 func TestSubscriberEventsAndValidation(t *testing.T) {
+	synctest.Test(t, testSubscriberEventsAndValidation)
+}
+
+// testSubscriberEventsAndValidation runs in a synctest bubble: timeouts
+// are measured on the host's monotonic clock.
+func testSubscriberEventsAndValidation(t *testing.T) {
 	clk := newFakeClock()
 	var dropped atomic.Int32
 	m := &countMetrics{}
@@ -212,7 +224,7 @@ func TestSubscriberEventsAndValidation(t *testing.T) {
 	}
 
 	// Timeout and restore.
-	clk.Add(60 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
 	s.CheckTimeouts()
 	s.CheckTimeouts() // reported once
 	handleSync(t, s, frameWith(t, nil, 7))
@@ -664,39 +676,56 @@ func TestPublisherSendErrors(t *testing.T) {
 	}
 }
 
-// TestPublisherCatchUp drives the publisher with a clock that jumps ahead:
-// it sends a burst, then skips the samples it cannot catch up with.
+// slowTransport takes d for every frame it sends.
+type slowTransport struct {
+	Transport
+	d time.Duration
+}
+
+func (t slowTransport) Send(b []byte) error {
+	time.Sleep(t.d)
+	return t.Transport.Send(b)
+}
+
+// TestPublisherCatchUp drives the publisher behind its schedule (a slow
+// transport): it sends a burst, then skips the samples it cannot catch up
+// with.
 func TestPublisherCatchUp(t *testing.T) {
-	t.Parallel()
-	clk := newFakeClock()
-	hub := NewHub()
-	rx := hub.NewPort(MAC{})
-	cfg := pubConfig()
-	cfg.Now = clk.Now
-	cfg.MaxBurst = 4
-	cfg.AlignSecond = true
-	p, _ := NewPublisher(hub.NewPort(MAC{}), cfg)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- p.Run(ctx) }()
-	// Advance the clock until the publisher falls behind a full burst.
-	waitFor(t, func() bool { clk.Add(200 * time.Millisecond); return p.State().Skipped > 0 })
-	cancel()
-	if err := <-done; err != nil {
-		t.Errorf("Run: %v", err)
-	}
-	st := p.State()
-	if st.Frames < 4 || st.Late == 0 {
-		t.Errorf("state %+v", st)
-	}
-	f, err := rx.Recv(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := Decode(f)
-	if err != nil || g.PDU.ASDUs[0].SmpCnt != 0 {
-		t.Errorf("first aligned sample: %v %+v", err, g)
-	}
+	// The samples are paced on the host's monotonic clock (since v1.32.0;
+	// before, on PublisherConfig.Now): in the bubble a transport that
+	// takes 5 ms per frame leaves the publisher behind a full burst.
+	synctest.Test(t, func(t *testing.T) {
+		hub := NewHub()
+		rx := hub.NewPort(MAC{})
+		cfg := pubConfig()
+		cfg.MaxBurst = 4
+		cfg.AlignSecond = true
+		p, err := NewPublisher(slowTransport{Transport: hub.NewPort(MAC{}), d: 5 * time.Millisecond}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx) }()
+		time.Sleep(2 * time.Second) // the next whole second, then frames
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+		st := p.State()
+		if st.Frames < 4 || st.Late == 0 || st.Skipped == 0 {
+			t.Errorf("state %+v", st)
+		}
+		f, err := rx.Recv(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := Decode(f)
+		if err != nil || g.PDU.ASDUs[0].SmpCnt != 0 {
+			t.Errorf("first aligned sample: %v %+v", err, g)
+		}
+		_ = p.Close()
+	})
 }
 
 // TestSamplesChannelOwnsData checks that samples sent on the channel do
@@ -716,8 +745,7 @@ func TestSamplesChannelOwnsData(t *testing.T) {
 // set to zero" by a synchronising pulse; the subscriber must not drop
 // the samples that follow (SV-01).
 func TestSpec_9_2_Table14_SmpCntResetResync(t *testing.T) {
-	now := time.Unix(1000, 0)
-	s, _ := NewSubscriber(nil, SubscriberConfig{Now: func() time.Time { return now }})
+	s, _ := NewSubscriber(nil, SubscriberConfig{})
 	defer func() { _ = s.Close() }()
 	delivered := 0
 	sub, _ := s.Subscribe(SubscriptionConfig{SvID: "MU01", SmpCntWrap: 4000, OnASDU: func(*Sample) { delivered++ }})
@@ -729,7 +757,6 @@ func TestSpec_9_2_Table14_SmpCntResetResync(t *testing.T) {
 			t.Fatal(err)
 		}
 		handleSync(t, s, b)
-		now = now.Add(250 * time.Microsecond)
 	}
 	for c := uint16(990); c <= 1000; c++ {
 		send(c)
@@ -785,9 +812,8 @@ func TestSpec_9_2_Table14_SmpCntResetResync(t *testing.T) {
 // (7-4 LPHD.Sim, as for GOOSE), so the two counters are not
 // interleaved (SV-07).
 func TestSV_SimulationPerStream(t *testing.T) {
-	now := time.Unix(1000, 0)
 	m := &countMetrics{}
-	s, _ := NewSubscriber(nil, SubscriberConfig{Now: func() time.Time { return now }, AcceptSimulation: true, Metrics: m})
+	s, _ := NewSubscriber(nil, SubscriberConfig{AcceptSimulation: true, Metrics: m})
 	defer func() { _ = s.Close() }()
 	var got []uint16
 	sub, _ := s.Subscribe(SubscriptionConfig{SvID: "MU01", SmpCntWrap: 4000, OnASDU: func(x *Sample) { got = append(got, x.ASDU.SmpCnt) }})

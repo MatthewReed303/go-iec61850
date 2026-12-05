@@ -212,8 +212,8 @@ func (b *lossyBuffer) Append(e ReportEntry) []ReportEntry {
 
 // TestReportBuffer_UnstorableEntrySetsBufOvfl: an entry the buffer
 // cannot keep is a loss the client learns of through BufOvfl, and a GI
-// that cannot be stored is not left pending: once the stage is applied,
-// and at once with SynchronousReportBuffer.
+// that cannot be stored is not left pending once the stage is applied,
+// SynchronousReportBuffer set or not (it is ignored since v1.32.0).
 func TestReportBuffer_UnstorableEntrySetsBufOvfl(t *testing.T) {
 	for _, synchronous := range []bool{false, true} {
 		t.Run(fmt.Sprintf("synchronous=%v", synchronous), func(t *testing.T) {
@@ -229,8 +229,8 @@ func TestReportBuffer_UnstorableEntrySetsBufOvfl(t *testing.T) {
 			t.Cleanup(srv.Close)
 			ctx := context.Background()
 			rt := engine.rcbs["LD1/"+specBRCB]
-			if (rt.stage == nil) != synchronous {
-				t.Fatalf("staged = %v with SynchronousReportBuffer %v", rt.stage != nil, synchronous)
+			if rt.stage == nil {
+				t.Fatalf("not staged with SynchronousReportBuffer %v", synchronous)
 			}
 			srv.SetValue(ctx, specModKey, mms.NewInteger(1))
 			waitStageApplied(t, rt)
@@ -254,9 +254,6 @@ func TestReportBuffer_UnstorableEntrySetsBufOvfl(t *testing.T) {
 				rt.mu.Lock()
 				defer rt.mu.Unlock()
 				return rt.discarded && rt.giPending == 0
-			}
-			if synchronous && !check() {
-				t.Error("the losses are not accounted for when SetValue and the GI write return")
 			}
 			waitFor(t, check)
 			if n := bufferLen(rt); n != 1 {

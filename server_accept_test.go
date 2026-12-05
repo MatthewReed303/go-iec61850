@@ -98,10 +98,11 @@ func dialScripted(t *testing.T, ln *scriptedListener) (*mms.Client, error) {
 }
 
 // ListenAndServe returns only after the connection goroutines it started
-// have returned, OnDisconnect included (L15): when its context ends, and
-// after an accept error that is not temporary, which first ends the
-// associations it serves. The times are the fake time of the synctest
-// bubble.
+// have returned (L15): when its context ends, and after an accept error
+// that is not temporary, which first ends the associations it serves.
+// OnDisconnect is called on the association's observer lane: a held one
+// does not hold ListenAndServe (since v1.32.0), and FlushObservations
+// waits for it. The times are the fake time of the synctest bubble.
 func TestListenAndServe_ReturnsAfterConnections(t *testing.T) {
 	for _, how := range []string{"context ends", "listener fails"} {
 		t.Run(how, func(t *testing.T) {
@@ -132,17 +133,14 @@ func TestListenAndServe_ReturnsAfterConnections(t *testing.T) {
 				} else {
 					ln.results <- acceptResult{err: broke}
 				}
-				<-entered // the association has ended; its goroutine is in OnDisconnect
-				synctest.Wait()
-				select {
-				case err := <-served:
-					t.Fatalf("ListenAndServe returned %v while OnDisconnect was still running", err)
-				default:
+				<-entered // the association has ended; its lane is in OnDisconnect
+				err = <-served
+				if disconnected.Load() {
+					t.Error("OnDisconnect returned before it was released")
 				}
 				releaseOnce()
-				err = <-served
-				if !disconnected.Load() {
-					t.Error("ListenAndServe returned before OnDisconnect had returned")
+				if ferr := srv.FlushObservations(context.Background()); ferr != nil || !disconnected.Load() {
+					t.Errorf("FlushObservations = %v, OnDisconnect returned %v", ferr, disconnected.Load())
 				}
 				want := context.Canceled
 				if how == "listener fails" {

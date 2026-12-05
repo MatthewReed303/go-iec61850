@@ -138,6 +138,12 @@ const DefaultNominalFrequency = 50.0
 DefaultNominalFrequency is the nominal power system frequency used to convert a SmpPerPeriod sample rate into samples per second.
 
 ```go
+const DefaultObservationQueue = 1024
+```
+
+DefaultObservationQueue is the default of SubscriberConfig.ObservationQueue and PublisherConfig.ObservationQueue: the number of Metrics calls queued for the goroutine that makes them.
+
+```go
 const DefaultTimeQuality uint8 = 0x2a
 ```
 
@@ -950,7 +956,9 @@ type Metrics interface {
 }
 ```
 
-Metrics receives counters from publishers and subscribers. All methods must be safe for concurrent use and return quickly: they are called on the send and receive paths (per frame or per ASDU). Embed [NopMetrics](#type-nopmetrics) to implement only the hooks you need.
+Metrics receives counters from publishers and subscribers. Embed [NopMetrics](#type-nopmetrics) to implement only the hooks you need.
+
+The methods are never called on the goroutine that sends or receives frames, nor on the supervision goroutine: each call is queued, in order, for a goroutine of the publisher or subscriber that makes the calls one at a time (see [ObservationStats](#type-observationstats)). A queued call holds no lock of the library, so a method may call any method of the publisher or subscriber. A call that arrives while the queue holds DefaultObservationQueue calls (or the configured ObservationQueue) is dropped and counted in ObservationStats.Dropped; the library's own counters ([Subscriber.Counters](#func-subscriber-counters), [PublisherState](#type-publisherstate)) count every frame. Before v1.32.0 the methods were called on the sending, receiving and supervision goroutines.
 
 ### type NopMetrics
 
@@ -999,6 +1007,38 @@ func (NopMetrics) SendError(string, error)
 ```
 
 SendError implements [Metrics](#type-metrics).
+
+### type ObservationStats
+
+```go
+type ObservationStats struct {
+	// Delivered is the number of Metrics calls and log records
+	// delivered.
+	Delivered uint64
+
+	// Dropped is the number of observations not delivered: queued while
+	// the queue was full or after Close, or still queued when Close
+	// stopped waiting. A log record dropped is not built at all.
+	Dropped uint64
+
+	// Recovered is the number of Metrics calls and log handler calls
+	// that panicked. A Metrics panic is logged at error level with its
+	// stack (through the log queue).
+	Recovered uint64
+
+	// Exited is the number of those calls that called runtime.Goexit;
+	// the next observation is delivered on a new goroutine.
+	Exited uint64
+
+	// Abandoned is the number of closes that stopped waiting for the
+	// observations because their bound ended first.
+	Abandoned uint64
+}
+```
+
+ObservationStats counts the observations of a publisher or subscriber: its [Metrics](#type-metrics) calls and the records of its Logger.
+
+Both are delivered off the sending and receiving goroutines, each in order on a goroutine of its own that is started when an observation is queued and ends when none is left: the Metrics calls through a queue of ObservationQueue calls, the log records through a queue of 256. The two are not ordered with respect to each other. The Logger's handler (Enabled, Handle, WithAttrs, WithGroup) runs only on the delivering goroutine: a record is queued unless the handler declined its level when last asked, less than a second ago (so a level enabled later is seen within a second), and its values are formatted when it is delivered. Close stops the deliveries: it waits for the observations queued before it within its bound, and later ones are dropped.
 
 ### type OptFlds
 
@@ -1057,7 +1097,9 @@ type Publisher struct {
 	// ns per sample
 	// smpCnt modulus, 1..65536
 	// samples per frame, 1..65535 (cfg.NoASDU)
-	// the logger, derived on first use
+
+	// queued, with the svID attribute
+	// nil without PublisherConfig.Clock
 
 	// Scratch storage of the sending goroutine.
 
@@ -1082,6 +1124,8 @@ func (p *Publisher) Close() error
 
 Close stops Run. It does not close the transport.
 
+Close does not wait for the Metrics calls and log records already queued: they are still delivered (use [Publisher.FlushObservations](#func-publisher-flushobservations) to wait for them), and later ones are dropped and counted.
+
 #### func (Publisher) Config
 
 ```go
@@ -1089,6 +1133,22 @@ func (p *Publisher) Config() PublisherConfig
 ```
 
 Config returns the effective configuration.
+
+#### func (Publisher) FlushObservations
+
+```go
+func (p *Publisher) FlushObservations(ctx context.Context) error
+```
+
+FlushObservations waits until the Metrics calls and log records queued before the call have been delivered or dropped, or until ctx is done, and then returns ctx's error. Called from a Metrics method or the Logger's handler, it does not wait for its own queue.
+
+#### func (Publisher) ObservationStats
+
+```go
+func (p *Publisher) ObservationStats() ObservationStats
+```
+
+ObservationStats returns the counts of the publisher's Metrics calls and log records.
 
 #### func (Publisher) Run
 
@@ -1202,7 +1262,7 @@ type PublisherConfig struct {
 	// with AlignSecond, smpCnt 0 falls on the second), else 65536.
 	SmpCntWrap int
 
-	// AlignSecond starts the schedule at the next full second (of Now)
+	// AlignSecond starts the schedule at the next full second (of the host clock)
 	// with smpCnt 0, as synchronized merging units do.
 	AlignSecond bool
 
@@ -1227,27 +1287,48 @@ type PublisherConfig struct {
 	// [DefaultMaxBurst] frames); samples beyond it are skipped.
 	MaxBurst int
 
-	// Now is the clock (default time.Now) that paces the samples and,
-	// without Clock, stamps refrTm. Tests may substitute it.
+	// Now, when non-nil and Clock is nil, is the source of refrTm, with
+	// TimeQuality, read as Clock is. The samples are paced on the host
+	// clock (time.Now, whose monotonic reading a step of the wall clock
+	// does not change) whatever Now returns. Before v1.32.0 Now paced the
+	// samples and was called on Run's goroutine.
 	Now func() time.Time
 
 	// TimeQuality is the TimeQuality octet of refrTm without Clock.
 	// Zero uses [DefaultTimeQuality] (clock not synchronised).
 	TimeQuality uint8
 
-	// Clock, when non-nil, stamps refrTm: it is called once per frame
-	// and returns the time of the frame's last sample and its
-	// TimeQuality octet; earlier samples of the frame are stamped one
-	// sample period apart before it. The sample schedule keeps using
-	// Now, so a step of Clock does not change the sample rate. The
-	// server's SV engine sets it from ServerOptions.Clock.
+	// Clock, when non-nil, is the source of refrTm: the time and
+	// TimeQuality octet it returns stamp the frame's last sample, and
+	// earlier samples of the frame are stamped one sample period apart
+	// before it. The sample schedule stays on the host clock, so a step
+	// of Clock does not change the sample rate. The server's SV engine
+	// sets it from ServerOptions.Clock.
+	//
+	// Clock is never called by Run, nor under a lock: the publisher
+	// reads it on a goroutine of its own, at most one call at a time,
+	// whenever its last reading is older than 100 ms when a frame is
+	// stamped. A refrTm is that reading advanced by the host's monotonic
+	// clock since it was taken. When no reading is available (the first
+	// frame waits at most 10 ms for the first one) or the last one is
+	// older than 10 s (a Clock that blocks), refrTm is the host time with
+	// TimeQuality and ClockNotSynchronized set. Before v1.32.0 Clock was
+	// called on Run's goroutine for every frame.
 	Clock func() (t time.Time, quality uint8)
 
-	// Logger receives diagnostics; nil disables logging.
+	// Logger receives diagnostics; nil disables logging. Its records are
+	// delivered off Run's goroutine (see [ObservationStats]).
 	Logger *slog.Logger
 
-	// Metrics receives counters; nil disables metrics.
+	// Metrics receives counters; nil disables metrics. Its calls are
+	// delivered off Run's goroutine (see [Metrics]); [PublisherState]
+	// counts the same frames without application code.
 	Metrics Metrics
+
+	// ObservationQueue is the number of Metrics calls queued for the
+	// goroutine that makes them; zero means [DefaultObservationQueue].
+	// Negative values are invalid.
+	ObservationQueue int
 }
 ```
 
@@ -1531,6 +1612,12 @@ String formats the key for logs.
 ```go
 type Subscriber struct {
 
+	// queued: see ObservationStats
+
+	// of SubscriberConfig.Now; nil: the host clock
+
+	// The library's counters (Counters).
+
 	// done is closed by Close: it ends Run, also while its Recv waits
 	// on a transport that delivers nothing.
 
@@ -1578,6 +1665,14 @@ func (s *Subscriber) Close() error
 
 Close stops Run and closes every subscription. It does not close the transport. Run returns nil, also when it is waiting for a frame on a transport that delivers none: Close ends the context Run gives to the transport's Recv. Close does not wait for Run to return. It waits for the OnASDU calls in progress as [Subscription.Close](#func-subscription-close) does, and stops the OnDecodeError calls and waits for those queued (see [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue)), at most DefaultCloseTimeout in all, and then returns [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded). Close is safe to call more than once and from multiple goroutines, OnASDU and OnDecodeError included.
 
+#### func (Subscriber) Counters
+
+```go
+func (s *Subscriber) Counters() SubscriberCounters
+```
+
+Counters returns the subscriber's counters.
+
 #### func (Subscriber) DecodeErrorsAbandoned
 
 ```go
@@ -1594,6 +1689,14 @@ func (s *Subscriber) DecodeErrorsDropped() uint64
 
 DecodeErrorsDropped returns the number of OnDecodeError calls dropped because the queue of [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue) was full.
 
+#### func (Subscriber) FlushObservations
+
+```go
+func (s *Subscriber) FlushObservations(ctx context.Context) error
+```
+
+FlushObservations waits until the Metrics calls and log records queued before the call have been delivered or dropped, or until ctx is done, and then returns ctx's error. Called from a Metrics method or the Logger's handler, it does not wait for its own queue.
+
 #### func (Subscriber) HandleFrame
 
 ```go
@@ -1609,6 +1712,14 @@ func (s *Subscriber) HandleFrameFrom(raw []byte, from netip.AddrPort)
 ```
 
 HandleFrameFrom is [Subscriber.HandleFrame](#func-subscriber-handleframe) for a frame received from the network address from, which is reported as Frame.From. Run calls it when the transport is an [l2.SourceReceiver](https://pkg.go.dev/github.com/otfabric/go-iec61850/l2#SourceReceiver). It must not be called concurrently with itself, HandleFrame or Run.
+
+#### func (Subscriber) ObservationStats
+
+```go
+func (s *Subscriber) ObservationStats() ObservationStats
+```
+
+ObservationStats returns the counts of the subscriber's Metrics calls and log records.
 
 #### func (Subscriber) Run
 
@@ -1673,18 +1784,64 @@ type SubscriberConfig struct {
 	// wait for the calls.
 	DecodeErrorQueue int
 
-	// Now is the clock (default time.Now).
+	// Now, when non-nil, is the source of the receive times (Event.Time,
+	// Sample.Received, Stats.First and Last); nil uses the host clock
+	// (time.Now). Timeouts and the rate are measured on the Go runtime's
+	// monotonic clock whatever Now returns.
+	//
+	// Now is never called on the receiving goroutine or the supervision
+	// goroutine: the subscriber reads it on a goroutine of its own, at
+	// most one call at a time, whenever its last reading is older than
+	// 100 ms when a time is needed. A receive time is that reading
+	// advanced by the host's monotonic clock since it was taken; before
+	// the first reading, or when the last one is older than 10 s (a Now
+	// that blocks), it is the host time. Before v1.32.0 Now was called on
+	// the receiving goroutine for every frame and on the supervision
+	// goroutine, and also measured timeouts and the rate.
 	Now func() time.Time
 
-	// Logger receives diagnostics; nil disables logging.
+	// Logger receives diagnostics; nil disables logging. Its records are
+	// delivered off the receiving and supervision goroutines (see
+	// [ObservationStats]).
 	Logger *slog.Logger
 
-	// Metrics receives counters; nil disables metrics.
+	// Metrics receives counters; nil disables metrics. Its calls are
+	// delivered off the receiving and supervision goroutines (see
+	// [Metrics]); [Subscriber.Counters] counts the same frames without
+	// application code.
 	Metrics Metrics
+
+	// ObservationQueue is the number of Metrics calls queued for the
+	// goroutine that makes them; zero means [DefaultObservationQueue].
+	// Negative values are invalid.
+	ObservationQueue int
 }
 ```
 
 SubscriberConfig configures a [Subscriber](#type-subscriber).
+
+### type SubscriberCounters
+
+```go
+type SubscriberCounters struct {
+	// ASDUs counts the received ASDUs that matched a subscription
+	// (Metrics.ASDUReceived).
+	ASDUs uint64
+
+	// DroppedDecode, DroppedSimulation, DroppedFiltered and
+	// DroppedStreams count the frames (for "streams" and a simulation
+	// mismatch of one stream: the ASDUs) dropped for the reasons
+	// Metrics.FrameDropped reports as "decode", "simulation",
+	// "filtered" and "streams".
+	DroppedDecode, DroppedSimulation, DroppedFiltered, DroppedStreams uint64
+
+	// Events counts the events of the subscriptions (Metrics.Event);
+	// EventsDropped those dropped because the event queue was full.
+	Events, EventsDropped uint64
+}
+```
+
+SubscriberCounters are the subscriber's own counts of the frames and ASDUs it handled and the events of its subscriptions. They are kept on the receiving and supervision goroutines without application code, and count what [Metrics](#type-metrics) is told, whether or not a Metrics is configured or its calls were dropped.
 
 ### type Subscription
 

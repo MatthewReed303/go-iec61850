@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -147,6 +148,9 @@ func TestReportQueue_OnOverflowGoexitCounted(t *testing.T) {
 		}
 	}
 	waitFor(t, func() bool { return sub.Stats().CallbacksRecovered == 2 })
+	if err := c.FlushLogs(ctx); err != nil { // the records are queued
+		t.Fatal(err)
+	}
 	if !strings.Contains(logs.String(), "OnOverflow callback called runtime.Goexit") {
 		t.Errorf("Goexit not logged: %s", logs.String())
 	}
@@ -293,26 +297,41 @@ func TestRegisterControl_LogsNotUnderControlMu(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var srv *Server
+	var srvp atomic.Pointer[Server] // read by the server's log goroutine
 	p := &lockProbe{free: func() bool {
+		srv := srvp.Load()
 		if srv == nil { // NewServer's own lines
 			return true
 		}
-		if srv.controlMu.TryLock() {
-			srv.controlMu.Unlock()
-			return true
+		// The handler runs on the server's log goroutine (since
+		// v1.32.0), where RegisterControl may hold controlMu for a
+		// moment: a record logged under the lock would never see it free.
+		deadline := time.Now().Add(time.Second)
+		for !srv.controlMu.TryLock() {
+			if time.Now().After(deadline) {
+				return false
+			}
+			time.Sleep(time.Millisecond)
 		}
-		return false
+		srv.controlMu.Unlock()
+		return true
 	}}
-	srv, err = NewServer(model, ServerOptions{Logger: slog.New(p)})
+	srv, err := NewServer(model, ServerOptions{Logger: slog.New(p)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(srv.Close)
+	if err := srv.FlushLogs(t.Context()); err != nil { // NewServer's own lines
+		t.Fatal(err)
+	}
+	srvp.Store(srv)
 	p.mu.Lock()
 	p.n = 0 // NewServer's own lines
 	p.mu.Unlock()
 	if err := srv.RegisterControl(ctlLD, "GGIO1.SPCSO2", CtlModelSBONormal, ControlHandler{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.FlushLogs(t.Context()); err != nil { // the records are queued
 		t.Fatal(err)
 	}
 	p.check(t)

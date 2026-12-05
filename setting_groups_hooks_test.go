@@ -6,7 +6,6 @@ import (
 	"context"
 	"log/slog"
 	"testing"
-	"time"
 
 	"github.com/otfabric/go-mms"
 
@@ -103,8 +102,10 @@ func (t gatedNewState) Send(b []byte) error {
 
 // While the GOOSE transport does not return for an active setting that
 // SelectActiveSG changed, SetValue, the engine's getters and another
-// association's FC=SE read go on; SettingGroupValue waits for the
-// activation and then answers with its values.
+// association's FC=SE read go on, and the activation completes: the
+// frame waits for the transport on the publisher's goroutine (since
+// v1.32.0; before, the activation waited for it), and SettingGroupValue
+// answers with the activation's values.
 func TestSettingGroupActivationTransportHoldsNoLock(t *testing.T) {
 	g := newHookGate()
 	h := newSGHookServer(t, ServerOptions{}, func(srv *Server) {
@@ -135,26 +136,19 @@ func TestSettingGroupActivationTransportHoldsNoLock(t *testing.T) {
 		t.Fatal("another association's FC=SE read waits for the held GOOSE transport")
 	}
 
-	// The activation's values are read after it.
-	value := make(chan float64, 1)
-	go func() {
-		v, err := e.SettingGroupValue(keyStrSG, 2)
-		if err != nil {
-			t.Error(err)
-		}
-		f, _ := v.Float64()
-		value <- f
-	}()
-	select {
-	case f := <-value:
-		t.Fatalf("SettingGroupValue answered %v during the activation", f)
-	case <-time.After(50 * time.Millisecond):
+	var werr error
+	if !finishes(func() { werr = <-written }) {
+		t.Fatal("SelectActiveSG waits for the held GOOSE transport")
 	}
-	g.open()
-	if err := <-written; err != nil {
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	v, err := e.SettingGroupValue(keyStrSG, 2)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if f := <-value; f != 800 {
+	if f, _ := v.Float64(); f != 800 {
 		t.Fatalf("SettingGroupValue = %v, want 800", f)
 	}
+	g.open()
 }

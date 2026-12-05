@@ -331,12 +331,23 @@ func TestGOOSEEngineEdges(t *testing.T) {
 	if err := c.SetGoCB(h.ctx, "InteropIEDInteropLD", "LLN0$GO$gcbBool", GoCBUpdate{DatSet: &ds}); err != nil {
 		t.Fatal(err)
 	}
-	logMu.Lock()
-	out := logged.String()
-	logMu.Unlock()
-	for _, want := range []string{"GOOSE publish failed", "GoCB DatSet unusable"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("log lacks %q:\n%s", want, out)
+	// The transport's error is logged by the GoCB's publisher, off the
+	// goroutine of SetValue (since v1.32.0; before, the engine logged
+	// the error Publish returned).
+	for _, want := range []string{"goose: send failed", "GoCB DatSet unusable"} {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			logMu.Lock()
+			out := logged.String()
+			logMu.Unlock()
+			if strings.Contains(out, want) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("log lacks %q:\n%s", want, out)
+				break
+			}
+			time.Sleep(time.Millisecond)
 		}
 	}
 
@@ -396,6 +407,9 @@ func TestSVEngineEdges(t *testing.T) {
 	h.srv.ValueStore().Set("MUIEDMU01/LLN0$MS$MSVCB03$DatSet", mms.NewVisibleString(""))
 	ds := "MUIEDMU01/LLN0$PhsMeas1"
 	if err := c.SetMSVCB(h.ctx, "MUIEDMU01", "LLN0$MS$MSVCB03", MSVCBUpdate{DatSet: &ds}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.srv.FlushLogs(h.ctx); err != nil { // the records are queued
 		t.Fatal(err)
 	}
 	logMu.Lock()

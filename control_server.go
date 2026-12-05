@@ -846,26 +846,36 @@ func (s *Server) selectWithValue(ctx context.Context, reg *controlRegistration, 
 }
 
 // doSelect runs a Select or SelectWithValue: refused while selected or
-// in execution, OnSelect without the lock held, then Ready.
+// in execution, then the Authorizer, OnSelect without the lock held, then
+// Ready.
+//
+// The access authority is decided on receipt, before the control leaves
+// Unselected (IEC 61850-7-2:2010 20.2.2 a) and 20.3.3 a): on receipt the
+// control object determines the client's access authority and that the
+// object is not selected by a different client, and changes to Ready
+// only if the select is valid). A request the Authorizer refuses never
+// holds the control, however long the decision takes (since v1.32.0;
+// before, the control was Selecting while the Authorizer ran).
 func (s *Server) doSelect(ctx context.Context, reg *controlRegistration, req ControlRequest, withValue bool) error {
 	sc := mms.ServerConnFromContext(ctx)
-	now := time.Now()
-	reg.mu.Lock()
-	released := s.expireLocked(reg, now)
-	switch reg.state {
-	case ctlWaitActivation, ctlExecuting, ctlTesting:
-		reg.mu.Unlock()
-		s.afterRelease(ctx, reg, released)
-		return newControlRefusal(req, "select", AddCauseCommandAlreadyExec, ErrSelectFailed)
-	case ctlReady, ctlSelecting:
-		// IEC 61850-7-2 Table 47 (Ready, Sel/SelVal): object-already-
-		// selected, also for the client that holds the selection.
-		reg.mu.Unlock()
-		s.afterRelease(ctx, reg, released)
-		s.logger.Warn("iec61850: select denied: already selected", "ref", req.Ref)
-		return newControlRefusal(req, "select", AddCauseObjectAlreadySelected, ErrSelectFailed)
-	case ctlUnselected:
+	svc := ACSISelect
+	if withValue {
+		svc = ACSISelectWithValue
 	}
+	// The control model refuses first, as before the Authorizer existed;
+	// a select it would accept is then decided without holding the
+	// control, and checked again.
+	if err := s.selectRefusal(ctx, reg, req); err != nil {
+		return err
+	}
+	reg.mu.Unlock()
+	if err := s.authorizeControl(ctx, svc, req); err != nil {
+		return err
+	}
+	if err := s.selectRefusal(ctx, reg, req); err != nil {
+		return err
+	}
+	now := time.Now()
 	reg.state = ctlSelecting
 	reg.sel = controlSelection{conn: sc}
 	gen := reg.gen
@@ -883,13 +893,6 @@ func (s *Server) doSelect(ctx context.Context, reg *controlRegistration, req Con
 	// Selecting; the deferred release (a no-op once Ready or released)
 	// returns it to Unselected.
 	defer func() { _ = release(nil) }()
-	svc := ACSISelect
-	if withValue {
-		svc = ACSISelectWithValue
-	}
-	if err := s.authorizeControl(ctx, svc, req); err != nil {
-		return release(err)
-	}
 	if withValue {
 		// PerformTest of SelectWithValue (IEC 61850-7-2 Figure 42).
 		if err := s.performTests(ctx, reg, req, nil); err != nil {
@@ -913,6 +916,75 @@ func (s *Server) doSelect(ctx context.Context, reg *controlRegistration, req Con
 	reg.mu.Unlock()
 	s.syncStSeld(ctx, reg)
 	return nil
+}
+
+// selectRefusal checks a Select or SelectWithValue against the state of
+// reg: it returns nil with reg.mu held when the control may be selected,
+// otherwise the refusal with reg.mu released.
+func (s *Server) selectRefusal(ctx context.Context, reg *controlRegistration, req ControlRequest) error {
+	reg.mu.Lock()
+	released := s.expireLocked(reg, time.Now())
+	switch reg.state {
+	case ctlWaitActivation, ctlExecuting, ctlTesting:
+		reg.mu.Unlock()
+		s.afterRelease(ctx, reg, released)
+		return newControlRefusal(req, "select", AddCauseCommandAlreadyExec, ErrSelectFailed)
+	case ctlReady, ctlSelecting:
+		// IEC 61850-7-2 Table 47 (Ready, Sel/SelVal): object-already-
+		// selected, also for the client that holds the selection.
+		reg.mu.Unlock()
+		s.afterRelease(ctx, reg, released)
+		s.logger.Warn("iec61850: select denied: already selected", "ref", req.Ref)
+		return newControlRefusal(req, "select", AddCauseObjectAlreadySelected, ErrSelectFailed)
+	case ctlUnselected:
+	}
+	return nil
+}
+
+// operateRefusal checks an Operate of the association sc against the
+// state of reg: it returns nil with reg.mu held when the operate may go
+// on, otherwise the refusal with reg.mu released.
+func (s *Server) operateRefusal(ctx context.Context, reg *controlRegistration, sc *mms.ServerConn, req ControlRequest) error {
+	reg.mu.Lock()
+	released := s.expireLocked(reg, time.Now())
+	switch {
+	case reg.state == ctlWaitActivation || reg.state == ctlExecuting || reg.state == ctlTesting:
+		reg.mu.Unlock()
+		return newControlRefusal(req, "operate", AddCauseCommandAlreadyExec, ErrOperateFailed)
+	case reg.ctlModel.IsSBO() && reg.state == ctlSelecting && reg.sel.conn != sc,
+		reg.ctlModel.IsSBO() && reg.state == ctlReady && reg.sel.conn != sc:
+		reg.mu.Unlock()
+		s.logger.Warn("iec61850: operate denied: selected by another client", "ref", req.Ref)
+		return newControlRefusal(req, "operate", AddCauseLockedByOtherClient, ErrOperateFailed)
+	case reg.ctlModel.IsSBO() && reg.state != ctlReady:
+		reg.mu.Unlock()
+		s.afterRelease(ctx, reg, released)
+		s.logger.Warn("iec61850: operate denied: not selected", "ref", req.Ref)
+		return newControlRefusal(req, "operate", AddCauseObjectNotSelected, ErrOperateFailed)
+	case reg.ctlModel.IsSBO() && !reg.sel.paramsMatch(req, true):
+		// libiec61850 releases the selection on inconsistent parameters.
+		s.unselectLocked(reg)
+		reg.mu.Unlock()
+		s.syncStSeld(ctx, reg)
+		s.logger.Warn("iec61850: operate denied: parameters differ from SelectWithValue", "ref", req.Ref)
+		return newControlRefusal(req, "operate", AddCauseInconsistentParameters, ErrOperateFailed)
+	}
+	return nil
+}
+
+// releaseRefusedSelection ends the SBO selection that the association of
+// sc holds on reg, after the Authorizer refused its Operate: as a failed
+// check of the Operate does (finishOperation), the client selects again.
+func (s *Server) releaseRefusedSelection(ctx context.Context, reg *controlRegistration, sc *mms.ServerConn) {
+	reg.mu.Lock()
+	held := reg.ctlModel.IsSBO() && reg.state == ctlReady && reg.sel.conn == sc
+	if held {
+		s.unselectLocked(reg)
+	}
+	reg.mu.Unlock()
+	if held {
+		s.syncStSeld(ctx, reg)
+	}
 }
 
 // afterRelease updates stSeld when expireLocked released a selection.
@@ -960,29 +1032,29 @@ func (s *Server) operate(ctx context.Context, reg *controlRegistration, req Cont
 		return newControlRefusal(req, "operate", AddCauseTimeLimit,
 			fmt.Errorf("%w: operTm more than %v ahead", ErrOperateFailed, maxDelay))
 	}
-	reg.mu.Lock()
-	released := s.expireLocked(reg, now)
-	switch {
-	case reg.state == ctlWaitActivation || reg.state == ctlExecuting || reg.state == ctlTesting:
-		reg.mu.Unlock()
-		return newControlRefusal(req, "operate", AddCauseCommandAlreadyExec, ErrOperateFailed)
-	case reg.ctlModel.IsSBO() && reg.state == ctlSelecting && reg.sel.conn != sc,
-		reg.ctlModel.IsSBO() && reg.state == ctlReady && reg.sel.conn != sc:
-		reg.mu.Unlock()
-		s.logger.Warn("iec61850: operate denied: selected by another client", "ref", req.Ref)
-		return newControlRefusal(req, "operate", AddCauseLockedByOtherClient, ErrOperateFailed)
-	case reg.ctlModel.IsSBO() && reg.state != ctlReady:
-		reg.mu.Unlock()
-		s.afterRelease(ctx, reg, released)
-		s.logger.Warn("iec61850: operate denied: not selected", "ref", req.Ref)
-		return newControlRefusal(req, "operate", AddCauseObjectNotSelected, ErrOperateFailed)
-	case reg.ctlModel.IsSBO() && !reg.sel.paramsMatch(req, true):
-		// libiec61850 releases the selection on inconsistent parameters.
-		s.unselectLocked(reg)
-		reg.mu.Unlock()
-		s.syncStSeld(ctx, reg)
-		s.logger.Warn("iec61850: operate denied: parameters differ from SelectWithValue", "ref", req.Ref)
-		return newControlRefusal(req, "operate", AddCauseInconsistentParameters, ErrOperateFailed)
+	timeActivated := !req.OperTm.IsZero() && req.OperTm.After(now)
+	// The access authority is decided on receipt, before the control
+	// leaves its state (IEC 61850-7-2:2010 20.2.1, 20.4 a)): a refused
+	// Operate never holds the control while the Authorizer runs (since
+	// v1.32.0; before, the control was Testing or WaitActivation
+	// meanwhile). The control model refuses first, as before; an operate
+	// it would accept is decided without holding the control and checked
+	// again. A refusal of the client that holds an SBO selection ends
+	// it, as a failed check does.
+	if err := s.operateRefusal(ctx, reg, sc, req); err != nil {
+		return err
+	}
+	reg.mu.Unlock()
+	svc := ACSIOperate
+	if timeActivated {
+		svc = ACSITimeActivatedOperate
+	}
+	if err := s.authorizeControl(ctx, svc, req); err != nil {
+		s.releaseRefusedSelection(ctx, reg, sc)
+		return err
+	}
+	if err := s.operateRefusal(ctx, reg, sc, req); err != nil {
+		return err
 	}
 	if reg.timer != nil {
 		reg.timer.Stop()
@@ -991,7 +1063,6 @@ func (s *Server) operate(ctx context.Context, reg *controlRegistration, req Cont
 	if !reg.ctlModel.IsSBO() {
 		reg.sel = controlSelection{conn: sc}
 	}
-	timeActivated := !req.OperTm.IsZero() && req.OperTm.After(now)
 	if timeActivated {
 		reg.state = ctlWaitActivation
 	} else {
@@ -1014,15 +1085,6 @@ func (s *Server) operate(ctx context.Context, reg *controlRegistration, req Cont
 	end := func(ok bool) {
 		owned = false
 		s.finishOperation(ctx, reg, ok)
-	}
-
-	svc := ACSIOperate
-	if timeActivated {
-		svc = ACSITimeActivatedOperate
-	}
-	if err := s.authorizeControl(ctx, svc, req); err != nil {
-		end(false)
-		return err
 	}
 
 	if timeActivated {
@@ -1504,7 +1566,7 @@ func (s *Server) defaultOperate(ctx context.Context, reg *controlRegistration, r
 	}
 	s.controlSetValue(ctx, stKey("stVal"), val)
 	if s.hasST(reg, "t") {
-		s.controlSetValue(ctx, stKey("t"), stampUTC(s.clock))
+		s.controlSetValue(ctx, stKey("t"), stampUTC(s.engineClock()))
 	}
 	if s.hasST(reg, "ctlNum") {
 		s.controlSetValue(ctx, stKey("ctlNum"), mms.NewUnsigned(uint64(req.CtlNum)))

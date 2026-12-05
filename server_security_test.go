@@ -57,6 +57,15 @@ func (r *secRecorder) eventsOf(kind SecurityEventKind) []SecurityEvent {
 
 var errPolicy = errors.New("test policy: refused")
 
+// flushObs waits until the observer calls of srv queued so far have been
+// made: SecurityEvents are delivered on the associations' lanes.
+func flushObs(t *testing.T, srv *Server) {
+	t.Helper()
+	if err := srv.FlushObservations(waitCtx(t)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // secPair serves srv on a new loopback association and returns the
 // IEC 61850 client and its MMS client.
 func secPair(t *testing.T, srv *Server) (*Client, *mms.Client) {
@@ -176,6 +185,7 @@ func TestAuthorizer_ControlRefuseAll(t *testing.T) {
 		t.Errorf("stVal changed: %v -> %v", before, after)
 	}
 
+	flushObs(t, srv)
 	reqs, _ := rec.snapshot()
 	var svcs []ACSIService
 	for _, r := range reqs {
@@ -242,6 +252,7 @@ func TestAuthorizer_ControlAllowed(t *testing.T) {
 	if err != nil || !term.Positive() {
 		t.Fatalf("OperateWait = %+v, %v", term, err)
 	}
+	flushObs(t, srv)
 	reqs, _ := rec.snapshot()
 	if len(reqs) != 2 || reqs[1].Service != ACSIOperate || reqs[1].Reference != ctlSBOw {
 		t.Fatalf("requests = %+v", reqs)
@@ -342,6 +353,7 @@ func TestAuthorizer_FailureNeverGrants(t *testing.T) {
 	if n := calls.Load(); n != 0 {
 		t.Errorf("handler calls = %d, want 0", n)
 	}
+	flushObs(t, srv)
 	var late bool
 	for _, e := range rec.eventsOf(SecurityDecision) {
 		late = late || errors.Is(e.Err, ErrDecisionEnded)
@@ -454,6 +466,7 @@ func TestAuthorizer_VariableRefuseAll(t *testing.T) {
 			t.Errorf("write %s = %v, want object-access-denied", v.name.ItemID, err)
 		}
 	}
+	flushObs(t, srv)
 	reqs, _ := rec.snapshot()
 	seen := map[ACSIService]bool{}
 	fcs := map[FunctionalConstraint]bool{}
@@ -563,6 +576,7 @@ func TestAuthorizer_MMSRequestsRefuseAll(t *testing.T) {
 	_, err = mc.Identify(ctx)
 	serviceRefused("Identify", err)
 
+	flushObs(t, srv)
 	reqs, _ := rec.snapshot()
 	var got []ACSIService
 	for _, r := range reqs {
@@ -779,6 +793,7 @@ func TestSecurityEvents_PanicKeepsOutcome(t *testing.T) {
 	if err := c.Operate(waitCtx(t), mustParseRef(t, ctlDPC), boolParams(1)); err != nil {
 		t.Fatalf("Operate with a panicking observer = %v", err)
 	}
+	flushObs(t, srv)
 	if srv.Stats().CallbacksRecovered == 0 {
 		t.Error("observer panic not counted")
 	}
@@ -883,6 +898,7 @@ func TestE2E_AuthorizeOverTCP(t *testing.T) {
 	}
 	refusal(t, "refused operate", c.Operate(ctx, mustParseRef(t, ctlDPC), boolParams(2)), AddCauseNoAccessAuthority, mms.DataAccessErrorObjectAccessDenied)
 	var id uint64
+	flushObs(t, srv)
 	for _, e := range rec.eventsOf(SecurityDecision) {
 		if e.AssociationID == 0 || !e.HasInvokeID || (id != 0 && e.AssociationID != id) {
 			t.Errorf("decision not keyed by one association: %+v", e)
