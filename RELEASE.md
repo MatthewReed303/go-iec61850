@@ -89,6 +89,8 @@ c := sub.Counters() // Received, Dropped*, Events, EventsDropped
 - Fail with v1.31.0, pass now: `TestWorkers_SubscriberObservationsOffWorkers` and `TestWorkers_PublisherObservationsOffWorkers` (`goose`, `sv`), `TestSubscriberRun_SupervisionRunsNoApplicationCode` (`sv`), `TestGOOSE_OperateOnDataSetMemberHoldsNoOtherAssociation` (an Operate of a data-set member while the GoCB's transport and metrics are held, with another association's Operate), `TestReceive_BlockingNowHoldsNothing` (`rsession`), `TestReportBuffer_SynchronousOptionIgnored`, `TestObserverHeld_SecurityEventsKeepServing` (a held `SecurityEvents` call: the association's own answer, another association's Operate of the same control, other associations and a new accept), `TestObserverHeld_ConnectionHooksKeepAccepting` (a held `OnConnect`, its own handshake and the accept loop; a held `OnDisconnect` with `MaxConnections` 1), `TestObserverHeld_ShutdownBounded` (each observer held: `Shutdown` and `ListenAndServe` bounded, `ObservationsAbandoned` counted), `TestObserver_PanicAndGoexitContained` (each observer), `TestControl_RefusedRequestHoldsNoControl` (another association's Operate, Select and SelectWithValue of a control while a refused association's Authorizer, or the observer of its refusal, is held), `TestConnectionHeld_CloseAndShutdownBounded` (an Authorizer and a variable `Read` held: `Shutdown` and `Close` bounded, `ListenAndServe` returns, `ConnectionsAbandoned` counted). New: `TestControl_DecisionThenStateCheckedAgain`.
 - New units: `internal/obs` (bounded lane and log queue), `internal/stamp` (clock sampler), `internal/goid`; allocation tests `TestLane_PutAllocatesNothing`, `TestIntoAllocatesNothing`.
 
+---
+
 ## v1.31.0
 
 **Date:** 2026-12-04
