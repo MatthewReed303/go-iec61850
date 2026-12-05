@@ -158,6 +158,36 @@ func TestLogs_EnabledFollowsTheHandler(t *testing.T) {
 	})
 }
 
+// Each standard level is remembered on its own: declining one does not
+// decline the levels the handler was not asked about yet.
+func TestLogs_EachStandardLevelDeclinedOnItsOwn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newAppHandler()
+		h.enabled.Store(int32(slog.LevelError + 1))
+		x := NewLogs(slog.New(h), nil)
+		l := x.Logger()
+		ctx := context.Background()
+		levels := []slog.Level{slog.LevelDebug, slog.LevelInfo, slog.LevelWarn, slog.LevelError}
+		for i, lv := range levels {
+			for _, next := range levels[i:] {
+				if !l.Enabled(ctx, next) {
+					t.Fatalf("after declining the levels below %v, %v is not enabled", lv, next)
+				}
+			}
+			l.Log(ctx, lv, "declined")
+			if err := x.Flush(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if l.Enabled(ctx, lv) {
+				t.Fatalf("%v declined by the handler is enabled within EnabledTTL", lv)
+			}
+		}
+		if len(h.got()) != 0 {
+			t.Fatalf("declined records were handled: %v", h.got())
+		}
+	})
+}
+
 // While the application's handler is held the caller goes on; records
 // beyond the queue are dropped and counted without being built.
 func TestLogs_FullQueueDrops(t *testing.T) {
