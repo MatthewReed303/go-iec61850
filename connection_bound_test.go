@@ -15,14 +15,15 @@ import (
 // A connection goroutine of ListenAndServe held by application code that
 // does not return (an Authorizer, a variable's Read) bounds neither
 // Shutdown nor ListenAndServe (since v1.32.0): Shutdown returns its
-// context's error when the context ends, ListenAndServe returns at once
-// after it, or 5 s after its own context ended when Close was called
-// instead, and the goroutine is counted in ConnectionsAbandoned. Close
-// returns within its 5 s. The times are the fake time of the synctest
-// bubble.
+// context's error when the context ends, and context.DeadlineExceeded
+// after at most 5 s when its context has no deadline; ListenAndServe
+// returns at once after it, or 5 s after its own context ended when Close
+// was called instead, and the goroutine is counted in
+// ConnectionsAbandoned. Close returns within its 5 s. The times are the
+// fake time of the synctest bubble.
 func TestConnectionHeld_CloseAndShutdownBounded(t *testing.T) {
 	for _, held := range []string{"Authorizer", "variable Read"} {
-		for _, closer := range []string{"Shutdown", "Close"} {
+		for _, closer := range []string{"Shutdown", "Shutdown without a deadline", "Close"} {
 			t.Run(held+"/"+closer, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					h := newHoldCalls()
@@ -75,7 +76,8 @@ func TestConnectionHeld_CloseAndShutdownBounded(t *testing.T) {
 
 					const limit = 2 * time.Second
 					start := time.Now()
-					if closer == "Shutdown" {
+					switch closer {
+					case "Shutdown":
 						ctx, cancel := context.WithTimeout(context.Background(), limit)
 						defer cancel()
 						if err := srv.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
@@ -84,7 +86,21 @@ func TestConnectionHeld_CloseAndShutdownBounded(t *testing.T) {
 						if d := time.Since(start); d > limit {
 							t.Errorf("Shutdown took %v, want at most %v", d, limit)
 						}
-					} else {
+					case "Shutdown without a deadline":
+						down := make(chan error, 1)
+						go func() { down <- srv.Shutdown(context.Background()) }()
+						select {
+						case err := <-down:
+							if !errors.Is(err, context.DeadlineExceeded) {
+								t.Errorf("Shutdown(context.Background()) with the %s held = %v, want %v", held, err, context.DeadlineExceeded)
+							}
+						case <-time.After(shutdownBudget + time.Second):
+							t.Fatalf("Shutdown(context.Background()) did not return with the %s held", held)
+						}
+						if d := time.Since(start); d > shutdownBudget {
+							t.Errorf("Shutdown(context.Background()) took %v, want at most %v", d, shutdownBudget)
+						}
+					default:
 						cancelServe()
 						srv.Close()
 						if d := time.Since(start); d > closeTaskBudget {

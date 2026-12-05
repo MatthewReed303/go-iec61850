@@ -1003,6 +1003,11 @@ func (s *Server) publishingEngines() []publishingEngine {
 // aborted and ctx's error is returned.
 // ListenAndServe then returns [mms.ErrServerClosed].
 //
+// Shutdown waits at most until ctx ends and at most 5 s in all (since
+// v1.32.0), also for a ctx without a deadline such as
+// context.Background(): when the 5 s end first, it stops waiting as when
+// ctx ends, and returns [context.DeadlineExceeded].
+//
 // When Shutdown returns nil, every connection goroutine that
 // ListenAndServe started has returned: its [Server.Serve] has released
 // what the association held, and its observer calls (OnDisconnect
@@ -1025,6 +1030,8 @@ func (s *Server) publishingEngines() []publishingEngine {
 // tasks within ctx, as for Close; a task still running when ctx ends is
 // abandoned and counted, and Shutdown returns ctx's error.
 func (s *Server) Shutdown(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, shutdownBudget)
+	defer cancel()
 	s.stopping.Store(true)
 	s.lnMu.Lock()
 	if !s.shutdown {
@@ -1046,6 +1053,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	return err
 }
+
+// shutdownBudget bounds [Server.Shutdown] in all, whatever its context:
+// the waits for in-flight requests, the connection goroutines of
+// ListenAndServe, the background tasks and the observers.
+const shutdownBudget = 5 * time.Second
 
 // waitServedConns waits until the connection goroutines of ListenAndServe
 // have returned, except the one it is called on, or until ctx ends, when

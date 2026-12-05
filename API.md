@@ -1462,7 +1462,7 @@ association wait; one more is dropped, counted in
 them. `Serve` and `ListenAndServe` do not wait for `OnDisconnect`, and a
 connection's `MaxConnections` place is free once it has ended.
 `FlushObservations` waits for the lanes; `Close` waits for them within
-its 5 s, `Shutdown` within its context, and a lane they stop waiting for
+its 5 s, `Shutdown` within its context and at most 5 s, and a lane they stop waiting for
 is counted in `ObservationsAbandoned`. A panic or `runtime.Goexit` in an
 observer is counted in `CallbacksRecovered` and ends that call only.
 
