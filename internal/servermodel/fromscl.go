@@ -240,7 +240,16 @@ func FromSCLWithOptions(s *scl.SCL, iedName, apName string, opts Options) (*Mode
 	e := &expander{t: tmpl, budget: budget, warnings: &warnings, maxDepth: maxDepth}
 	k := apKey{iedName, apUsed}
 	gse, smv := tmpl.gse[k], tmpl.smv[k]
+	insts := make(map[string]bool, len(srv.LDevices))
 	for _, sclLD := range srv.LDevices {
+		// The instance identifies a logical device of the server: a
+		// second LDevice with it would be a second domain of the same
+		// name, or, named by ldName, take the other's name (one MMS
+		// domain per logical device, IEC 61850-8-1 9.2.2).
+		if insts[sclLD.Inst] {
+			return nil, fmt.Errorf("servermodel: LD instance %q twice", sclLD.Inst)
+		}
+		insts[sclLD.Inst] = true
 		ld, err := e.convertLD(&sclLD, gse, smv)
 		if err != nil {
 			return nil, fmt.Errorf("servermodel: LD %q: %w", sclLD.Inst, err)
@@ -252,6 +261,13 @@ func FromSCLWithOptions(s *scl.SCL, iedName, apName string, opts Options) (*Mode
 	if !opts.InstanceDomainNames {
 		if err := standardDomainNames(m, ied.Name, srv.LDevices); err != nil {
 			return nil, fmt.Errorf("servermodel: %w", err)
+		}
+	}
+	for i := range m.LogicalDevices {
+		// Each logical device is an MMS domain named by it (IEC 61850-8-1
+		// 9.2.2), an MMS Identifier (Table 40): never empty.
+		if m.LogicalDevices[i].Name == "" {
+			return nil, fmt.Errorf("servermodel: LD %q has an empty domain name", m.LogicalDevices[i].Inst)
 		}
 	}
 	return m, nil

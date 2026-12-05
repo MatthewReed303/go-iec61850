@@ -123,3 +123,43 @@ func TestFromSCL_InstanceDomainNames(t *testing.T) {
 		t.Errorf("dsCross member LDs %q", got)
 	}
 }
+
+// Each logical device is one MMS domain (IEC 61850-8-1 9.2.2): two
+// LDevices with one instance, and a logical device whose domain name is
+// empty, are refused in both naming modes. Before, the second LDevice
+// became a second domain of the same name, or, named by ldName, took the
+// first one's name; an empty instance of an IED without a name gave a
+// domain named "".
+func TestFromSCL_LDInstanceTwiceOrEmptyDomainName(t *testing.T) {
+	twice := func(ldName1, ldName2 string) *scl.SCL {
+		s := twoLDSCL(ldName2)
+		srv := s.IEDs[0].AccessPoints[0].Server
+		srv.LDevices[0].LdName = ldName1
+		srv.LDevices[1].Inst = srv.LDevices[0].Inst
+		srv.LDevices[1].LN0.DataSets = nil
+		return s
+	}
+	empty := func() *scl.SCL {
+		s := testSCL()
+		s.IEDs[0].Name = ""
+		s.IEDs[0].AccessPoints[0].Server.LDevices[0].Inst = ""
+		return s
+	}
+	for _, tc := range []struct {
+		name string
+		s    *scl.SCL
+		want string
+	}{
+		{"same instance", twice("", ""), "LD instance \"LD1\" twice"},
+		{"same instance, two ldNames", twice("A", "B"), "LD instance \"LD1\" twice"},
+		{"empty domain name", empty(), "empty domain name"},
+	} {
+		for _, inst := range []bool{false, true} {
+			iedName := tc.s.IEDs[0].Name
+			_, err := FromSCLWithOptions(tc.s, iedName, "", Options{InstanceDomainNames: inst})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s (InstanceDomainNames %v): %v, want an error with %q", tc.name, inst, err, tc.want)
+			}
+		}
+	}
+}
