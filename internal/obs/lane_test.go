@@ -39,10 +39,16 @@ func TestLane_DeliversInOrderAndDropsWhenFull(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := &recorder{hold: 0, release: make(chan struct{})}
 		q := New(2, r.deliver, nil, nil)
+		if !q.Idle() {
+			t.Fatal("a new lane is not idle")
+		}
 		if !q.Put(0) {
 			t.Fatal("Put(0) dropped")
 		}
 		synctest.Wait() // 0 is taken and held
+		if q.Idle() {
+			t.Fatal("idle while a call is held")
+		}
 		if q.Len() != 0 || q.Full() {
 			t.Fatalf("Len %d Full %v with the held value taken", q.Len(), q.Full())
 		}
@@ -63,6 +69,9 @@ func TestLane_DeliversInOrderAndDropsWhenFull(t *testing.T) {
 			t.Fatalf("stats %+v", st)
 		}
 		synctest.Wait() // the goroutine ends when the lane is empty
+		if !q.Idle() {
+			t.Fatal("not idle once the goroutine ended")
+		}
 	})
 }
 

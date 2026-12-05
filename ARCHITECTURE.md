@@ -93,7 +93,9 @@ Lifecycle:
   or connections.
 - `Shutdown(ctx)` closes the listeners, lets in-flight requests finish,
   concludes every association, waits for the connection goroutines of
-  `ListenAndServe` (their `OnDisconnect` included) and then closes as
+  `ListenAndServe` and their observer lanes (`OnDisconnect` included;
+  a lane still running when `ctx` ends is counted in
+  `ObservationsAbandoned`) and then closes as
   `Close` does, waiting for the background tasks of controls within `ctx`
   instead of 5 s. If `ctx` ends first the remaining connections are aborted,
   the background tasks still running are abandoned and counted, and
@@ -159,7 +161,8 @@ recover: a call that does not return normally is logged and counted
 | `ControlHandler` `OnSelect`, `OnOperate`, `OnCancel`, checks of a direct operate | the request's goroutine | the server's methods; `Close` (does not wait for it); `Shutdown` (with the callback's context it does not wait for its own request, which gets no response) | holds its association only; `Shutdown` with another context waits for it within that context |
 | `ControlHandler` `OnExecute`, time-activated operate and its checks | a background task of the server | the server's methods, `Close` and `Shutdown` (they do not wait for the task they are called on) | `Close` waits 5 s, `Shutdown` its context; the task is then abandoned, counted, its result discarded |
 | `SettingGroupHandler` | the request's goroutine or the caller of `ChangeActiveSettingGroup` | the engine and the server; writes of the same LD are refused while it runs | `Close` does not wait; the late write changes nothing |
-| `Authorizer`, `SecurityEvents`, `OnConnect`, `OnDisconnect`, variable handlers, `FileProvider`, `JournalProvider` | the request's or connection's goroutine (go-mms) | see their documentation (SECURITY.md, API.md) | holds its association; `Shutdown` waits within its context |
+| `Authorizer`, variable handlers, `FileProvider`, `JournalProvider` | the request's or connection's goroutine (go-mms) | see their documentation (SECURITY.md, API.md) | holds its association; `Shutdown` waits within its context |
+| `SecurityEvents`, `OnConnect`, `OnDisconnect` | the observer lane of the association they belong to, in order, one call at a time (since v1.32.0; before, the request's or connection's goroutine) | anything; no lock of go-iec61850 is held, `Shutdown` does not wait for its own lane | holds that lane only: the association, the other associations and the accept loop go on. `SecurityEvent`s beyond 256 queued per association are dropped, counted (`ObservationsDropped`) and announced (`LostBefore`); `Close` waits 5 s, `Shutdown` its context, then counts `ObservationsAbandoned` |
 | `ReportBuffer`, `Metrics` | see their documentation | see their documentation | see their documentation |
 | Server `Logger` (and go-mms's, when it uses it) | the server's log goroutine, through a queue of 256 records (since v1.32.0) | anything | records beyond the queue are dropped and counted (`ServerStats.LogRecordsDropped`); `Server.FlushLogs` waits within its context |
 | `ServerOptions.Clock`; GOOSE and SV `Clock` and `Now` | a sampler goroutine, at most one call at a time, when the last reading is older than 100 ms (since v1.32.0) | anything | stamps use the last reading advanced by the host's monotonic clock; after 10 s, host time marked not synchronised. No request, report or frame waits for it beyond the first wait (10 ms; the server's 100 ms) |

@@ -170,9 +170,10 @@ func TestGoexit_ServeEndRuns(t *testing.T) {
 	stop()
 }
 
-// An OnConnect that calls runtime.Goexit: the transport is closed and
-// OnDisconnect, which pairs with an association, is not called.
-func TestGoexit_OnConnectClosesTransport(t *testing.T) {
+// An OnConnect that calls runtime.Goexit ends that call only (since
+// v1.32.0; before, the transport was closed): it is counted, the
+// association is served and its OnDisconnect is called.
+func TestGoexit_OnConnectEndsOnlyItsCall(t *testing.T) {
 	var disconnects atomic.Int32
 	srv := demoServer(t, ServerOptions{
 		OnConnect:    func(ConnectionEvent) { runtime.Goexit() },
@@ -184,14 +185,22 @@ func TestGoexit_OnConnectClosesTransport(t *testing.T) {
 		defer close(done)
 		_ = srv.Serve(context.Background(), serverT)
 	}()
-	<-done
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := mms.NewClient(ctx, clientT, mms.DialOptions{}); err == nil {
-		t.Error("association on a closed transport")
+	mc, err := mms.NewClient(ctx, clientT, mms.DialOptions{})
+	if err != nil {
+		t.Fatalf("association after OnConnect called runtime.Goexit: %v", err)
 	}
-	if disconnects.Load() != 0 {
-		t.Error("OnDisconnect called")
+	_ = mc.Abort(ctx)
+	<-done
+	if err := srv.FlushObservations(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if disconnects.Load() != 1 {
+		t.Errorf("OnDisconnect calls = %d, want 1", disconnects.Load())
+	}
+	if srv.Stats().CallbacksRecovered == 0 {
+		t.Error("the runtime.Goexit of OnConnect is not counted")
 	}
 }
 
@@ -520,11 +529,13 @@ func TestSecurityEvents_ControlRefusals(t *testing.T) {
 	if err := srv.handleControlWrite(ctx, ctlLD, "GGIO1", []string{"SPCSO1", "Oper"}, "Oper", mms.NewInteger(1)); err == nil {
 		t.Error("malformed Oper succeeded")
 	}
+	flushObs(t, srv) // reported on the server's lane: no association
 	p := boolParams(1)
 	p.OperTm = time.Now().Add(100 * time.Millisecond)
 	if term, err := c.OperateWait(ctx, mustParseRef(t, ctlTm), p); err == nil && term.Positive() {
 		t.Fatal("refused time activated operate: positive termination")
 	}
+	flushObs(t, srv)
 	ctl := rec.eventsOf(SecurityControl)
 	if len(ctl) < 3 || ctl[0].Service != ACSISelect || ctl[0].Err == nil || ctl[1].Service != ACSIOperate || ctl[1].Err == nil {
 		t.Errorf("control events = %+v", ctl)

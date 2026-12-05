@@ -34,6 +34,18 @@ clocks (otfabric/engineering ADR-0021):
   activations no longer wait for a GoCB's or MSVCB's transport or hooks.
 - `GOOSEEngine.Stop`, `SVEngine.Stop` and `Server.Close` wait for the
   engines' goroutines at most 5 seconds.
+- The server's `SecurityEvents`, `OnConnect` and `OnDisconnect` are
+  queued on an observer lane of the association and called there, in
+  order, one at a time; the association, the other associations and the
+  accept loop do not wait for them. Up to 256 `SecurityEvent`s per
+  association wait; one more is dropped, counted
+  (`ServerStats.ObservationsDropped`) and announced by the next
+  (`SecurityEvent.LostBefore`). `Serve` and `ListenAndServe` no longer
+  wait for `OnDisconnect`, and the connection's `MaxConnections` place
+  is free once it has ended. `Server.FlushObservations(ctx)` waits for
+  the lanes; `Close` and `Shutdown` wait within their bounds and count
+  `ObservationsAbandoned`. A `runtime.Goexit` in `OnConnect` no longer
+  closes the transport.
 - `ServerOptions.SynchronousReportBuffer` is ignored and deprecated;
   `rsession.Config.Now` is deprecated and not called.
 
@@ -55,6 +67,10 @@ callbacks").
 - Code that expects a GOOSE or SV frame on the wire when `Publish` or
   `SetValue` returns.
 - An application that set `SynchronousReportBuffer`.
+- Code that reads what `SecurityEvents`, `OnConnect` or `OnDisconnect`
+  recorded right after a request or after `Serve` returns: call
+  `Server.FlushObservations` first. Code that expects `OnConnect` to run
+  before the association's handshake completes.
 
 **Why.** Each of these calls let application code that the peer's
 traffic paces, or that the application cannot bound, hold work that does

@@ -134,6 +134,13 @@ func (q *Lane[T]) Len() int {
 	return q.n
 }
 
+// Idle reports whether nothing is queued and no goroutine delivers.
+func (q *Lane[T]) Idle() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.n == 0 && !q.running
+}
+
 // Drop counts one observation dropped before it reached the lane.
 func (q *Lane[T]) Drop() { q.dropped.Add(1) }
 

@@ -261,10 +261,20 @@ a GOOSE or SV publisher stops and is closed.
 `mms.SecurityEvent`, set with `ServerOptions.MMS.SecurityEvents`, with the
 same ID. Use it to join the two, not as a metric label.
 
-The observer is called synchronously on the goroutine that decided and
-must return at once. It cannot change an outcome: a panic in it is
-recovered and counted in `CallbacksRecovered`, and the operation goes on
-as decided. Unset, nothing is built: `TestAllocs_SecurityUnset` holds the
+The observer is called on the observer lane of the association the
+event belongs to, with that association's `OnConnect` and `OnDisconnect`,
+in order and one call at a time (since v1.32.0; before, it was called
+synchronously on the goroutine that decided, and the association, and a
+control it had reserved, waited for it). The goroutine that decided
+queues the event and goes on, so the response may be written first. Up
+to 256 events of an association wait; one more is dropped, counted in
+`ServerStats.ObservationsDropped`, and the next one delivered carries
+the number lost in `LostBefore`. One association's events never take
+the place of another's. `Server.FlushObservations` waits for the lanes;
+`Shutdown` waits within its context and counts a lane it stopped waiting
+for in `ObservationsAbandoned`. The observer cannot change an outcome: a
+panic or `runtime.Goexit` in it is recovered and counted in
+`CallbacksRecovered`, and the operation goes on as decided. Unset, nothing is built: `TestAllocs_SecurityUnset` holds the
 unset decision, observation and wrapped variable read to no added allocation.
 
 The library's own refusals of report, log and setting group control

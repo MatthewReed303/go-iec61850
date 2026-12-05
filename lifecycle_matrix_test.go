@@ -511,8 +511,10 @@ func TestLifecycle_SlowControlHandlerHoldsOnlyItsAssociation(t *testing.T) {
 }
 
 // L10: Shutdown called from OnConnect returns without waiting for the
-// connection goroutine it runs on; ListenAndServe then returns
-// mms.ErrServerClosed and the association being set up is refused.
+// lane it runs on; ListenAndServe then returns mms.ErrServerClosed and
+// the association being set up is refused or, when its handshake
+// completed before (OnConnect is called beside it since v1.32.0),
+// concluded.
 func TestLifecycle_ShutdownFromOnConnect(t *testing.T) {
 	ctx := waitCtx(t)
 	shutdown := make(chan error, 1)
@@ -525,10 +527,17 @@ func TestLifecycle_ShutdownFromOnConnect(t *testing.T) {
 	associated := make(chan error, 1)
 	go func() {
 		mc, err := mms.NewClient(ctx, clientT, mms.DialOptions{})
-		if mc != nil {
-			_ = mc.Abort(context.Background())
+		if err != nil {
+			associated <- err
+			return
 		}
-		associated <- err
+		defer func() { _ = mc.Abort(context.Background()) }()
+		select {
+		case <-mc.Done():
+			associated <- errors.New("association ended by the server")
+		case <-ctx.Done():
+			associated <- nil
+		}
 	}()
 	select {
 	case err := <-shutdown:
@@ -547,7 +556,7 @@ func TestLifecycle_ShutdownFromOnConnect(t *testing.T) {
 		t.Fatal("ListenAndServe has not returned after Shutdown")
 	}
 	if err := <-associated; err == nil || ctx.Err() != nil {
-		t.Fatalf("association after Shutdown = %v (%v), want it refused", err, ctx.Err())
+		t.Fatalf("association after Shutdown = %v (%v), want it refused or ended", err, ctx.Err())
 	}
 }
 

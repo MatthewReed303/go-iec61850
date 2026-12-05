@@ -1444,8 +1444,27 @@ type SecurityEvent struct {
     AddCause      AddCause
     Err           error
     WriteErr      error // SecurityCommandTermination: the write to the association
+    LostBefore    uint64 // events of this association dropped right before this one (since v1.32.0)
 }
 ```
+
+`OnConnect`, `OnDisconnect` and `SecurityEvents` are called on an
+observer lane of the association (since v1.32.0; before, on the
+association's or connection's goroutine, which waited for them): the
+association's goroutine, a control's background task or the accept loop
+queues the call and goes on, so a response may be written before its
+`SecurityEvent` is delivered. Each association has its own lane, which
+calls its observers in order, one at a time; an observer that does not
+return holds only that lane. Up to 256 `SecurityEvent`s of an
+association wait; one more is dropped, counted in
+`ServerStats.ObservationsDropped` and announced by the next one
+(`LostBefore`); `OnConnect` and `OnDisconnect` are never dropped for
+them. `Serve` and `ListenAndServe` do not wait for `OnDisconnect`, and a
+connection's `MaxConnections` place is free once it has ended.
+`FlushObservations` waits for the lanes; `Close` waits for them within
+its 5 s, `Shutdown` within its context, and a lane they stop waiting for
+is counted in `ObservationsAbandoned`. A panic or `runtime.Goexit` in an
+observer is counted in `CallbacksRecovered` and ends that call only.
 
 The Authorizer is asked once per variable of a Read or Write, once per
 control service and once per other confirmed MMS request, after the
@@ -1474,6 +1493,7 @@ func (s *Server) EnableSV(opts SVOptions) (*SVEngine, error)
 func (s *Server) SVEngine() *SVEngine
 func (s *Server) Stats() ServerStats
 func (s *Server) FlushLogs(ctx context.Context) error // waits for the queued log records (since v1.32.0)
+func (s *Server) FlushObservations(ctx context.Context) error // waits for the queued observer calls (since v1.32.0)
 
 type ServerStats struct {
     Connections        int    // served by ListenAndServe now
@@ -1481,6 +1501,8 @@ type ServerStats struct {
     CallbacksRecovered uint64 // calls of application code that did not return normally
     ReportBufferStageOverflows uint64 // report entries lost to a full ReportBufferStage (since v1.29.0)
     LogRecordsDropped  uint64 // log records the full log queue dropped (since v1.32.0)
+    ObservationsDropped   uint64 // observer calls not made: full or closed lane (since v1.32.0)
+    ObservationsAbandoned uint64 // observer lanes Close or Shutdown stopped waiting for (since v1.32.0)
 }
 ```
 
@@ -1495,7 +1517,8 @@ connection accepted beyond it is closed at once, before `OnConnect` and
 the association, and counted in `ConnectionsRefused`. After a temporary
 accept error it waits 5 ms, doubling up to 1 s, before it accepts again.
 It returns after the connection goroutines it started have returned
-(their `OnDisconnect` included): when `ctx` ends, after `Shutdown`, and
+(their `OnDisconnect` queued, not necessarily called; since v1.32.0):
+when `ctx` ends, after `Shutdown`, and
 after an accept error that is not temporary, which first ends the
 connections it serves.
 
@@ -1507,8 +1530,9 @@ passes it to go-mms as `MMS.MaxAssociations` when that is zero. Set
 The server calls application code under a recover: `OnConnect`,
 `OnDisconnect`, the `FileProvider`, `Authenticate`, `Metrics` and a
 `JournalProvider` set in `MMS`, the `ControlHandler` and
-`SettingGroupHandler` callbacks, and the code a variable read or write
-reaches (report buffers, `Clock`). A call that does not return normally
+`SettingGroupHandler` callbacks, the `SecurityEvents` observer, and the
+code a variable read or write reaches (report buffers, `Clock`). A call
+that does not return normally
 is logged with its stack at error level and counted in
 `CallbacksRecovered`; the request is answered with an error
 (object-access-denied for a read or write, a service error for a file or

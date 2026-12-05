@@ -343,6 +343,12 @@ type SecurityEvent struct {
 	// WriteErr is, for SecurityCommandTermination, the error of the
 	// write to the association.
 	WriteErr error
+
+	// LostBefore is the number of SecurityEvents of the same association
+	// dropped since the one delivered before this, because the
+	// association's observer queue was full (see
+	// [ServerOptions].SecurityEvents). Since v1.32.0.
+	LostBefore uint64
 }
 
 // serverSecurity holds the decision point and the observer of a Server.
@@ -351,8 +357,11 @@ type SecurityEvent struct {
 type serverSecurity struct {
 	authorize Authorizer
 	events    func(SecurityEvent)
-	cb        *callbackGuard
-	logger    *slog.Logger
+	// fallback is the server's lane for the events of a context without
+	// an association lane (set by NewServer when events is set).
+	fallback *observerLane
+	cb       *callbackGuard
+	logger   *slog.Logger
 	// ended reports whether the server is closed or shutting down; set by
 	// NewServer once the Server exists.
 	ended func() bool
@@ -399,8 +408,9 @@ func (sec *serverSecurity) call(ctx context.Context, req AuthorizationRequest) (
 	return err
 }
 
-// observe reports e, keyed by the association of ctx, to the observer.
-// It cannot change an outcome: a panic is recovered and counted.
+// observe reports e, keyed by the association of ctx, to the observer:
+// it queues e on the association's lane and returns at once (since
+// v1.32.0; see observerLane). It cannot change an outcome.
 func (sec *serverSecurity) observe(ctx context.Context, e SecurityEvent) {
 	if sec == nil || sec.events == nil {
 		return
@@ -414,12 +424,30 @@ func (sec *serverSecurity) observe(ctx context.Context, e SecurityEvent) {
 			e.InvokeID, e.HasInvokeID = ctx.Value(requestKey{}).(mms.InvokeID)
 		}
 	}
+	if l := observerLaneOf(ctx); l != nil {
+		l.put(observation{kind: observeSecurity, sec: e})
+		return
+	}
+	if sec.fallback != nil {
+		sec.fallback.put(observation{kind: observeSecurity, sec: e})
+		return
+	}
+	sec.deliver(e)
+}
+
+// deliver calls the observer with e. A call that panics or calls
+// runtime.Goexit is logged and counted; it cannot change an outcome.
+func (sec *serverSecurity) deliver(e SecurityEvent) {
+	normal := false
 	defer func() {
 		if r := recover(); r != nil {
 			_ = sec.cb.recovered("SecurityEvents", r, "kind", e.Kind.String())
+		} else if !normal {
+			sec.cb.exited("SecurityEvents", "kind", e.Kind.String())
 		}
 	}()
 	sec.events(e)
+	normal = true
 }
 
 // requestKey is the context key of the invokeID of a control request,
