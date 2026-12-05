@@ -4,6 +4,7 @@ package sv
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -224,3 +225,15 @@ func (failing) Send([]byte) error { return errSendFailed }
 var errSendFailed = &ValidationError{Field: "send", Err: ErrInvalidFrame}
 
 func failTransportOf(t Transport) Transport { return failing{t} }
+
+// A negative ObservationQueue is refused.
+func TestQueues_NegativeRefused(t *testing.T) {
+	if _, err := NewSubscriber(nil, SubscriberConfig{ObservationQueue: -1}); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("subscriber ObservationQueue -1: %v, want ErrInvalidConfig", err)
+	}
+	cfg := pubConfig()
+	cfg.ObservationQueue = -1
+	if _, err := NewPublisher(discard{}, cfg); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("publisher ObservationQueue -1: %v, want ErrInvalidConfig", err)
+	}
+}

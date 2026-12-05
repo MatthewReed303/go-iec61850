@@ -58,6 +58,7 @@ func (c *Client) Abort(ctx context.Context) error
 func (c *Client) MMS() *mms.Client
 func (c *Client) Done() <-chan struct{} // closed when the association has ended
 func (c *Client) Err() error            // why it ended; nil while it is up
+func (c *Client) FlushLogs(ctx context.Context) error // waits for the queued log records (since v1.32.0)
 ```
 
 `Close` refuses new requests and closes every report subscription
@@ -1156,12 +1157,24 @@ refreshes in the background from chrony (`chronyc -c tracking`), ptp4l (pmc
 `TIME_STATUS_NP`, `PARENT_DATA_SET`) or the kernel NTP state (`adjtimex`);
 the library has no OS integration.
 
+Since v1.32.0 the server reads `ServerOptions.Clock` on a goroutine of its
+own, at most one call at a time, whenever its last reading is older than
+100 ms when a stamp is needed; a stamp is that reading advanced by the
+host's monotonic clock since it was taken. Without a reading (the first
+stamp waits at most 100 ms) or with one older than 10 s (a `Clock` that
+blocks), the stamp is the host time with ClockNotSynchronized. A `Clock`
+that blocks or panics therefore no longer holds or refuses a request, a
+report or a GOOSE or SV frame. The GOOSE and SV publishers and
+subscribers read their `Clock` and `Now` the same way (the publishers'
+first state waits at most 10 ms).
+
 Timers are not stamps: sboTimeout, the operTm wait, operTimeout, IntgPd,
 BufTm, ResvTms and the reservation and association-loss releases run on the
 Go runtime's monotonic clock and never call the `Clock`, so stepping the wall
 clock (an NTP or PTP correction, a fake clock in tests) does not fire, shorten
 or stretch them. The same split holds in the `goose` and `sv` publishers:
-`PublisherConfig.Now` paces, `PublisherConfig.Clock` stamps.
+the host's monotonic clock paces, `PublisherConfig.Clock` (or `Now`)
+stamps. Before v1.32.0 `PublisherConfig.Now` paced.
 
 ---
 
@@ -1365,8 +1378,8 @@ type ServerOptions struct {
     // ReportBufferStage bounds the changes of an application ReportBuffer
     // waiting to be applied, per BRCB; ≤ 0: DefaultReportBufferStage (1000).
     ReportBufferStage int
-    // SynchronousReportBuffer calls an application ReportBuffer under the
-    // RCB's lock, as before v1.29.0; it brings back the blocking it caused.
+    // Deprecated: ignored since v1.32.0; an application ReportBuffer is
+    // always staged (before, it was called under the RCB's lock).
     SynchronousReportBuffer bool
     MMS          mms.ServerOptions // incl. AssociationTimeout
     Clock        Clock // stamps t, TimeOfEntry, journal, LActTm, GOOSE T, SV refrTm; nil: SystemClock
@@ -1460,12 +1473,14 @@ func (s *Server) GOOSEEngine() *GOOSEEngine
 func (s *Server) EnableSV(opts SVOptions) (*SVEngine, error)
 func (s *Server) SVEngine() *SVEngine
 func (s *Server) Stats() ServerStats
+func (s *Server) FlushLogs(ctx context.Context) error // waits for the queued log records (since v1.32.0)
 
 type ServerStats struct {
     Connections        int    // served by ListenAndServe now
     ConnectionsRefused uint64 // closed at once because MaxConnections were served
     CallbacksRecovered uint64 // calls of application code that did not return normally
     ReportBufferStageOverflows uint64 // report entries lost to a full ReportBufferStage (since v1.29.0)
+    LogRecordsDropped  uint64 // log records the full log queue dropped (since v1.32.0)
 }
 ```
 
@@ -1562,7 +1577,7 @@ func (b *MemoryReportBuffer) Entries() []ReportEntry // copy, oldest first
 // plus the ReportBuffer methods
 ```
 
-Each BRCB has one `ReportBuffer`. A `MemoryReportBuffer` is called with the RCB's lock held. Since v1.29.0 an application buffer is called with no lock of the engine held, on the engine's goroutines: `Append`, `Remove` and `Purge` are staged per RCB (at most `ServerOptions.ReportBufferStage`) and applied in order by one goroutine per RCB, entries are read back with `Get` for delivery, and `EnableReports` reads the entries already held with `After`. A slow buffer then delays only its own RCB; an entry created while the stage is full is lost, counted in `ServerStats.ReportBufferStageOverflows` and signalled by BufOvfl. `ServerOptions.SynchronousReportBuffer` restores the calls under the lock. The engine assigns entry IDs, tracks what was sent and sets BufOvfl from the entries `Append` returns as discarded: an entry that was never sent and is discarded gives BufOvfl=TRUE in the next report (IEC 61850-7-2 §17.2.3.2.2.8). A buffer that cannot keep an entry returns that entry as discarded. A buffer that already holds entries when `EnableReports` runs is continued: EntryID reads its newest entry, new IDs follow it, and its GI entries are not sent again. URCBs keep their queue in memory.
+Each BRCB has one `ReportBuffer`. A `MemoryReportBuffer` is called with the RCB's lock held. Since v1.29.0 an application buffer is called with no lock of the engine held, on the engine's goroutines: `Append`, `Remove` and `Purge` are staged per RCB (at most `ServerOptions.ReportBufferStage`) and applied in order by one goroutine per RCB, entries are read back with `Get` for delivery, and `EnableReports` reads the entries already held with `After`. A slow buffer then delays only its own RCB; an entry created while the stage is full is lost, counted in `ServerStats.ReportBufferStageOverflows` and signalled by BufOvfl. `ServerOptions.SynchronousReportBuffer` is ignored since v1.32.0 (before, it restored the calls under the lock). The engine assigns entry IDs, tracks what was sent and sets BufOvfl from the entries `Append` returns as discarded: an entry that was never sent and is discarded gives BufOvfl=TRUE in the next report (IEC 61850-7-2 §17.2.3.2.2.8). A buffer that cannot keep an entry returns that entry as discarded. A buffer that already holds entries when `EnableReports` runs is continued: EntryID reads its newest entry, new IDs follow it, and its GI entries are not sent again. URCBs keep their queue in memory.
 
 The report engine follows IEC 61850-7-2 §17.2 per association:
 
@@ -1901,10 +1916,12 @@ type PublisherConfig struct {
     Test, Simulation, NdsCom bool
     InitialStNum         uint32
     Values               []*mms.Value
-    Logger               *slog.Logger
-    Metrics              Metrics
+    Logger               *slog.Logger // records queued off the sending goroutines
+    Metrics              Metrics      // calls queued off the sending goroutines
+    ObservationQueue     int // Metrics calls queued; 0: DefaultObservationQueue (1024)
+    SendQueue            int // frames waiting for the Transport; 0: DefaultSendQueue (32)
     TimeQuality          uint8 // T quality without Clock; 0: DefaultTimeQuality (0x2a)
-    Now                  func() time.Time // paces retransmissions; stamps T without Clock
+    Now                  func() time.Time // stamps T without Clock (read off the sending goroutines)
     Clock                func() (t time.Time, quality uint8) // stamps T and its quality
 }
 
@@ -1914,17 +1931,32 @@ type PublisherState struct {
     Enabled      bool
     Interval     time.Duration
     Sent         uint64
+    SendErrors   uint64 // frames the transport rejected (or panicked on)
+    SendDropped  uint64 // frames not sent: SendQueue full, or Close (since v1.32.0)
 }
 
 func NewPublisher(t Transport, cfg PublisherConfig) (*Publisher, error)
 func (p *Publisher) Run(ctx context.Context) error
-func (p *Publisher) Publish(values []*mms.Value) error
+func (p *Publisher) Publish(values []*mms.Value) error // queues the frame; does not wait for Send
 func (p *Publisher) SetFlags(test, simulation, ndsCom bool) error
-func (p *Publisher) SetEnabled(enabled bool) error
+func (p *Publisher) SetEnabled(enabled bool) error // false: waits for the frames queued before it
 func (p *Publisher) State() PublisherState
 func (p *Publisher) Config() PublisherConfig
+func (p *Publisher) ObservationStats() ObservationStats
+func (p *Publisher) FlushObservations(ctx context.Context) error
 func (p *Publisher) Close() error
 ```
+
+Since v1.32.0 the Transport is called by a goroutine of the publisher
+only, never by `Publish`, `SetFlags`, `SetEnabled` or `Run`, and with no
+lock held: a frame is built under the publisher's lock and queued (at
+most `SendQueue` frames), and the goroutine sends the queued frames one at
+a time in the order of their states and sequence numbers. A Transport
+that blocks holds that goroutine only; a frame that finds the queue full
+is dropped and counted in `SendDropped`, and no retransmission is built
+while a frame waits. `Publish` no longer returns the Transport's error:
+it is counted in `SendErrors` and reported to the `Metrics` and the
+`Logger`.
 
 ### Subscriber
 
@@ -1935,7 +1967,8 @@ type SubscriberConfig struct {
     Metrics          Metrics
     OnDecodeError    func(raw []byte, err error)
     DecodeErrorQueue int // OnDecodeError calls queued; 0: DefaultDecodeErrorQueue (64)
-    Now              func() time.Time
+    ObservationQueue int // Metrics calls queued; 0: DefaultObservationQueue (1024)
+    Now              func() time.Time // read off the receiving goroutine
 }
 
 const DefaultDecodeErrorQueue = 64
@@ -1973,6 +2006,9 @@ func (s *Subscriber) CloseContext(ctx context.Context) error // waits for the Ha
 func (s *Subscriber) CallbacksRecovered() uint64 // OnDecodeError and Metrics calls
 func (s *Subscriber) DecodeErrorsDropped() uint64 // OnDecodeError calls the full queue dropped
 func (s *Subscriber) DecodeErrorsAbandoned() uint64 // closes that stopped waiting for OnDecodeError
+func (s *Subscriber) Counters() SubscriberCounters // frames and events, without application code
+func (s *Subscriber) ObservationStats() ObservationStats // Metrics calls and log records
+func (s *Subscriber) FlushObservations(ctx context.Context) error
 func (sub *Subscription) Events() <-chan Event
 func (sub *Subscription) Supervision() []Supervision
 func (sub *Subscription) Counters() SubscriptionCounters
@@ -2232,7 +2268,8 @@ type PublisherConfig struct {
     Source           func(info SampleInfo, dst []byte) []byte
     Disabled         bool
     MaxBurst         int // default 16
-    Now              func() time.Time // paces samples; stamps refrTm without Clock
+    ObservationQueue int // Metrics calls queued; 0: DefaultObservationQueue (1024)
+    Now              func() time.Time // stamps refrTm without Clock (read off the sending goroutine)
     TimeQuality      uint8            // refrTm quality without Clock; 0: DefaultTimeQuality
     Clock            func() (t time.Time, quality uint8) // refrTm of the frame's last sample
     Logger           *slog.Logger
@@ -2254,6 +2291,8 @@ func (p *Publisher) SetSmpSynch(s uint8)
 func (p *Publisher) SetSimulation(sim bool)
 func (p *Publisher) State() PublisherState
 func (p *Publisher) Config() PublisherConfig
+func (p *Publisher) ObservationStats() ObservationStats
+func (p *Publisher) FlushObservations(ctx context.Context) error
 func (p *Publisher) Close() error
 func SamplesPerSecond(smpRate uint16, mod SmpMod, nominalFrequency float64) float64
 func DefaultSmpCntWrap(rate float64) int
@@ -2271,9 +2310,10 @@ type SubscriberConfig struct {
     SupervisionInterval time.Duration // default 10 ms
     OnDecodeError       func(frame []byte, err error)
     DecodeErrorQueue    int // OnDecodeError calls queued; 0: DefaultDecodeErrorQueue (64)
-    Now                 func() time.Time
-    Logger              *slog.Logger
-    Metrics             Metrics
+    ObservationQueue    int // Metrics calls queued; 0: DefaultObservationQueue (1024)
+    Now                 func() time.Time // read off the receiving and supervision goroutines
+    Logger              *slog.Logger     // records queued off those goroutines
+    Metrics             Metrics          // calls queued off those goroutines
 }
 type SubscriptionConfig struct {
     Dst, Src         MAC
@@ -2348,6 +2388,9 @@ func (s *Subscriber) Close() error // waits for OnASDU at most DefaultCloseTimeo
 func (s *Subscriber) CallbacksRecovered() uint64 // OnDecodeError and Metrics calls
 func (s *Subscriber) DecodeErrorsDropped() uint64 // OnDecodeError calls the full queue dropped
 func (s *Subscriber) DecodeErrorsAbandoned() uint64 // closes that stopped waiting for OnDecodeError
+func (s *Subscriber) Counters() SubscriberCounters // frames and events, without application code
+func (s *Subscriber) ObservationStats() ObservationStats // Metrics calls and log records
+func (s *Subscriber) FlushObservations(ctx context.Context) error
 func (sub *Subscription) Events() <-chan Event
 func (sub *Subscription) Samples() <-chan Sample
 func (sub *Subscription) Stats() []Stats

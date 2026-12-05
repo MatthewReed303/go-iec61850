@@ -104,11 +104,13 @@ Lifecycle:
   first ends the associations it serves; a temporary accept error is
   retried after a pause of 5 ms doubling up to 1 s.
 - The GOOSE and SV publishers and engines and the setting group engine
-  call the `Transport`, the `Metrics` and the `Logger` with none of their
-  locks held. A GOOSE publisher builds a frame under its lock and sends it
-  after, in the order of the frames' tickets; the GOOSE engine publishes
-  a GoCB's states in order under a lock of that GoCB that only publishing
-  takes. The setting group engine changes the FC=SG attributes of an
+  call the `Transport` with none of their locks held, and the `Metrics`,
+  the `Logger` and the clocks off their goroutines (since v1.32.0). A
+  GOOSE publisher builds a frame under its lock and queues it for its
+  send goroutine, which calls the `Transport` in the frames' order; the
+  GOOSE engine publishes a GoCB's states in order under a lock of that
+  GoCB that only publishing takes and that is never held while
+  application code runs. The setting group engine changes the FC=SG attributes of an
   activation or a confirmed edit, as `SetValue` does, after the SGCB's
   lock is released, while the SGCB's writes wait for it.
 - Application code (hooks, providers, handlers, `Metrics`, and what a
@@ -152,16 +154,20 @@ recover: a call that does not return normally is logged and counted
 | Callback | Goroutine | May call | When it does not return |
 |---|---|---|---|
 | `SubscribeReportOptions.OnOverflow`; the consumer wait of `OverflowBlock` | go-mms's report delivery goroutine, behind its bounded queue (`DialOptions.MMS.ReportQueue`) | the subscription (also `Close`) and the client | the reports behind it; once go-mms's queue is full it loses reports, announced on the next report of every subscription (`ClientLostBefore`). Requests complete. `Client.Close` is bounded by its context |
-| Client `Logger`, `Metrics` | the calling goroutine, the report dispatch, go-mms's reader for the reports of the control model, go-mms's observation goroutine for what go-mms observes | anything; no lock of go-iec61850 is held | on the reader: the responses of the association wait; elsewhere as above |
+| Client `Logger` | the client's log goroutine, through a queue of 256 records (since v1.32.0; before, the goroutine that logged, go-mms's reader included) | anything; no lock of go-iec61850 is held | records beyond the queue are dropped; `Client.FlushLogs` waits for the queue within its context |
+| Client `Metrics` | go-mms's observation goroutine | anything | see go-mms |
 | `ControlHandler` `OnSelect`, `OnOperate`, `OnCancel`, checks of a direct operate | the request's goroutine | the server's methods; `Close` (does not wait for it); `Shutdown` (with the callback's context it does not wait for its own request, which gets no response) | holds its association only; `Shutdown` with another context waits for it within that context |
 | `ControlHandler` `OnExecute`, time-activated operate and its checks | a background task of the server | the server's methods, `Close` and `Shutdown` (they do not wait for the task they are called on) | `Close` waits 5 s, `Shutdown` its context; the task is then abandoned, counted, its result discarded |
 | `SettingGroupHandler` | the request's goroutine or the caller of `ChangeActiveSettingGroup` | the engine and the server; writes of the same LD are refused while it runs | `Close` does not wait; the late write changes nothing |
 | `Authorizer`, `SecurityEvents`, `OnConnect`, `OnDisconnect`, variable handlers, `FileProvider`, `JournalProvider` | the request's or connection's goroutine (go-mms) | see their documentation (SECURITY.md, API.md) | holds its association; `Shutdown` waits within its context |
-| `ReportBuffer`, server `Logger`, `Metrics`, `Clock` | see their documentation | see their documentation | see their documentation |
+| `ReportBuffer`, `Metrics` | see their documentation | see their documentation | see their documentation |
+| Server `Logger` (and go-mms's, when it uses it) | the server's log goroutine, through a queue of 256 records (since v1.32.0) | anything | records beyond the queue are dropped and counted (`ServerStats.LogRecordsDropped`); `Server.FlushLogs` waits within its context |
+| `ServerOptions.Clock`; GOOSE and SV `Clock` and `Now` | a sampler goroutine, at most one call at a time, when the last reading is older than 100 ms (since v1.32.0) | anything | stamps use the last reading advanced by the host's monotonic clock; after 10 s, host time marked not synchronised. No request, report or frame waits for it beyond the first wait (10 ms; the server's 100 ms) |
 | GOOSE `SubscriptionConfig.Handler` | one goroutine per subscription, through its bounded event queue | the subscription and subscriber, `Close` included | events beyond the queue are dropped, counted and announced (`Event.LostBefore`); `Close` waits for it at most 5 s, `CloseContext` within its context, then counts `CloseAbandoned` |
 | GOOSE and SV `OnDecodeError` | one goroutine of the subscriber, through a queue of `DecodeErrorQueue` calls (default 64) | the subscriber | calls beyond the queue are dropped, counted (`DecodeErrorsDropped`). `Subscriber.Close` queues no further call and waits for those queued at most 5 s, then counts `DecodeErrorsAbandoned` |
-| GOOSE and SV subscriber `Metrics`, `Logger`, `Now` | the receiving goroutine, the timers; never under the subscription's lock | the subscription's getters | reception or supervision of the subscription waits |
-| SV publisher `Transport`, `Metrics`, `Logger`, `Now`, `Clock`, `Source` | the publisher's goroutine (`Run`); never under the publisher's lock | the publisher (`UpdateSample`, `State`) | sending stops; `Update` from the server's MSVCB still completes |
+| GOOSE and SV publisher and subscriber `Metrics`, `Logger` | a goroutine of the publisher or subscriber per kind, through queues of `ObservationQueue` calls (default 1024) and 256 records (since v1.32.0; before, the sending and receiving goroutines and the timers) | anything of the publisher or subscriber | observations beyond the queue are dropped and counted (`ObservationStats`); `Close` waits within its bound, `FlushObservations` within its context |
+| GOOSE publisher `Transport` | the publisher's send goroutine, through a queue of `SendQueue` frames (default 32; since v1.32.0) | the publisher | frames beyond the queue are dropped and counted (`SendDropped`); `Publish`, `Run` and the server's writes go on; `Close` does not wait |
+| SV publisher `Transport`, `Source` | the publisher's goroutine (`Run`); never under the publisher's lock | the publisher (`UpdateSample`, `State`) | sending stops; `Update` from the server's MSVCB still completes; `SVEngine.Stop` and `Server.Close` wait within their bound |
 | SV `OnASDU` | one goroutine per subscription, through a queue of `ASDUQueue` frames (default 256); started for a frame, ends after one idle second | the subscription and subscriber, `Close` included | frames beyond the queue are dropped, counted (`Stats.QueueDrops`) and announced (`Sample.Dropped`); `Close` waits for it at most 5 s, then counts `CloseAbandoned` |
 | `rsession` `OnReject`, `KeyProvider`, `Logger` | the transport's observer and resolver goroutines | the transport, `Close` included | `Close` does not wait; counted in `Stats.CallbacksAbandoned` |
 | `l2.Transport` given to `NewDemux` | the demultiplexer's receive goroutine | — | `Close` waits at most 5 s, `CloseContext` within its context, then counts `CloseAbandoned` |

@@ -137,9 +137,11 @@ support.
   that association, and a control it held is released. The GOOSE and SV
   publishers and server engines and the setting group engine call the
   `Transport` (and through an `rsession.Transport` its `KeyProvider`), the
-  `Metrics` and the `Logger` (its `slog.Handler`, `WithAttrs` included) with none of their locks held, and an enabling GoEna or SvEna write reads the transport's `HardwareAddr` before it takes the control block's lock: a slow call
-  does not hold up `Server.SetValue` of another data attribute, another
-  association's writes and controls, or another control block. The
+  `Metrics` and the `Logger` (its `slog.Handler`, `WithAttrs` included) with none of their locks held, and the transport's `HardwareAddr` is read once by `EnableGOOSE`/`EnableSV`. Since v1.32.0 the GOOSE
+  `Transport`, the `Metrics`, the `Logger` and the clocks run on goroutines
+  of the publisher, subscriber or server, behind bounded queues: a slow
+  call does not hold up `Server.SetValue`, the writes and controls of any
+  association, the reception of other subscriptions or `Server.Close`. The
   reports, logs, GOOSE and SV that a setting group activation or a
   confirmed edit reaches run without the SGCB's lock: the SGCB writes and
   FC=SE writes of that logical device wait for them, its FC=SE reads and
@@ -150,9 +152,10 @@ support.
   goroutines, log records are written after the locks are released and
   the `Clock` is read before them. A buffer, log handler or clock that
   blocks holds up only its own call: the RCB whose buffer it is, or the
-  request that logged. `ServerOptions.SynchronousReportBuffer` brings back
-  the calls of the buffer under the lock, and with them a buffer that
-  blocks the whole server; leave it off. Alert on
+  request that logged. `ServerOptions.SynchronousReportBuffer` is ignored
+  since v1.32.0 (before, it brought back the calls of the buffer under the
+  lock). Since v1.32.0 the server's `Logger` and `Clock` run on goroutines
+  of their own as well (OBSERVABILITY.md). Alert on
   `ServerStats.ReportBufferStageOverflows`: report entries lost because
   the buffer did not keep up.
 

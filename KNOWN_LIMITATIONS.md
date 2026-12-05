@@ -158,7 +158,8 @@ from a peer stack is listed in [INTEROP.md](INTEROP.md) and
   normally is answered with the service's error. State the application
   code itself held at that moment (a lock of its own, a value half
   written) stays as it left it. Code registered directly on `Server.MMS()`
-  and the `slog.Handler` of `Logger` are called as they are.
+  is called as it is. The `slog.Handler` of `Logger` is called on the
+  library's log goroutine (since v1.32.0), under a recover.
 - **Setting groups: value banks in memory** — the server keeps one value
   bank per setting group (IEC 61850-7-2 §16, built from SCL `Val sGroup`)
   with the SGCB services and the edit reservation per association. Limits:
@@ -376,11 +377,20 @@ from a peer stack is listed in [INTEROP.md](INTEROP.md) and
   How many items a queue absorbs is set by its length and by how long the
   consumer stalls, not guaranteed. API.md, "Report subscription" and
   "Subscriber", and docs/upgrading.md.
-- **Observational hooks on the receive path** — the `Metrics` and
-  `Logger` of GOOSE and SV publishers and subscribers are still called
-  on the goroutine that sends or receives the frames (per frame or per
-  ASDU), with no lock held: a hook that blocks holds that goroutine. They
-  must return quickly (`goose.Metrics`, `sv.Metrics`).
+- **Observations are bounded, not guaranteed** — since v1.32.0 the
+  `Metrics` and `Logger` of GOOSE and SV publishers and subscribers, and
+  the server's and client's `Logger`, are delivered through bounded
+  queues off the goroutines that send, receive or serve. A hook that
+  does not keep up loses observations: counted in `ObservationStats`
+  and `ServerStats.LogRecordsDropped`, not announced. The library's own
+  counters (`Subscriber.Counters()`, `PublisherState`) count every frame.
+  A stamp from a configured clock is at most 100 ms old, advanced by the
+  host's monotonic clock; a clock that does not answer for 10 s gives
+  host time marked not synchronised.
+- **GOOSE frames beyond the send queue** — a GOOSE publisher whose
+  transport does not keep up drops frames beyond `SendQueue` (default
+  32), counted in `PublisherState.SendDropped`; the retransmissions
+  restore the state once the transport accepts frames again.
 - **Close of the server and its control tasks** — `Server.Close` waits up
   to 5 seconds for the background tasks of controls (`OnExecute`, a
   time-activated operate and its checks), and `Shutdown` within its

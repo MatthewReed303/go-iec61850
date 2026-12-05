@@ -4,6 +4,7 @@ package goose
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -241,5 +242,22 @@ func TestWorkers_PublisherObservationsOffWorkers(t *testing.T) {
 				_ = p.Close()
 			})
 		})
+	}
+}
+
+// A negative ObservationQueue or SendQueue is refused.
+func TestQueues_NegativeRefused(t *testing.T) {
+	if _, err := NewSubscriber(NewHub().NewPort(MAC{}), SubscriberConfig{ObservationQueue: -1}); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("subscriber ObservationQueue -1: %v, want ErrInvalidConfig", err)
+	}
+	for name, mod := range map[string]func(*PublisherConfig){
+		"ObservationQueue": func(c *PublisherConfig) { c.ObservationQueue = -1 },
+		"SendQueue":        func(c *PublisherConfig) { c.SendQueue = -1 },
+	} {
+		cfg := pubConfig()
+		mod(&cfg)
+		if _, err := NewPublisher(NewHub().NewPort(MAC{}), cfg); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("publisher %s -1: %v, want ErrInvalidConfig", name, err)
+		}
 	}
 }

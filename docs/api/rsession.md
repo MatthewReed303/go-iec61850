@@ -394,8 +394,18 @@ type Config struct {
 	// the queue of OnReject.
 	Logger *slog.Logger
 
-	// Now returns the current time; nil uses [time.Now]. For tests.
+	// Now is not called.
+	//
+	// Deprecated: since v1.32.0 the transport measures the replay reset
+	// interval (ReplayResetAfter) and the key lifetimes (KeyRefresh) on
+	// the host's monotonic clock, so that its receive goroutine calls no
+	// application code; before, it called Now there. Tests control time
+	// with testing/synctest.
 	Now func() time.Time
+
+	// now is the clock of the replay windows and of the key cache; nil
+	// uses time.Now. Tests of this package set it.
+
 }
 ```
 

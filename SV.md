@@ -252,8 +252,9 @@ for ev := range sub.Events() { … }             // gaps, timeouts, …
   logged at error level with its stack, counted in
   `Subscription.Counters().CallbacksRecovered`, and `OnASDU` receives the
   following ASDUs. The same holds for `OnDecodeError` and the `Metrics`
-  methods, counted in `Subscriber.CallbacksRecovered()` (a publisher's
-  `Metrics` calls are logged only).
+  methods, counted in `Subscriber.CallbacksRecovered()` and
+  `ObservationStats().Recovered` (a publisher's in `ObservationStats`
+  only).
 - `HandleFrame` and `CheckTimeouts` drive the subscriber without a
   transport (e.g. from a pcap).
 - `Close` ends `Run`, also while `Run` waits for a frame on a transport
@@ -386,6 +387,16 @@ the server, `ErrSV` wraps `EnableSV` failures. See [ERRORS.md](ERRORS.md).
 with reason `decode`, `simulation`, `filtered` or `streams`, `Event`);
 `sv.NopMetrics` can be embedded. Loggers receive transport and pacing
 warnings.
+
+Since v1.32.0 neither is called on the goroutines that send, receive or
+supervise frames: the `Metrics` calls are queued for a goroutine of the
+publisher or subscriber (`ObservationQueue`, default 1024 calls) and the
+log records for another (256 records); a full queue drops and counts in
+`ObservationStats().Dropped`, and `FlushObservations` waits for the
+queue. `Subscriber.Counters()` counts every frame and event without
+application code. `Now` and `Clock` are read on a sampler goroutine, so
+a clock that blocks no longer holds the stream (see
+[OBSERVABILITY.md](OBSERVABILITY.md)).
 
 ## Performance
 

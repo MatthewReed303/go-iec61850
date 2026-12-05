@@ -131,11 +131,38 @@ Sampled Values publishers and subscribers report to an `sv.Metrics`
 | `Event(svID, kind, dropped)` | a subscription event was produced (dropped when the queue was full) |
 
 Embed `goose.NopMetrics` (or `sv.NopMetrics`) to implement a subset; a nil `Metrics` costs
-nothing. The publishers and the server engines call `Metrics` and the
-`Logger` with none of their locks held; a GOOSE publisher calls them for a
-frame before it sends the next, so they see the frames in order. A
-publisher derives its logger (`Logger.With`, the handler's `WithAttrs`)
-when it first logs, not in `NewPublisher`. Adapters to Prometheus or OpenTelemetry are left to the
+nothing.
+
+Since v1.32.0 the GOOSE and SV publishers, subscribers and server engines
+never call `Metrics`, the `Logger`'s handler or a configured clock
+(`Now`, `Clock`, `ServerOptions.Clock`) on the goroutines that send,
+receive or supervise frames:
+
+- Each `Metrics` call is queued, in order, for a goroutine of the
+  publisher or subscriber that makes the calls one at a time
+  (`ObservationQueue`, default `DefaultObservationQueue` = 1024 calls).
+  A call that finds the queue full is dropped and counted in
+  `ObservationStats().Dropped`. The library's own counters
+  (`Subscriber.Counters()`, `PublisherState`) count every frame whether
+  or not a `Metrics` is set or its calls were dropped.
+- Each log record is queued the same way (256 records); the handler
+  (`Enabled`, `Handle`, `WithAttrs`, `WithGroup`) runs only on the
+  delivering goroutine. A level the handler declined is not built for a
+  second, then the handler is asked again.
+- A clock is read on a goroutine of its own, at most one call at a time,
+  when its last reading is older than 100 ms; a stamp is that reading
+  advanced by the host's monotonic clock. Without a reading (the first
+  state waits at most 10 ms, the server's 100 ms) or with one older than
+  10 s, the stamp is the host time with ClockNotSynchronized.
+- `FlushObservations(ctx)` waits for what was queued before it; `Close`
+  waits for it within its bound and drops the rest.
+
+The server's and client's `Logger` (and go-mms's, when it uses it) is
+queued the same way: `ServerStats.LogRecordsDropped` counts the drops,
+`Server.FlushLogs` and `Client.FlushLogs` wait for the queue. A test or
+CLI that reads its log output right after an operation flushes first.
+
+Adapters to Prometheus or OpenTelemetry are left to the
 application. Publisher and subscriber state is also available as
 snapshots: `goose.Publisher.State`, `goose.Subscription.Supervision`,
 `sv.Publisher.State` (frames, samples, rate, late, skipped, send errors)
@@ -159,6 +186,9 @@ when an association is established, rejected or ends. Embed
 | `goose.Subscription.Counters()`, `sv.Subscription.Counters()` | `StreamsRefused` (beyond `MaxStreams`), `CallbacksRecovered` (`Handler`, `OnASDU`), `CloseAbandoned` (closes that stopped waiting for a `Handler` or `OnASDU`; SV since v1.31.0) |
 | `goose.Subscription.Supervision()`, `sv.Subscription.Stats()` | `DroppedEvents` (GOOSE event queue full), `QueueDrops` (SV: `OnASDU` queue or sample channel full; a dropped SV event is reported to `Metrics.Event`); since v1.31.0 each loss is also announced on the next item delivered (`goose.Event.LostBefore`, `sv.Sample.Dropped`, `sv.Event.LostBefore`) |
 | `goose.Subscriber.CallbacksRecovered()`, `sv.Subscriber.CallbacksRecovered()` | `OnDecodeError` and `Metrics` calls that did not return normally |
+| `goose.Subscriber.Counters()`, `sv.Subscriber.Counters()` | the frames and events `Metrics` is told about (received, dropped per reason, events, events dropped), kept without application code (since v1.32.0) |
+| `ObservationStats()` of GOOSE and SV publishers and subscribers | `Delivered`, `Dropped` (queue full, after `Close`, or still queued when `Close` stopped waiting), `Recovered`, `Exited`, `Abandoned` of the `Metrics` calls and log records (since v1.32.0) |
+| `goose.Publisher.State()` | `SendErrors` (frames the transport rejected or panicked on), `SendDropped` (frames not sent: `SendQueue` full, or `Close`; since v1.32.0) |
 | `goose.Subscriber.DecodeErrorsDropped()`, `sv.Subscriber.DecodeErrorsDropped()` | `OnDecodeError` calls dropped because their queue (`DecodeErrorQueue`) was full |
 | `goose.Subscriber.DecodeErrorsAbandoned()`, `sv.Subscriber.DecodeErrorsAbandoned()` | closes that stopped waiting for the `OnDecodeError` calls at their bound (since v1.31.0) |
 | `rsession.Transport.Stats()` | `NotAllowed` (sender outside `AllowedSenders`), `StreamsRefused` (SPDUs that started a new stream while `Config.MaxSenders` replay windows were kept under keys still held; the refusal wraps `ErrLimitExceeded`) and `CallbacksRecovered` (`OnReject`, `Logger`, `KeyProvider`), with the other refusals; `EventsDropped` (refusals and diagnostics not passed to `OnReject` and the `Logger`: the observer's queue was full), `KeyLookupsDropped` (unknown key IDs not looked up: the resolver's queue was full), `KeyLookupsOverShare` (unknown key IDs not looked up: their source held its share of the resolver's queue, `Config.KeyLookupsPerSource`; the refusal of their SPDU, reported to `OnReject` and the `Logger` on the observer goroutine, wraps `ErrUnknownKey` and says so), `CallbacksAbandoned` (calls `Close` did not wait for). A frame is in `Received` before `Recv` can return it, an SPDU in `Sent` before a peer can receive it, a refusal before it is queued for `OnReject` |
@@ -175,9 +205,9 @@ the `callback`, the GOOSE and SV metrics guards the `hook`), and counted
 in the snapshots above. The request is answered with the
 service's error, or the frame is dropped; the connection, the
 subscription and the process go on. A `slog.Handler` given as `Logger`
-is called as it is. The report engine writes its records after it has
-released its locks (since v1.29.0), so a handler that blocks holds up
-only the goroutine that logs. The `value` is rendered without calling methods of
+is called on the library's log goroutine since v1.32.0 (before, it was
+called as it is, on the goroutine that logged), so a handler that blocks
+holds up only its own queue. The `value` is rendered without calling methods of
 the application's types: a string, a number, a boolean or an error of
 the Go runtime or of the standard `errors` and `fmt` packages as itself,
 any other value by its type (`panic value of type *app.T`).

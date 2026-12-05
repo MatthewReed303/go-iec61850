@@ -1,5 +1,86 @@
 # go-iec61850 Releases
 
+## v1.32.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.31.0
+
+Application code off the protocol goroutines (otfabric/engineering ADR-0021, a v1 minor that changes behaviour to remediate a concurrency defect). The GOOSE and SV publishers, subscribers and server engines no longer call the application's `Metrics`, `Logger`, `Now` or `Clock` on the goroutines that send, receive or supervise frames; the GOOSE publisher no longer calls its `Transport` on the goroutine that changes the state; the server's `Clock` and `Logger`, the client's `Logger` and the `rsession` clock no longer run on the goroutines that serve requests, reports, controls or datagrams. Observations go through bounded queues that drop and count; the library keeps its own counters of every frame. No option restores the previous behaviour. Same module path; the API additions are compatible (gorelease).
+
+### Security
+
+- GHSA-p7rv-j6xp-hg4r: the GOOSE and SV subscribers called the application's `Metrics`, `Logger` and `Now` on the goroutine that receives frames and on the supervision goroutine and timers, so a slow hook delayed the reception and supervision of every subscription of the subscriber. Fixed: those calls are queued or sampled off these goroutines.
+- GHSA-f328-r55q-834q: the server's GOOSE engine held a lock of the control block, and the publisher its frame order, while the `Transport`, `Metrics` and `Logger` ran, and read the `Clock` under the publisher's lock, so a slow hook delayed the writes and controls that change a data-set member, also those of other associations, and `Server.Close`. Fixed: the frames are queued for a send goroutine of the publisher, the hooks are queued and the clock is sampled.
+
+### Correction to v1.31.0
+
+The v1.31.0 notes say "Application code no longer runs on a goroutine that other work waits for". That was not true in v1.31.0: the GOOSE and SV `Metrics`, `Logger` and `Now`/`Clock`, the GOOSE publisher's `Transport` on the server's engine, the `ServerOptions.Clock`, the server's and client's `Logger` and `rsession`'s `Config.Now` still ran on such goroutines, as did an application `ReportBuffer` with `ServerOptions.SynchronousReportBuffer`. v1.32.0 moves them off; the remaining callbacks that run on the goroutine of their own request are listed in ARCHITECTURE.md ("Application callbacks").
+
+### Breaking
+
+Behaviour changes; no exported identifier is removed or changed.
+
+| Area | v1.31.0 | v1.32.0 | Who notices |
+|---|---|---|---|
+| GOOSE and SV `Metrics` (publishers, subscribers, server engines) | Called on the sending and receiving goroutines, the SV supervision goroutine and the GOOSE timers, per frame or ASDU. | Queued in order for a goroutine of the publisher or subscriber (`ObservationQueue`, default `DefaultObservationQueue` = 1024 calls). A full queue drops the call and counts it (`ObservationStats().Dropped`); `Subscriber.Counters()` and `PublisherState` count every frame. `FlushObservations(ctx)` waits for the queue; `Close` waits for it within its bound. | Code that expects a `Metrics` call to have happened when `HandleFrame`, `Publish` or `Run` returns (flush first), or that counts frames through `Metrics` under load (use `Counters()`). |
+| GOOSE and SV `Logger` | The handler ran on the goroutine that logged. | Records queued (256) for a goroutine of the publisher or subscriber; the handler (`Enabled`, `Handle`, `WithAttrs`, `WithGroup`) runs only there. A level the handler declined is not built for a second. | Tests or tools that read log output right after an operation (flush first); handlers that rely on the caller's goroutine. |
+| `Now`, `Clock` (GOOSE and SV) | Called on the sending or receiving goroutine for each stamp; GOOSE `Now` also paced the retransmissions and SV `Now` the samples, timeouts and rate. | Read on a sampler goroutine, at most one call at a time, when the last reading is older than 100 ms; a stamp is that reading advanced by the host's monotonic clock. Before the first reading (a publisher's first state waits at most 10 ms) or with a reading older than 10 s, the stamp is the host time with ClockNotSynchronized set. Pacing, timeouts and the rate use the host's monotonic clock only. | Tests that drive pacing or supervision with a fake `Now` (use `testing/synctest`); a `Clock` whose every reading must be exact (the sampled stamp may be up to 100 ms after the reading, advanced on the monotonic clock). |
+| `ServerOptions.Clock` | Called on the request, report and control goroutines, and under the GOOSE publisher's lock; a `Clock` that panicked refused the request. | Sampled as above (the first stamp waits at most 100 ms). A `Clock` that blocks or panics no longer holds or refuses a request; the stamp falls back to host time marked not synchronised. | Same as above; code that expected a panicking `Clock` to refuse the request. |
+| GOOSE `Publisher.Publish`, `SetFlags`, `SetEnabled`, `Run` | Sent the frame on the caller's goroutine, waited for the frames of other goroutines; `Publish` returned `Transport.Send`'s error. A `Transport` that called `runtime.Goexit` stopped the publisher. | The frame is queued (`SendQueue`, default `DefaultSendQueue` = 32) for a send goroutine of the publisher. `Publish` does not return `Send`'s error: it is counted in `PublisherState.SendErrors` and reported to `Metrics` and `Logger`. A full queue drops the frame (`SendDropped`); no retransmission is built while a frame waits. `SetEnabled(false)` waits for the frames queued before it. A `Transport` panic or `Goexit` is counted and the next frame is sent. | Code that treats a `Publish` error as a transport failure (read `State().SendErrors`); code that expects a frame to be on the wire when `Publish` returns. |
+| Server GOOSE and SV engines | `Server.SetValue`, writes, controls and setting group activations waited for the `Transport`, `Metrics`, `Logger` and `Clock` of the GoCB they changed; the engines read the transport's `HardwareAddr` at each enable; `GOOSEEngine.Stop`, `SVEngine.Stop` and `Server.Close` waited for the publishers without a bound. | They wait for none of these; `HardwareAddr` is read once by `EnableGOOSE`/`EnableSV`; `Stop` and `Server.Close` wait for the engines' goroutines at most 5 s and log what they abandon. | Code that expects a GOOSE or SV frame on the wire when `SetValue` returns; a transport whose address changes after `EnableGOOSE`/`EnableSV`. |
+| Server and client `Logger` | The handler ran on the goroutine that logged, go-mms's reader and the accept loop among them. | Records queued (256) for a log goroutine of the server or client; a full queue drops and counts (`ServerStats.LogRecordsDropped`). `Server.FlushLogs` and `Client.FlushLogs` wait for the queue. The MMS server and client use the same queue when `MMS.Logger` is nil. | Tests and CLIs that read log output right after an operation (flush first). |
+| `ServerOptions.SynchronousReportBuffer` | Called an application `ReportBuffer` under the RCB's lock on the goroutine that changed the value. | Ignored and deprecated: an application `ReportBuffer` is always staged and called on the report engine's goroutines (as with the option off since v1.29.0). | Code that set it to true and relied on `Append` having run when `SetValue` returns. |
+| `rsession.Config.Now` | Called on the receive goroutine by the replay guard and the key cache. | Deprecated and not called: the transport uses the host's monotonic clock. | Tests that drove the replay windows with a fake `Now` (use `testing/synctest`). |
+
+Why: each call let application code that the peer's traffic paces, or that the application cannot bound, stop work that does not belong to it (KNOWN_LIMITATIONS.md#concurrency, otfabric/engineering standards/concurrency.md CONC-R01 and CONC-R02). No option restores the previous behaviour: a selectable synchronous call would keep the defect selectable.
+
+Consumer assessment (otfabric repositories that pin v1.31.0, at their default branches):
+
+- iec61850ctl: `pkg/gooseops/run.go` returns a `Publish` error as a transport failure (lines 362 and 399); with v1.32.0 that error no longer comes from the transport, so the run goes on and the result should report `State().SendErrors`. `pkg/stack/server/run.go` passes its `Logger` to the server and the engines: log lines become asynchronous; flush (`Server.FlushLogs`) before the CLI exits. No use of `SynchronousReportBuffer`, `Now`, `Clock` or `rsession.Config.Now`.
+- iec61850-explorer: sets the server `Logger` and an explicit `MMS.Logger` in its demo IEDs; no GOOSE or SV publishing, `Clock`, `Now` or `SynchronousReportBuffer`. No change needed.
+- go-mms-trace: no use of the changed behaviour.
+- iec61850-interop (`own/go-iec61850`, pins v1.25.2): its GOOSE publisher adapter reports a `Publish` error for a `set` command; after a bump, transport errors appear in `State().SendErrors` only.
+
+Migration (docs/upgrading.md has the full section):
+
+```go
+// GOOSE: a transport failure is counted, not returned.
+if err := pub.Publish(vals); err != nil { /* closed or invalid values */ }
+if st := pub.State(); st.SendErrors > 0 || st.SendDropped > 0 { /* report */ }
+
+// Observations and logs are asynchronous: flush before reading them.
+_ = sub.FlushObservations(ctx)
+_ = srv.FlushLogs(ctx)
+
+// Frame counts without Metrics.
+c := sub.Counters() // Received, Dropped*, Events, EventsDropped
+```
+
+### Added
+
+- `Server.FlushLogs`, `Client.FlushLogs`, `ServerStats.LogRecordsDropped`.
+- `goose`: `PublisherConfig.SendQueue`, `DefaultSendQueue`, `PublisherState.SendErrors`, `PublisherState.SendDropped`, `PublisherConfig.ObservationQueue`, `SubscriberConfig.ObservationQueue`, `DefaultObservationQueue`, `ObservationStats`, `SubscriberCounters`, `Subscriber.Counters`, `ObservationStats` and `FlushObservations` of `Publisher` and `Subscriber`.
+- `sv`: `PublisherConfig.ObservationQueue`, `SubscriberConfig.ObservationQueue`, `DefaultObservationQueue`, `ObservationStats`, `SubscriberCounters`, `Subscriber.Counters`, `ObservationStats` and `FlushObservations` of `Publisher` and `Subscriber`.
+
+### Deprecated
+
+- `ServerOptions.SynchronousReportBuffer` (ignored).
+- `rsession.Config.Now` (not called).
+
+### Changed
+
+- The defaults in Breaking. A negative `ObservationQueue` or `SendQueue` is refused (`ErrInvalidConfig`).
+- Queuing an observation allocates nothing; the GOOSE publisher reuses its frame buffers. Allocations per frame with a `Metrics` and a `Logger` set are unchanged (`BenchmarkObserved*` in `goose` and `sv`: GOOSE subscriber 24, GOOSE publisher 15, SV subscriber and publisher 0).
+
+### Documentation
+
+- API.md (Clock, the GOOSE and SV publishers and subscribers, `ServerStats`, report buffer), ARCHITECTURE.md (callback table), GOOSE.md, SV.md, OBSERVABILITY.md, KNOWN_LIMITATIONS.md#concurrency, TESTING.md (C1–C12), docs/upgrading.md, docs/api.
+
+### Testing
+
+- Fail with v1.31.0, pass now: `TestWorkers_SubscriberObservationsOffWorkers` and `TestWorkers_PublisherObservationsOffWorkers` (`goose`, `sv`), `TestSubscriberRun_SupervisionRunsNoApplicationCode` (`sv`), `TestGOOSE_OperateOnDataSetMemberHoldsNoOtherAssociation` (an Operate of a data-set member while the GoCB's transport and metrics are held, with another association's Operate), `TestReceive_BlockingNowHoldsNothing` (`rsession`), `TestReportBuffer_SynchronousOptionIgnored`.
+- New units: `internal/obs` (bounded lane and log queue), `internal/stamp` (clock sampler), `internal/goid`; allocation tests `TestLane_PutAllocatesNothing`, `TestIntoAllocatesNothing`.
+
 ## v1.31.0
 
 **Date:** 2026-12-04
