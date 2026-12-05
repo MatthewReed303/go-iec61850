@@ -395,7 +395,8 @@ type ServerStats struct {
 	ReportBufferStageOverflows uint64
 
 	// LogRecordsDropped counts the log records of the server (and of the
-	// MMS server, when it uses the server's logger) that were not
+	// MMS server, when it uses the server's logger, and of the GOOSE and
+	// SV engines) that were not
 	// delivered to the Logger's handler because its queue was full
 	// (see [ServerOptions].Logger). Since v1.32.0.
 	LogRecordsDropped uint64
@@ -412,15 +413,45 @@ func (s *Server) Stats() ServerStats {
 		ConnectionsRefused:         s.connsRefused.Load(),
 		CallbacksRecovered:         s.cb.count(),
 		ReportBufferStageOverflows: s.reportStageOverflows.Load(),
-		LogRecordsDropped:          s.logs.Stats().Dropped,
+		LogRecordsDropped:          s.logStats().Dropped,
 	}
 }
 
 // FlushLogs waits until the log records of the server queued before the
 // call have been delivered to the Logger's handler (or dropped), or
-// until ctx is done, and then returns ctx's error. Called from the
-// handler, it does not wait for its own queue. Since v1.32.0.
-func (s *Server) FlushLogs(ctx context.Context) error { return s.logs.Flush(ctx) }
+// until ctx is done, and then returns ctx's error. It also waits for the
+// records of the GOOSE and SV engines given a Logger of their own
+// (GOOSEOptions.Logger, SVOptions.Logger). Called from a handler, it does
+// not wait for that handler's queue. Since v1.32.0.
+func (s *Server) FlushLogs(ctx context.Context) error {
+	for _, l := range s.allLogs() {
+		if err := l.Flush(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// allLogs returns the log queues of the server and of its engines.
+func (s *Server) allLogs() []*obs.Logs {
+	out := []*obs.Logs{s.logs}
+	if e := s.gooseEngine; e != nil && e.logs != nil {
+		out = append(out, e.logs)
+	}
+	if e := s.svEngine; e != nil && e.logs != nil {
+		out = append(out, e.logs)
+	}
+	return out
+}
+
+// logStats sums the counts of the server's and engines' log queues.
+func (s *Server) logStats() obs.Stats {
+	var st obs.Stats
+	for _, l := range s.allLogs() {
+		st = st.Add(l.Stats())
+	}
+	return st
+}
 
 // NewServer creates an IEC 61850 server from the given data model.
 //
@@ -781,6 +812,9 @@ func parseSGCBStoreKey(itemID string) (subfield string, ok bool) {
 // not sent. Close may be called from OnExecute and the other background
 // callbacks: it does not wait for the task it is called on.
 //
+// Close then waits, within the same 5 seconds, for the log records queued
+// before it to be delivered to the Logger's handler (since v1.32.0).
+//
 // Note: Close does not close the underlying MMS server or any active
 // connections. Use context cancellation to stop [Server.Serve] or
 // [Server.ListenAndServe].
@@ -837,6 +871,9 @@ func (s *Server) close(ctx context.Context) error {
 	// clearing them raced with those reads.
 	s.enginesClosed.Store(true)
 	s.logger.Info("iec61850: server closed")
+	// The log records queued so far are delivered within ctx; a handler
+	// that does not return holds only this wait (since v1.32.0).
+	_ = s.FlushLogs(ctx)
 	return err
 }
 

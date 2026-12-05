@@ -4,6 +4,7 @@ package stamp
 
 import (
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -79,7 +80,8 @@ func TestSampler_FirstWaitBounded(t *testing.T) {
 }
 
 // A reading older than MaxAge (the clock blocks) is not used, nor is one
-// taken after the host time asked for.
+// taken more than MaxAge after the host time asked for; one taken a little
+// after it is moved back.
 func TestSampler_StaleReading(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var blocked atomic.Bool
@@ -101,7 +103,10 @@ func TestSampler_StaleReading(t *testing.T) {
 		synctest.Wait()
 		earlier := now.Add(-time.Hour)
 		if got, q := s.Now(earlier, false); !got.Equal(earlier.Round(0)) || q != NotSynchronized {
-			t.Fatalf("stamp %v %#x for a time before the reading", got, q)
+			t.Fatalf("stamp %v %#x for a time an hour before the reading", got, q)
+		}
+		if got, q := s.Now(now.Add(-time.Second), false); !got.Equal(base.Add(-time.Second)) || q != 0 {
+			t.Fatalf("stamp %v %#x for a time a second before the reading, want %v", got, q, base.Add(-time.Second))
 		}
 		synctest.Wait()
 	})
@@ -135,5 +140,49 @@ func TestSampler_ClockFails(t *testing.T) {
 			t.Fatalf("stamp %v, want the first reading advanced", got)
 		}
 		synctest.Wait()
+	})
+}
+
+// Stamps that waited for the first reading are that reading.
+func TestSampler_FirstWaitGetsTheReading(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := New(func() (time.Time, uint8) {
+			time.Sleep(FirstWait / 2)
+			return base, 0x0a
+		}, 0)
+		var wg sync.WaitGroup
+		for range 2 { // every early caller waits, not only the first
+			wg.Go(func() {
+				if got, q := s.Now(time.Now(), true); !got.Equal(base) || q != 0x0a {
+					t.Errorf("early stamp %v %#x, want the reading %v", got, q, base)
+				}
+			})
+		}
+		wg.Wait()
+	})
+}
+
+// A clock that failed is not called again for Refresh, however many
+// stamps ask for a reading.
+func TestSampler_FailedClockBacksOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		s := New(func() (time.Time, uint8) {
+			calls.Add(1)
+			panic("test value")
+		}, 0)
+		for range 5 {
+			_, _ = s.Now(time.Now(), false)
+			synctest.Wait()
+		}
+		if n := calls.Load(); n != 1 {
+			t.Fatalf("%d calls within Refresh, want 1", n)
+		}
+		time.Sleep(Refresh)
+		_, _ = s.Now(time.Now(), false)
+		synctest.Wait()
+		if n := calls.Load(); n != 2 {
+			t.Fatalf("%d calls after Refresh, want 2", n)
+		}
 	})
 }

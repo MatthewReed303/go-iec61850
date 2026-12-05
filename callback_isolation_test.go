@@ -147,6 +147,9 @@ func TestReportQueue_OnOverflowGoexitCounted(t *testing.T) {
 		}
 	}
 	waitFor(t, func() bool { return sub.Stats().CallbacksRecovered == 2 })
+	if err := c.FlushLogs(ctx); err != nil { // the records are queued
+		t.Fatal(err)
+	}
 	if !strings.Contains(logs.String(), "OnOverflow callback called runtime.Goexit") {
 		t.Errorf("Goexit not logged: %s", logs.String())
 	}
@@ -313,6 +316,9 @@ func TestRegisterControl_LogsNotUnderControlMu(t *testing.T) {
 	p.n = 0 // NewServer's own lines
 	p.mu.Unlock()
 	if err := srv.RegisterControl(ctlLD, "GGIO1.SPCSO2", CtlModelSBONormal, ControlHandler{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.FlushLogs(t.Context()); err != nil { // the records are queued
 		t.Fatal(err)
 	}
 	p.check(t)

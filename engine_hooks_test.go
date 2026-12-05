@@ -409,6 +409,9 @@ func TestSVEngineEdges(t *testing.T) {
 	if err := c.SetMSVCB(h.ctx, "MUIEDMU01", "LLN0$MS$MSVCB03", MSVCBUpdate{DatSet: &ds}); err != nil {
 		t.Fatal(err)
 	}
+	if err := h.srv.FlushLogs(h.ctx); err != nil { // the records are queued
+		t.Fatal(err)
+	}
 	logMu.Lock()
 	out := logged.String()
 	logMu.Unlock()

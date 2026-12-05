@@ -82,7 +82,7 @@ func (x *Logs) Logger() *slog.Logger { return x.l }
 
 // Stats returns the counts of the lane; zero without a handler.
 func (x *Logs) Stats() Stats {
-	if x.lane == nil {
+	if x == nil || x.lane == nil {
 		return Stats{}
 	}
 	return x.lane.Stats()
@@ -90,7 +90,7 @@ func (x *Logs) Stats() Stats {
 
 // Flush is [Lane.Flush] of the lane.
 func (x *Logs) Flush(ctx context.Context) error {
-	if x.lane == nil {
+	if x == nil || x.lane == nil {
 		return nil
 	}
 	return x.lane.Flush(ctx)
@@ -98,14 +98,14 @@ func (x *Logs) Flush(ctx context.Context) error {
 
 // Shut is [Lane.Shut] of the lane.
 func (x *Logs) Shut() {
-	if x.lane != nil {
+	if x != nil && x.lane != nil {
 		x.lane.Shut()
 	}
 }
 
 // Close is [Lane.Close] of the lane.
 func (x *Logs) Close(ctx context.Context) error {
-	if x.lane == nil {
+	if x == nil || x.lane == nil {
 		return nil
 	}
 	return x.lane.Close(ctx)

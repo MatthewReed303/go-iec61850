@@ -85,6 +85,7 @@ type GOOSEEngine struct {
 	t       goose.Transport
 	src     goose.MAC // t.HardwareAddr(), read by EnableGOOSE
 	logger  *slog.Logger
+	logs    *obs.Logs // the queue of GOOSEOptions.Logger; nil: the server's
 	metrics goose.Metrics
 	tq      uint8
 
@@ -125,14 +126,16 @@ func (s *Server) EnableGOOSE(opts GOOSEOptions) (*GOOSEEngine, error) {
 		return nil, fmt.Errorf("%w: already enabled", ErrGOOSE)
 	}
 	logger := s.logger
+	var logs *obs.Logs
 	if opts.Logger != nil {
 		// Queued as the server's: the engine logs on the goroutines of
-		// SetValue and of MMS writes.
-		logger = obs.NewLogs(opts.Logger, nil).Logger()
+		// SetValue and of MMS writes. Server.FlushLogs flushes it too.
+		logs = obs.NewLogs(opts.Logger, nil)
+		logger = logs.Logger()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &GOOSEEngine{
-		s: s, t: opts.Transport, src: opts.Transport.HardwareAddr(), logger: logger, metrics: opts.Metrics, tq: opts.TimeQuality,
+		s: s, t: opts.Transport, src: opts.Transport.HardwareAddr(), logger: logger, logs: logs, metrics: opts.Metrics, tq: opts.TimeQuality,
 		ctx: ctx, cancel: cancel, gocbs: map[string]*gocbRuntime{},
 	}
 	for i := range s.model.LogicalDevices {

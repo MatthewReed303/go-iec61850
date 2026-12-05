@@ -116,6 +116,9 @@ func readMod(ctx context.Context, mc *mms.Client) error {
 // return normally.
 func wantRecovered(t *testing.T, srv *Server, logs *recordingHandler, want ...string) {
 	t.Helper()
+	if err := srv.FlushLogs(context.Background()); err != nil { // the records are queued
+		t.Fatal(err)
+	}
 	if got := srv.Stats().CallbacksRecovered; got != uint64(len(want)) {
 		t.Errorf("Stats().CallbacksRecovered = %d, want %d", got, len(want))
 	}
@@ -321,6 +324,9 @@ func TestMetricsThatDoNotReturn(t *testing.T) {
 			}
 			if got := srv.Stats().CallbacksRecovered; got != uint64(n) {
 				t.Errorf("Stats().CallbacksRecovered = %d, want %d", got, n)
+			}
+			if err := srv.FlushLogs(context.Background()); err != nil {
+				t.Fatal(err)
 			}
 			got := logs.recovered(t)
 			if !slices.Contains(got, "Metrics.ObserveRequest") || !slices.Contains(got, "Metrics.ObserveConnection") {

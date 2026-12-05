@@ -46,11 +46,12 @@ type Sampler struct {
 
 	cur      atomic.Pointer[reading]
 	inflight atomic.Bool
-	waited   atomic.Bool
+	firstBy  atomic.Pointer[time.Time] // until when stamps wait for the first reading
 	first    chan struct{}
 	once     sync.Once
 
 	reads, failed atomic.Uint64
+	failedAt      atomic.Pointer[time.Time] // the host time of the last failed call
 }
 
 type reading struct {
@@ -82,8 +83,20 @@ func NewWait(clock func() (time.Time, uint8), fallback uint8, firstWait time.Dur
 // Prime starts the first reading, on the Sampler's goroutine, and
 // returns s.
 func (s *Sampler) Prime() *Sampler {
+	s.firstDeadline()
 	s.refresh()
 	return s
+}
+
+// firstDeadline returns until when stamps wait for the first reading:
+// firstWait after the Sampler was primed or first asked for a stamp.
+func (s *Sampler) firstDeadline() time.Time {
+	if p := s.firstBy.Load(); p != nil {
+		return *p
+	}
+	t := time.Now().Add(s.firstWait)
+	s.firstBy.CompareAndSwap(nil, &t)
+	return *s.firstBy.Load()
 }
 
 // Stats returns the number of clock calls that returned and of those
@@ -91,39 +104,52 @@ func (s *Sampler) Prime() *Sampler {
 func (s *Sampler) Stats() (reads, failed uint64) { return s.reads.Load(), s.failed.Load() }
 
 // Now returns the timestamp for the host time now (from time.Now) and
-// its TimeQuality octet. It never calls the clock. With wait, the first
-// such call of the Sampler waits at most its first wait for the clock's first
-// reading; without, a call before the first reading returns the host
-// time.
+// its TimeQuality octet. It never calls the clock. With wait, a call
+// before the clock's first reading waits for it, until the first wait
+// has passed since the Sampler was primed or first asked (so every early
+// caller waits, all of them together at most the first wait); without,
+// or later, such a call returns the host time. A stamp that waited for
+// the first reading is that reading.
+//
+// now may be before the reading (a reading stored meanwhile, or a host
+// time of the past): the stamp is then the reading moved back by the
+// difference. A reading more than MaxAge from now, either way, is not
+// used.
 func (s *Sampler) Now(now time.Time, wait bool) (time.Time, uint8) {
 	r := s.cur.Load()
 	if r == nil {
 		s.refresh()
-		if wait && !s.waited.Swap(true) {
-			t := time.NewTimer(s.firstWait)
+		if d := time.Until(s.firstDeadline()); wait && d > 0 {
+			t := time.NewTimer(d)
 			select {
 			case <-s.first:
 			case <-t.C:
 			}
 			t.Stop()
-			r = s.cur.Load()
+			if r = s.cur.Load(); r != nil && now.Before(r.mono) {
+				now = r.mono // the caller waited for this reading
+			}
 		}
 		if r == nil {
 			return now.Round(0), s.fallback
 		}
 	}
 	age := now.Sub(r.mono)
-	if age >= Refresh || age < 0 {
+	if age >= Refresh {
 		s.refresh()
 	}
-	if age > MaxAge || age < 0 {
+	if age > MaxAge || age < -MaxAge {
 		return now.Round(0), s.fallback
 	}
 	return r.wall.Add(age), r.q
 }
 
-// refresh starts a reading unless one is in progress.
+// refresh starts a reading unless one is in progress or the clock
+// failed less than Refresh ago.
 func (s *Sampler) refresh() {
+	if f := s.failedAt.Load(); f != nil && time.Since(*f) < Refresh {
+		return // a clock that failed is called again Refresh later
+	}
 	if s.inflight.CompareAndSwap(false, true) {
 		go s.readFn()
 	}
@@ -137,6 +163,8 @@ func (s *Sampler) read() {
 		_ = recover()
 		if !normal {
 			s.failed.Add(1)
+			now := time.Now()
+			s.failedAt.Store(&now)
 		}
 		s.inflight.Store(false)
 		s.once.Do(func() { close(s.first) })

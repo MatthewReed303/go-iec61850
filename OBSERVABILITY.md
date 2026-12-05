@@ -152,15 +152,20 @@ receive or supervise frames:
 - A clock is read on a goroutine of its own, at most one call at a time,
   when its last reading is older than 100 ms; a stamp is that reading
   advanced by the host's monotonic clock. Without a reading (the first
-  state waits at most 10 ms, the server's 100 ms) or with one older than
-  10 s, the stamp is the host time with ClockNotSynchronized.
+  state waits at most 10 ms, the server's 100 ms; every stamp asked
+  before the first reading waits, all together at most that long) or with
+  one older than 10 s, the stamp is the host time with
+  ClockNotSynchronized. A clock that panics is called again 100 ms later.
 - `FlushObservations(ctx)` waits for what was queued before it; `Close`
   waits for it within its bound and drops the rest.
 
 The server's and client's `Logger` (and go-mms's, when it uses it) is
 queued the same way: `ServerStats.LogRecordsDropped` counts the drops,
-`Server.FlushLogs` and `Client.FlushLogs` wait for the queue. A test or
-CLI that reads its log output right after an operation flushes first.
+`Server.FlushLogs` (with the queues of `GOOSEOptions.Logger` and
+`SVOptions.Logger`) and `Client.FlushLogs` wait for the queue, and
+`Server.Close`, `Client.Close` and `Client.Abort` wait for it within their
+bound. A test or CLI that reads its log output right after an operation
+flushes first.
 
 Adapters to Prometheus or OpenTelemetry are left to the
 application. Publisher and subscriber state is also available as

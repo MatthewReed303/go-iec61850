@@ -95,6 +95,7 @@ type SVEngine struct {
 	opts SVOptions
 	src  sv.MAC // opts.Transport.HardwareAddr(), read by EnableSV
 	log  *slog.Logger
+	logs *obs.Logs // the queue of SVOptions.Logger; nil: the server's
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -128,15 +129,17 @@ func (s *Server) EnableSV(opts SVOptions) (*SVEngine, error) {
 	if s.svEngine != nil {
 		return nil, fmt.Errorf("%w: already enabled", ErrSV)
 	}
+	var logs *obs.Logs
 	if opts.Logger == nil {
 		opts.Logger = s.logger
 	} else {
 		// Queued as the server's: the engine logs on the goroutines of
-		// SetValue and of MMS writes.
-		opts.Logger = obs.NewLogs(opts.Logger, nil).Logger()
+		// SetValue and of MMS writes. Server.FlushLogs flushes it too.
+		logs = obs.NewLogs(opts.Logger, nil)
+		opts.Logger = logs.Logger()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	e := &SVEngine{s: s, opts: opts, src: opts.Transport.HardwareAddr(), log: opts.Logger, ctx: ctx, cancel: cancel, svcbs: map[string]*svcbRuntime{}}
+	e := &SVEngine{s: s, opts: opts, src: opts.Transport.HardwareAddr(), log: opts.Logger, logs: logs, ctx: ctx, cancel: cancel, svcbs: map[string]*svcbRuntime{}}
 	for i := range s.model.LogicalDevices {
 		ld := &s.model.LogicalDevices[i]
 		for j := range ld.LogicalNodes {
