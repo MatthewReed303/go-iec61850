@@ -15,6 +15,18 @@ release notes are in [RELEASE.md](../RELEASE.md).
   1024 by default). The next association of that source is refused with
   AARE rejected-transient; other sources are still served. Associations
   over transports without a remote address are not counted.
+- go-mms v1.23.0: a negative `MMS.AssociationTimeout` or
+  `MMS.WriteTimeout` means the default (30 s, 10 s), no longer no bound;
+  `Server.Shutdown` may take up to its bound (at most 5 s) when the
+  application's `Metrics`, or an `MMS.Logger` or `MMS.SecurityEvents`
+  it sets, is slow; an `iso.Listener`'s `Close` waits for its log
+  handler and security events up to its handshake timeout, which
+  `Shutdown` and `ListenAndServe` now wait for only within their bounds
+  (a `Close` they stop waiting for is counted in
+  `ServerStats.ListenerClosesAbandoned`).
+- go-mms v1.24.0 will refuse a negative `AssociationTimeout`,
+  `WriteTimeout` or handshake timeout with an error; go-iec61850 sets
+  none, so this has no effect on it today.
 - The client takes the LastApplError of a control write and the
   CommandTermination of `OperateWait` through go-mms report watches;
   unwatched control reports reach the report handler and update
