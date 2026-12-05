@@ -24,6 +24,14 @@ import (
 // random octets) while the key ring rotates: key 2 is added and made
 // current a third of the way in, key 1 is removed at two thirds.
 //
+// The sender waits until the receiver has accounted for every datagram
+// sent so far after each 64, and before key 1 is removed, so that the
+// outcome does not depend on how far the receive goroutine lags: a
+// socket buffer that overflows loses datagrams, and an authentic SPDU
+// under key 1 still in the socket buffer when the key is removed is
+// refused as UnknownKey (as it should be), since the key ring is shared
+// by sender and receiver.
+//
 // Invariants (IEC TR 61850-90-5 11.3, 11.4): every frame Recv returns is
 // an authentic SPDU, each at most once; no hostile datagram reaches
 // Recv; after key 1 is removed nothing signed with it is accepted; every
@@ -73,13 +81,27 @@ func chaosRotation(t *testing.T, seed int64, n int) {
 		}
 		return b
 	}
+	accounted := func(s rsession.Stats) int {
+		return int(s.Received + s.Dropped + s.Ignored + s.Malformed + s.Unsecured + s.UnknownKey + s.AuthFailed + s.Replayed)
+	}
+	// caughtUp waits, at most 10 s, until every datagram sent so far is
+	// accounted for.
+	caughtUp := func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for accounted(recv.Stats()) < datagrams {
+			if time.Now().After(deadline) {
+				t.Fatalf("seed %d: %d of %d datagrams accounted for: %+v", seed, accounted(recv.Stats()), datagrams, recv.Stats())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 	send := func(b []byte) {
 		if _, err := raw.Write(b); err != nil {
 			t.Fatal(err)
 		}
 		datagrams++
 		if datagrams%64 == 0 {
-			time.Sleep(time.Millisecond) // keep within the socket buffer
+			caughtUp() // keep within the socket buffer
 		}
 	}
 	for i := range n {
@@ -93,6 +115,7 @@ func chaosRotation(t *testing.T, seed int64, n int) {
 			}
 			current = &k2
 		case 2 * n / 3:
+			caughtUp()
 			keys.Remove(1)
 			removed = true
 		}
@@ -128,16 +151,8 @@ func chaosRotation(t *testing.T, seed int64, n int) {
 		}
 	}
 
-	accounted := func(s rsession.Stats) int {
-		return int(s.Received + s.Dropped + s.Ignored + s.Malformed + s.Unsecured + s.UnknownKey + s.AuthFailed + s.Replayed)
-	}
+	caughtUp()
 	deadline := time.Now().Add(10 * time.Second)
-	for accounted(recv.Stats()) < datagrams {
-		if time.Now().After(deadline) {
-			t.Fatalf("seed %d: %d of %d datagrams accounted for: %+v", seed, accounted(recv.Stats()), datagrams, recv.Stats())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
 	st := recv.Stats()
 	if accounted(st) != datagrams {
 		t.Fatalf("seed %d: %d datagrams, %d accounted for: %+v", seed, datagrams, accounted(st), st)
@@ -160,7 +175,7 @@ func chaosRotation(t *testing.T, seed int64, n int) {
 		seen[appID] = true
 	}
 	if int(st.Received)+int(st.Dropped) < len(authentic) {
-		t.Errorf("seed %d: %d authentic SPDUs, %d received, %d dropped", seed, len(authentic), st.Received, st.Dropped)
+		t.Errorf("seed %d: %d authentic SPDUs, %d received, %d dropped: %+v", seed, len(authentic), st.Received, st.Dropped, st)
 	}
 	// OnReject runs on the observer: every refusal reaches it, unless
 	// the observer's queue was full (EventsDropped).
