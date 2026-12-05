@@ -44,40 +44,31 @@ func TestOperCtlNum(t *testing.T) {
 	}
 }
 
-// IEC 61850-8-1 20.9.2: with two OperateWait of one control in flight, a
-// CommandTermination goes to the waiter whose operate carried its
-// ctlNum; one without a known ctlNum goes to the oldest waiter.
-func TestHandleControlReport_TerminationByCtlNum(t *testing.T) {
+// IEC 61850-8-1 20.9.2: each OperateWait has a watch of its own on the
+// Oper and takes the CommandTermination whose Oper carries its ctlNum;
+// one with another ctlNum ends another operate of the control. An Oper
+// without a decodable ctlNum is taken.
+func TestTermination_ByCtlNum(t *testing.T) {
 	c := &Client{logger: discardLogger()}
 	oper := mms.ObjectName{Scope: mms.ObjectScopeDomain, Domain: "LD", ItemID: "GGIO1$CO$SPCSO1$Oper"}
 	key := controlKey("LD", "GGIO1$CO$SPCSO1$Oper")
-	first, _ := c.addTerminationWaiter(key, "LD/GGIO1.SPCSO1", 1)
-	second, _ := c.addTerminationWaiter(key, "LD/GGIO1.SPCSO1", 2)
-	third, _ := c.addTerminationWaiter(key, "LD/GGIO1.SPCSO1", 3)
-
-	c.handleControlReport(&mms.InformationReportIndication{
-		Variables: []mms.ObjectName{oper},
-		Values:    []*mms.Value{testOper(false, mms.NewUnsigned(2))},
-	})
-	if len(second.ch) != 1 || len(first.ch) != 0 || len(third.ch) != 0 {
-		t.Fatalf("ctlNum 2 served first=%d second=%d third=%d", len(first.ch), len(second.ch), len(third.ch))
+	report := func(v *mms.Value) *mms.InformationReportIndication {
+		return &mms.InformationReportIndication{Variables: []mms.ObjectName{oper}, Values: []*mms.Value{v}}
 	}
-	// An unknown ctlNum and an Oper without one go to the oldest waiter.
-	c.handleControlReport(&mms.InformationReportIndication{
-		Variables: []mms.ObjectName{oper},
-		Values:    []*mms.Value{testOper(false, mms.NewUnsigned(42))},
-	})
-	if len(first.ch) != 1 || len(third.ch) != 0 {
-		t.Fatalf("unknown ctlNum served first=%d third=%d", len(first.ch), len(third.ch))
+	if term, ok := c.termination(report(testOper(false, mms.NewUnsigned(2))), key, "LD/GGIO1.SPCSO1", 2); !ok || !term.Positive() {
+		t.Errorf("termination of ctlNum 2 = %+v, %v", term, ok)
 	}
-	c.handleControlReport(&mms.InformationReportIndication{
-		Variables: []mms.ObjectName{oper},
-		Values:    []*mms.Value{mms.NewBoolean(true)},
-	})
-	if len(third.ch) != 1 {
-		t.Fatal("Oper without ctlNum not served to the remaining waiter")
+	if _, ok := c.termination(report(testOper(false, mms.NewUnsigned(42))), key, "LD/GGIO1.SPCSO1", 2); ok {
+		t.Error("termination of ctlNum 42 taken by the operate of ctlNum 2")
 	}
-	if len(c.ctlWaiters) != 0 {
-		t.Errorf("waiters left: %v", c.ctlWaiters)
+	if _, ok := c.termination(report(mms.NewBoolean(true)), key, "LD/GGIO1.SPCSO1", 3); !ok {
+		t.Error("Oper without ctlNum not taken")
+	}
+	other := mms.ObjectName{Scope: mms.ObjectScopeDomain, Domain: "LD", ItemID: "GGIO1$CO$SPCSO2$Oper"}
+	if _, ok := c.termination(&mms.InformationReportIndication{Variables: []mms.ObjectName{other}, Values: []*mms.Value{mms.NewBoolean(true)}}, key, "r", 0); ok {
+		t.Error("termination of another control taken")
+	}
+	if _, ok := c.termination(&mms.InformationReportIndication{Variables: []mms.ObjectName{oper}, Values: nil}, key, "r", 0); ok {
+		t.Error("report with mismatched variables and values taken")
 	}
 }

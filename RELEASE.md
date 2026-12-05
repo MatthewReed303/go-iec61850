@@ -1,5 +1,24 @@
 # go-iec61850 Releases
 
+## v1.32.1
+
+**Date:** 2026-12-05
+**Previous release:** v1.32.0
+
+go-mms v1.19.0. The client's control results are taken with go-mms report watches instead of the report interceptor, which go-mms v1.19.0 runs on its report delivery goroutine. No API change.
+
+### Changed
+
+- **Dependency: go-mms v1.19.0.**
+- **Control results are watched.** A control write (`Operate`, `Select`, `SelectWithValue`, `Cancel`) opens a go-mms report watch on the VMD `LastApplError` before the write; the LastApplError sent ahead of a negative response (IEC 61850-8-1 20.11) is in the watch when the response returns, matched by control object and ctlNum on the caller's goroutine. `OperateWait` watches the control's `Oper` for its CommandTermination. Both reach the caller while a report callback holds the delivery goroutine.
+- **Unwatched control reports** (a CommandTermination without an `OperateWait`, a LastApplError of no pending write) reach the client's report handler on the delivery goroutine, update `ReadLastApplError` and are not dispatched to a report control block.
+- **`Server.Shutdown` of the MMS server** waits for go-mms's own handlers at most go-mms's `ServerOptions.DrainTimeout` (5 s by default); go-iec61850's `Server.Shutdown` and `ListenAndServe` were already bounded and counted in v1.32.0 (`ConnectionsAbandoned`).
+
+### Testing
+
+- `TestControl_ResultsWhileReportHandlerHeld`: with the report handler held by an unwatched CommandTermination, a refused `OperateWait` carries its LastApplError and an `OperateWait` receives its CommandTermination.
+- `TestTermination_ByCtlNum`, control_lastapplerror_test.go: the decoding and matching of watched reports.
+
 ## v1.32.0
 
 **Date:** 2026-12-05

@@ -1814,13 +1814,14 @@ func (c *Client) initReportDispatch() {
 		}
 		c.reportMu.Unlock()
 		if c.mmsClient != nil {
-			// The reports of the control model are taken on the reader,
-			// before go-mms's report queue (DialOptions.MMS.ReportQueue):
-			// a LastApplError comes before the negative response to its
-			// control write (IEC 61850-8-1 20.11) and must be seen before
-			// that response returns, and a full queue must not drop it or
-			// a CommandTermination.
-			c.mmsClient.SetInformationReportInterceptor(c.interceptControlReport)
+			// The reports of the control model that a control write or an
+			// OperateWait waits for are taken by go-mms report watches
+			// (writeControlValue, OperateWait), which go-mms fills on its
+			// reader without running application code: a LastApplError
+			// comes before the negative response to its control write
+			// (IEC 61850-8-1 20.11) and is in the write's watch when the
+			// response returns. The others reach handleInformationReport
+			// on the delivery goroutine.
 			c.mmsClient.OnInformationReport(c.handleInformationReport)
 		}
 	})
@@ -1881,6 +1882,11 @@ func (c *Client) handleInformationReport(report *mms.InformationReportIndication
 		c.logger.Debug("iec61850: received empty information report")
 		return
 	}
+	// A report of the control model that no write or OperateWait
+	// watched: kept for ReadLastApplError, not dispatched to an RCB.
+	if c.handleControlReport(report) {
+		return
+	}
 	ri, err := decodeReportIndication(report.Values, c.logger)
 	if err != nil {
 		c.logger.Warn("iec61850: failed to decode report", "error", err)
@@ -1939,17 +1945,6 @@ func (s *ReportSubscription) announcedLocked(ri *ReportIndication) *ReportIndica
 	c := ri.clone()
 	c.LostBefore, c.ClientLostBefore = s.lost, s.clientLost
 	return c
-}
-
-// interceptControlReport is the InformationReportInterceptor of the MMS
-// client: it consumes the reports of the control model
-// (handleControlReport) and lets the others go on to
-// handleInformationReport.
-func (c *Client) interceptControlReport(report *mms.InformationReportIndication) bool {
-	if report == nil {
-		return false
-	}
-	return c.handleControlReport(report)
 }
 
 // findSubscriptions returns all subscriptions matching the given rptID.

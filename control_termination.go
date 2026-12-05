@@ -59,74 +59,78 @@ func controlKeyOf(cntrlObj string) string {
 	return controlKey(domain, item)
 }
 
-// lastApplErrorWatch collects the LastApplError the server reports for
-// one control write in flight.
-type lastApplErrorWatch struct {
-	key    string
-	ctlNum uint8          // ctlNum of the write
-	lae    *LastApplError // guarded by Client.ctlMu
-	c      *Client
-}
+// lastApplErrorName is the VMD-specific variable of the LastApplError
+// (IEC 61850-8-1 20.11).
+var lastApplErrorName = mms.ObjectName{Scope: mms.ObjectScopeVMD, ItemID: "LastApplError"}
 
-func (w *lastApplErrorWatch) result() *LastApplError {
-	w.c.ctlMu.Lock()
-	defer w.c.ctlMu.Unlock()
-	return w.lae
-}
-
-func (c *Client) watchLastApplError(key string, ctlNum uint8) *lastApplErrorWatch {
-	w := &lastApplErrorWatch{key: key, ctlNum: ctlNum, c: c}
-	c.ctlMu.Lock()
-	defer c.ctlMu.Unlock()
-	if c.ctlWrites == nil {
-		c.ctlWrites = make(map[*lastApplErrorWatch]struct{})
-	}
-	c.ctlWrites[w] = struct{}{}
-	c.markAddressedLocked(key)
-	return w
-}
-
-func (c *Client) unwatchLastApplError(w *lastApplErrorWatch) {
-	c.ctlMu.Lock()
-	defer c.ctlMu.Unlock()
-	delete(c.ctlWrites, w)
-}
-
-// terminationWaiter waits for the CommandTermination of one operate.
-type terminationWaiter struct {
-	ref    string
-	ctlNum uint8                    // ctlNum of the operate
-	ch     chan *CommandTermination // buffered 1; closed when the client closes
-}
-
-func (c *Client) addTerminationWaiter(key, ref string, ctlNum uint8) (*terminationWaiter, error) {
-	w := &terminationWaiter{ref: ref, ctlNum: ctlNum, ch: make(chan *CommandTermination, 1)}
-	c.ctlMu.Lock()
-	defer c.ctlMu.Unlock()
-	if c.ctlClosed {
-		return nil, ErrClosed
-	}
-	if c.ctlWaiters == nil {
-		c.ctlWaiters = make(map[string][]*terminationWaiter)
-	}
-	c.ctlWaiters[key] = append(c.ctlWaiters[key], w)
-	c.markAddressedLocked(key)
-	return w, nil
-}
-
-func (c *Client) removeTerminationWaiter(key string, w *terminationWaiter) {
-	c.ctlMu.Lock()
-	defer c.ctlMu.Unlock()
-	ws := c.ctlWaiters[key]
-	for i := range ws {
-		if ws[i] == w {
-			c.ctlWaiters[key] = append(ws[:i:i], ws[i+1:]...)
-			break
+// takeLastApplError returns the LastApplError of the write of the control
+// key with ctlNum among the reports already in w, without waiting: the
+// server sent it before the negative response that has returned. Each
+// decoded LastApplError is kept for ReadLastApplError; an undecodable one
+// is logged here, on the caller's goroutine.
+func (c *Client) takeLastApplError(w *mms.ReportWatch, key string, ctlNum uint8) *LastApplError {
+	var found *LastApplError
+	for {
+		var report *mms.InformationReportIndication
+		select {
+		case r, ok := <-w.Reports():
+			if !ok {
+				return found
+			}
+			report = r
+		default:
+			if n := w.Dropped(); n > 0 {
+				c.logger.Warn("iec61850: LastApplError reports lost by a full watch", "lost", n)
+			}
+			return found
+		}
+		if lae := c.lastApplErrorOf(report, key, ctlNum); lae != nil {
+			found = lae
 		}
 	}
-	if len(c.ctlWaiters[key]) == 0 {
-		delete(c.ctlWaiters, key)
+}
+
+// lastApplErrorOf returns the LastApplError in report that answers the
+// write of the control key with ctlNum, or nil. Every decoded
+// LastApplError is kept for ReadLastApplError; an undecodable one is
+// logged.
+func (c *Client) lastApplErrorOf(report *mms.InformationReportIndication, key string, ctlNum uint8) *LastApplError {
+	var found *LastApplError
+	for i, v := range report.Variables {
+		if v != lastApplErrorName || i >= len(report.Values) {
+			continue
+		}
+		lae, err := decodeLastApplError(report.Values[i])
+		if err != nil {
+			c.logger.Warn("iec61850: undecodable LastApplError", "error", err)
+			continue
+		}
+		members, _ := report.Values[i].Structure()
+		laeKey := controlKeyOf(lae.CntrlObj)
+		c.ctlMu.Lock()
+		c.recordLastApplErrorLocked(laeKey, lae)
+		c.ctlMu.Unlock()
+		// IEC 61850-8-1 20.11 NOTE: the ctlNum lets the client match the
+		// report with its write; the four-member layout has none, the
+		// control then decides alone.
+		if laeKey == key && (len(members) < 5 || lae.CtlNum == ctlNum) {
+			found = lae
+		}
 	}
+	return found
+}
+
+// controlDone returns the channel closed when the client closes.
+func (c *Client) controlDone() <-chan struct{} {
+	c.ctlMu.Lock()
+	defer c.ctlMu.Unlock()
+	if c.ctlDone == nil {
+		c.ctlDone = make(chan struct{})
+		if c.ctlClosed {
+			close(c.ctlDone)
+		}
+	}
+	return c.ctlDone
 }
 
 // closeControlWaiters ends every OperateWait in progress with
@@ -134,13 +138,13 @@ func (c *Client) removeTerminationWaiter(key string, w *terminationWaiter) {
 func (c *Client) closeControlWaiters() {
 	c.ctlMu.Lock()
 	defer c.ctlMu.Unlock()
-	c.ctlClosed = true
-	for _, ws := range c.ctlWaiters {
-		for _, w := range ws {
-			close(w.ch)
-		}
+	if c.ctlClosed {
+		return
 	}
-	c.ctlWaiters = nil
+	c.ctlClosed = true
+	if c.ctlDone != nil {
+		close(c.ctlDone)
+	}
 }
 
 // handleControlReport handles the InformationReports of the control
@@ -153,7 +157,7 @@ func (c *Client) handleControlReport(report *mms.InformationReportIndication) bo
 		return false
 	}
 	var lae *LastApplError
-	sawLAE, laeHasCtlNum, operIdx := false, false, -1
+	sawLAE, operIdx := false, -1
 	for i, v := range report.Variables {
 		switch {
 		case v.Scope == mms.ObjectScopeVMD && v.ItemID == "LastApplError":
@@ -164,8 +168,6 @@ func (c *Client) handleControlReport(report *mms.InformationReportIndication) bo
 				continue
 			}
 			lae = decoded
-			members, _ := report.Values[i].Structure()
-			laeHasCtlNum = len(members) >= 5
 		case v.Scope == mms.ObjectScopeDomain && strings.HasSuffix(string(v.ItemID), "$Oper"):
 			operIdx = i
 		}
@@ -174,66 +176,23 @@ func (c *Client) handleControlReport(report *mms.InformationReportIndication) bo
 		return false
 	}
 
-	// The Debug lines are written once ctlMu is released: the
-	// application's slog.Handler never runs under it.
-	var debug func()
-	defer func() {
-		if debug != nil {
-			debug()
-		}
-	}()
+	// A report no write or OperateWait watched: kept for
+	// ReadLastApplError. The Debug lines are written once ctlMu is
+	// released: the application's slog.Handler never runs under it.
 	c.ctlMu.Lock()
-	defer c.ctlMu.Unlock()
 	if operIdx < 0 {
-		key := controlKeyOf(cntrlObjOf(lae))
-		c.recordLastApplErrorLocked(key, lae)
-		for w := range c.ctlWrites {
-			// IEC 61850-8-1 20.11 NOTE: the ctlNum lets the client match the
-			// report with its write; the four-member layout has none, the
-			// control then decides alone.
-			if w.key == key && (!laeHasCtlNum || lae.CtlNum == w.ctlNum) {
-				w.lae = lae
-			}
-		}
-		cntrlObj := cntrlObjOf(lae)
-		debug = func() { c.logger.Debug("iec61850: LastApplError", "cntrlObj", cntrlObj) }
+		c.recordLastApplErrorLocked(controlKeyOf(cntrlObjOf(lae)), lae)
+		c.ctlMu.Unlock()
+		c.logger.Debug("iec61850: LastApplError", "cntrlObj", cntrlObjOf(lae))
 		return true
 	}
-
 	v := report.Variables[operIdx]
 	key := controlKey(string(v.Domain), string(v.ItemID))
-	ws := c.ctlWaiters[key]
-	if len(ws) == 0 {
-		debug = func() { c.logger.Debug("iec61850: CommandTermination without a waiter", "oper", key) }
-		return true
-	}
-	// The Oper of the termination carries the ctlNum of the operate it
-	// ends (IEC 61850-8-1 20.9.2): with several OperateWait of the same
-	// control in flight, the waiter with that ctlNum is served. A
-	// termination without a decodable ctlNum, or with one no waiter
-	// sent, goes to the oldest waiter.
-	idx := 0
-	if n, ok := operCtlNum(report.Values[operIdx]); ok {
-		for i, cand := range ws {
-			if cand.ctlNum == n {
-				idx = i
-				break
-			}
-		}
-	}
-	w := ws[idx]
-	c.ctlWaiters[key] = append(ws[:idx:idx], ws[idx+1:]...)
-	if len(c.ctlWaiters[key]) == 0 {
-		delete(c.ctlWaiters, key)
-	}
-	if sawLAE && lae == nil {
-		// Negative, but the LastApplError could not be decoded.
-		lae = &LastApplError{CntrlObj: key}
-	}
 	if lae != nil {
 		c.recordLastApplErrorLocked(key, lae)
 	}
-	w.ch <- &CommandTermination{Ref: w.ref, Oper: report.Values[operIdx], LastApplError: lae}
+	c.ctlMu.Unlock()
+	c.logger.Debug("iec61850: CommandTermination without a waiter", "oper", key)
 	return true
 }
 
@@ -295,35 +254,105 @@ func (c *Client) OperateWait(ctx context.Context, ref Ref, params OperateParams)
 	// Fix the ctlNum now, so the termination can be matched to it.
 	params.CtlNum = c.sequenceCtlNum(ref, params.CtlNum, params.CtlNumSet)
 	params.CtlNumSet = true
-	w, err := c.addTerminationWaiter(key, ref.String(), params.CtlNum)
+	c.ctlMu.Lock()
+	closed := c.ctlClosed
+	c.markAddressedLocked(key)
+	c.ctlMu.Unlock()
+	if closed {
+		return nil, ErrClosed
+	}
+	// The CommandTermination is an InformationReport of the Oper (IEC
+	// 61850-8-1 20.9.2): a watch opened before the Operate receives it.
+	w, err := c.mmsClient.WatchReports(mms.ReportWatchOptions{Variables: []mms.ObjectName{
+		{Scope: mms.ObjectScopeDomain, Domain: domainID, ItemID: itemID},
+	}})
 	if err != nil {
+		if errors.Is(err, mms.ErrClosed) {
+			return nil, fmt.Errorf("%w: %w", ErrClosed, err)
+		}
 		return nil, err
 	}
-	defer c.removeTerminationWaiter(key, w)
+	defer w.Close()
 
 	if err := c.Operate(ctx, ref, params); err != nil {
 		return nil, err
 	}
+	return c.awaitTermination(ctx, w, c.controlDone(), key, ref.String(), params.CtlNum)
+}
 
-	select {
-	case t, ok := <-w.ch:
-		if !ok {
+// awaitTermination waits in w for the CommandTermination of the operate
+// of key with ctlNum, until ctx ends or done (the client's Close) is
+// closed. The association's end closes w after the reports already in
+// it.
+func (c *Client) awaitTermination(ctx context.Context, w *mms.ReportWatch, done <-chan struct{}, key, ref string, ctlNum uint8) (*CommandTermination, error) {
+	for {
+		select {
+		case report, ok := <-w.Reports():
+			if !ok {
+				return nil, fmt.Errorf("iec61850: operate %s: waiting for CommandTermination: %w", ref, ErrClosed)
+			}
+			t, ok := c.termination(report, key, ref, ctlNum)
+			if !ok {
+				continue
+			}
+			if !t.Positive() {
+				return t, &ControlError{
+					Ref:           ref,
+					Operation:     "operate",
+					AddCause:      t.LastApplError.AddCause,
+					LastApplError: t.LastApplError,
+					Wrapped:       ErrCommandTerminationNegative,
+				}
+			}
+			c.logger.Debug("iec61850: command termination", "ref", ref)
+			return t, nil
+		case <-ctx.Done():
+			return nil, fmt.Errorf("iec61850: operate %s: waiting for CommandTermination: %w", ref, ctx.Err())
+		case <-done:
 			return nil, ErrClosed
 		}
-		if !t.Positive() {
-			return t, &ControlError{
-				Ref:           ref.String(),
-				Operation:     "operate",
-				AddCause:      t.LastApplError.AddCause,
-				LastApplError: t.LastApplError,
-				Wrapped:       ErrCommandTerminationNegative,
-			}
-		}
-		c.logger.Debug("iec61850: command termination", "ref", ref.String())
-		return t, nil
-	case <-ctx.Done():
-		return nil, fmt.Errorf("iec61850: operate %s: waiting for CommandTermination: %w", ref.String(), ctx.Err())
-	case <-c.mmsClient.Done():
-		return nil, fmt.Errorf("iec61850: operate %s: waiting for CommandTermination: %w", ref.String(), ErrClosed)
 	}
+}
+
+// termination builds the CommandTermination of the operate of key with
+// ctlNum from a report of its Oper: the Oper alone (positive), or the
+// LastApplError first (negative, IEC 61850-8-1 20.9.2.3). A report whose
+// Oper carries another ctlNum ends another operate of the control: it
+// reports false. A LastApplError is kept for ReadLastApplError.
+func (c *Client) termination(report *mms.InformationReportIndication, key, ref string, ctlNum uint8) (*CommandTermination, bool) {
+	if report.ListName != nil || len(report.Variables) != len(report.Values) {
+		return nil, false
+	}
+	var lae *LastApplError
+	sawLAE, operIdx := false, -1
+	for i, v := range report.Variables {
+		switch {
+		case v == lastApplErrorName:
+			sawLAE = true
+			decoded, err := decodeLastApplError(report.Values[i])
+			if err != nil {
+				c.logger.Warn("iec61850: undecodable LastApplError", "error", err)
+				continue
+			}
+			lae = decoded
+		case v.Scope == mms.ObjectScopeDomain && controlKey(string(v.Domain), string(v.ItemID)) == key:
+			operIdx = i
+		}
+	}
+	if operIdx < 0 {
+		return nil, false
+	}
+	if n, ok := operCtlNum(report.Values[operIdx]); ok && n != ctlNum {
+		return nil, false
+	}
+	if sawLAE && lae == nil {
+		// Negative, but the LastApplError could not be decoded.
+		lae = &LastApplError{CntrlObj: key}
+	}
+	if lae != nil {
+		c.ctlMu.Lock()
+		c.recordLastApplErrorLocked(key, lae)
+		c.ctlMu.Unlock()
+	}
+	return &CommandTermination{Ref: ref, Oper: report.Values[operIdx], LastApplError: lae}, true
 }

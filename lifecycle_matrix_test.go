@@ -365,6 +365,9 @@ func TestLifecycle_ClientCloseDuringPendingRead(t *testing.T) {
 			if got := time.Since(start); got != closeConcludeTimeout {
 				t.Errorf("Close returned after %v, want %v", got, closeConcludeTimeout)
 			}
+			// go-mms v1.19.0 closes the transport on a goroutine of its
+			// own once Close stopped waiting.
+			synctest.Wait()
 			select {
 			case <-c.Done():
 			default:

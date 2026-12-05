@@ -42,11 +42,3 @@ func TestDropPartialWithoutPartial(t *testing.T) {
 		t.Errorf("partialDropped = %d, want 0", n)
 	}
 }
-
-// The interceptor lets a nil report through without consuming it.
-func TestInterceptControlReportNil(t *testing.T) {
-	c := &Client{logger: discardLogger()}
-	if c.interceptControlReport(nil) {
-		t.Error("interceptControlReport(nil) consumed the report")
-	}
-}

@@ -70,8 +70,7 @@ type Client struct {
 	// Control model reports (control_termination.go).
 	ctlMu      sync.Mutex
 	ctlClosed  bool
-	ctlWaiters map[string][]*terminationWaiter
-	ctlWrites  map[*lastApplErrorWatch]struct{}
+	ctlDone    chan struct{}           // closed when the client closes; ends OperateWait
 	ctlNums    map[string]uint8        // ctlNum of the last SelectWithValue per control
 	ctlLayouts map[string]operTmLayout // operTm in the Oper/SBOw/Cancel type
 	ctlChecks  map[string]bool         // a Check member in the Cancel type
