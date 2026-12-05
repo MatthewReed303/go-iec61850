@@ -40,7 +40,11 @@ Complete public API reference for `go-iec61850`.
 func Dial(ctx context.Context, addr string, opts DialOptions) (*Client, error)
 ```
 
-Connects to an IEC 61850 MMS server at the given address.
+Connects to an IEC 61850 MMS server at the given address. Options go-mms
+refuses (a negative `MMS.MMS.AbandonedRequestTimeout`, or a negative
+`iso.WithHandshakeTimeout` in `ISO`) are an error matching
+`ErrInvalidArgument` and `mms.ErrInvalidArgument`, before anything is
+dialled (since v1.34.0).
 
 ### NewClient
 
@@ -74,6 +78,19 @@ subscription is closed: a consumer ranging over `Reports` stops. `Err`
 then matches `ErrClosed` and the go-mms error (for example
 `mms.ErrClosed`); a new request or subscription is refused with
 `ErrClosed`, and `Close` returns without waiting for the server.
+
+A request whose context ends before the server answers is given up; it
+keeps its place on the association until the server answers it. When it
+is still unanswered `MMS.MMS.AbandonedRequestTimeout` after the give-up
+(30 s by default; go-mms v1.24.0, since v1.34.0), the association ends:
+`Done` is closed and `Err` matches `ErrClosed` and `mms.ErrInvokeTimeout`.
+This includes the requests the client gives up itself: the remote cleanup
+of `ReportSubscription.Close` and `Close` (5 s). Against a server that
+never answers, a `ReportSubscription.Close` ends the association 35 s
+after it began, that of an `mms.Client` given to `NewClient` too.
+`Client.MMS().AbandonedRequestStats()` counts these requests. A large
+value, such as 24 h, comes closest to the behaviour before; no value
+disables the bound.
 
 ### DialOptions
 
@@ -1342,6 +1359,12 @@ type ServerModelOptions struct {
 }
 ```
 
+`NewServer` refuses the options go-mms refuses
+(`mms.ServerOptions.Validate`: a negative `MMS.AssociationTimeout` or
+`MMS.WriteTimeout`) with an error matching `ErrInvalidArgument` and
+`mms.ErrInvalidArgument` (since v1.34.0); zero means the default (30 s,
+10 s).
+
 The expansion of the type templates into the model stops at
 `MaxExpandedNodes` instances (report control block instances included),
 or at a type reference `scl.DefaultMaxTypeDepth` (64) levels deep; the
@@ -1381,7 +1404,7 @@ type ServerOptions struct {
     // Deprecated: ignored since v1.32.0; an application ReportBuffer is
     // always staged (before, it was called under the RCB's lock).
     SynchronousReportBuffer bool
-    MMS          mms.ServerOptions // incl. AssociationTimeout
+    MMS          mms.ServerOptions // incl. AssociationTimeout; a negative timeout is an error of NewServer (since v1.34.0)
     Clock        Clock // stamps t, TimeOfEntry, journal, LActTm, GOOSE T, SV refrTm; nil: SystemClock
     MaxConnections int // served at once by ListenAndServe; 0: DefaultMaxConnections (1024)
     // MinIntegrityPeriod: smallest non-zero IntgPd a client may write to a

@@ -1,5 +1,34 @@
 # go-iec61850 Releases
 
+## v1.34.0
+
+**Date:** 2026-12-05
+**Previous release:** v1.33.0
+
+Bumps go-mms to v1.24.0. A minor release under otfabric/engineering ADR-0021 (Decision 1): go-iec61850 passes `DialOptions.MMS`, `DialOptions.ISO` and `ServerOptions.MMS` through to go-mms, so go-mms's new default for requests a client gave up, and its refusal of negative timeouts, reach its users (see Breaking and [docs/upgrading.md](docs/upgrading.md#v1340-requests-given-up-end-the-association-negative-timeouts-refused)). `NewServer` and `Dial` refuse those options before anything is built or dialled. No exported identifier is added, removed or changed (gorelease).
+
+### Breaking
+
+- **A request the client gave up ends the association when it is still unanswered 30 s later** (go-mms v1.24.0 `MMSOptions.AbandonedRequestTimeout`, reached through `DialOptions.MMS.MMS`). A request whose context ended before the server answered (the caller's context, or `MMS.RequestTimeout`) keeps its place on the association until the server answers it, as before. Before, a server that never answered held that place for as long as the association lasted; with a small negotiated limit of outstanding requests every later request waited for it. Now, when it is still unanswered 30 s after the give-up, the association ends as when the connection is lost: `Client.Done` is closed, the pending requests fail, `Client.Err` matches `ErrClosed`, `mms.ErrClosed` and `mms.ErrInvokeTimeout`, the report subscriptions are closed, and `Client.MMS().AbandonedRequestStats()` counts the request. This includes the requests go-iec61850 gives up itself: the remote cleanup of `ReportSubscription.Close` and of `Client.Close` (RptEna=false, the release of a URCB), given up after 5 s. Against an IED that never answers, `ReportSubscription.Close` now ends the association 35 s after it began, also the association of an `mms.Client` given to `NewClient`, which `Client.Close` leaves up. `Client.Close` of a client made by `Dial` closes its connection after the cleanup, as before. The server side sends no confirmed requests and is not affected.
+  - **Restoring the behaviour before:** set `DialOptions.MMS.MMS.AbandonedRequestTimeout` to the longest late answer you accept; 24 h comes closest. No value disables the bound.
+- **A negative timeout is refused.** `NewServer` returns an error for a negative `ServerOptions.MMS.AssociationTimeout` or `MMS.WriteTimeout` (v1.33.0, with go-mms v1.23.0: the default; before: no bound). `Dial` returns an error for a negative `DialOptions.MMS.MMS.AbandonedRequestTimeout` (before: no bound) or a negative `iso.WithHandshakeTimeout` in `DialOptions.ISO` (v1.33.0: the default), before it dials or retries. The errors match `ErrInvalidArgument` and `mms.ErrInvalidArgument` and name the option. go-iec61850 sets none of these itself.
+  - **Migration:** zero for the default, or a positive value.
+
+### Changed
+
+- **Dependency: go-mms v1.24.0** (from v1.23.0). See go-mms RELEASE.md v1.24.0 and its docs/upgrading.md (To v1.24.0); both of its Breaking changes that reach go-iec61850 are above. `NewServer` checks `ServerOptions.MMS` with `mms.ServerOptions.Validate` and `Dial` checks its options with `mms.DialOptions.Validate` and `iso.ValidateOptions`, so the refusal comes where the options are given rather than from a server that serves nothing.
+
+### Documentation
+
+- `Dial`, `NewServer`, `DialOptions.MMS`, `DialOptions.ISO`, `ServerOptions.MMS`, `Client.Close`, `ReportSubscription.Close`; API.md (Dial, Client lifecycle, Construction, ServerOptions), SECURITY.md (limits: the time a request the client gave up stays unanswered), TESTING.md (L7, L14), docs/upgrading.md: v1.34.0. docs/api regenerated.
+
+### Testing
+
+- `TestReportSubscriptionClose_SilentPeerEndsAssociation` (synctest): a `ReportSubscription.Close` whose cleanup the server never answers returns after 5 s with one request abandoned and outstanding; the association of the `mms.Client` given to `NewClient` ends exactly 30 s later, `Err` matches `ErrClosed`, `mms.ErrClosed` and `mms.ErrInvokeTimeout`, and the request is counted unanswered with the association timed out. With `AbandonedRequestTimeout` 24 h the association is still up.
+- `TestNewServer_NegativeTimeoutRefused`, `TestDial_NegativeTimeoutRefused`: the refusal, matching both errors; `Dial` never calls its `Dialer`, also with a retry policy.
+
+---
+
 ## v1.33.0
 
 **Date:** 2026-12-05

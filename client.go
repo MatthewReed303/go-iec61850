@@ -106,7 +106,25 @@ func dialMMSOptions(opts DialOptions, logger *slog.Logger) mms.DialOptions {
 //
 // The context controls the connection timeout. The caller must call
 // [Client.Close] when done.
+//
+// Options go-mms refuses (a negative MMS.MMS.AbandonedRequestTimeout,
+// [mms.DialOptions.Validate]; a negative [iso.WithHandshakeTimeout] in
+// ISO, [iso.ValidateOptions]) are an error matching
+// [ErrInvalidArgument] and [mms.ErrInvalidArgument], returned before
+// anything is dialled or retried. Since v1.34.0.
+//
+// A request whose context ends before the server answers it is given
+// up, and still holds its place on the association until the server
+// answers. When it is still unanswered MMS.MMS.AbandonedRequestTimeout
+// later (30 s by default), the association ends: [Client.Done] is
+// closed and [Client.Err] matches [ErrClosed] and [mms.ErrInvokeTimeout]
+// (go-mms v1.24.0). This also holds for the requests the client gives
+// up itself: the cleanup of [ReportSubscription.Close] and
+// [Client.Close] (5 s). See [mms.MMSOptions].
 func Dial(ctx context.Context, addr string, opts DialOptions) (*Client, error) {
+	if err := validateDialOptions(opts); err != nil {
+		return nil, err
+	}
 	logs := obs.NewLogs(opts.Logger, nil)
 	logger := logs.Logger()
 
@@ -228,6 +246,12 @@ func (c *Client) FlushLogs(ctx context.Context) error { return c.logs.Flush(ctx)
 // Remote cleanup errors during this phase are logged at Debug level
 // because the connection may already be half-closed.
 //
+// For a client made by [NewClient] the association outlives Close: a
+// cleanup request given up stays outstanding on it, and when it is still
+// unanswered MMSOptions.AbandonedRequestTimeout later (30 s by default,
+// go-mms v1.24.0) the association of the [mms.Client] ends. See
+// [ReportSubscription.Close].
+//
 // Close then waits for the log records queued before it to be delivered
 // (see [ClientOptions].Logger), until ctx ends and at most 5 seconds.
 // Since v1.32.0.
@@ -344,6 +368,29 @@ func (c *Client) Err() error {
 	}
 	return associationEndedError{err}
 }
+
+// validateDialOptions is the refusal of Dial's options by go-mms, before
+// a connection exists: [mms.DialOptions.Validate] and
+// [iso.ValidateOptions].
+func validateDialOptions(opts DialOptions) error {
+	if err := opts.MMS.Validate(); err != nil {
+		return optionsError{what: "DialOptions.MMS", err: err}
+	}
+	if err := iso.ValidateOptions(opts.ISO...); err != nil {
+		return optionsError{what: "DialOptions.ISO", err: err}
+	}
+	return nil
+}
+
+// optionsError is an option go-mms refuses: it reads as the go-mms error
+// and also matches [ErrInvalidArgument].
+type optionsError struct {
+	what string
+	err  error
+}
+
+func (e optionsError) Error() string   { return "iec61850: " + e.what + ": " + e.err.Error() }
+func (e optionsError) Unwrap() []error { return []error{ErrInvalidArgument, e.err} }
 
 // associationEndedError is the error of [Client.Err]: it reads as the
 // go-mms error and also matches [ErrClosed].

@@ -1471,6 +1471,13 @@ const subscriptionCleanupTimeout = 5 * time.Second
 // Close returns also when the server does not answer.
 // Remote cleanup errors are logged and never returned.
 //
+// A cleanup request given up stays outstanding on the association until
+// the server answers it. When it is still unanswered
+// MMSOptions.AbandonedRequestTimeout later (30 s by default, go-mms
+// v1.24.0), the association ends, also that of an [mms.Client] given to
+// [NewClient]: against a server that never answers, 35 s after Close
+// began. See [mms.MMSOptions].
+//
 // Close may be called from [SubscribeReportOptions.OnOverflow]: the
 // callback runs on go-mms's report delivery goroutine, not on the one
 // that reads the answers of the peer. Before v1.31.0 (go-mms before

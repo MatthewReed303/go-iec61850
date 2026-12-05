@@ -29,6 +29,12 @@ type DialOptions struct {
 	// responses. Before v1.31.0 (go-mms before v1.18.0) the zero value of
 	// MMS.ReportQueue ran the callbacks on the reader, which read no
 	// response while they ran.
+	//
+	// MMS.MMS.AbandonedRequestTimeout bounds how long a request whose
+	// context ended stays unanswered before the association ends (see
+	// [Dial]); zero means 30 s, and a negative value is an error of
+	// [Dial]. Before v1.34.0 (go-mms before v1.24.0) such a request
+	// stayed outstanding until the server answered it.
 	MMS mms.DialOptions
 
 	// Logger, when non-nil, enables structured logging for IEC 61850
@@ -117,7 +123,8 @@ type DialOptions struct {
 	// 62351-4 profiles; certificate verification is the tls.Config's),
 	// [iso.WithCallingTSelector], [iso.WithCalledTSelector] or
 	// [iso.WithHandshakeTimeout]. An option that does not apply to a
-	// dial fails it. Since v1.25.0.
+	// dial fails it; a negative handshake timeout is an error of [Dial]
+	// before it dials (since v1.34.0). Since v1.25.0.
 	ISO []iso.Option
 }
 
