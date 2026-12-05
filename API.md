@@ -1498,7 +1498,11 @@ are served as if the request had not arrived, and the state is checked
 again once it allows. A panic
 refuses, `runtime.Goexit` refuses and ends the association, and an allow
 after the association ended, `Close` or `Shutdown` refuses with
-`ErrDecisionEnded`. Unset, the request path allocates as before.
+`ErrDecisionEnded`. The decisions of the other confirmed MMS requests run
+in go-mms's Authorizer: since v1.35.0 (go-mms v1.25.0) they wait at most
+`MMS.AuthorizeTimeout` (5 s by default); one that has not returned
+refuses its request (`mms.ErrDecisionTimedOut`) and is counted in
+`Server.MMS().AuthorizerStats()`. Unset, the request path allocates as before.
 
 ### Server methods
 
@@ -1564,12 +1568,16 @@ v1.23.0). One still running then is counted in `ListenerClosesAbandoned`
 `MaxConnections` is also the bound on the associations the server holds
 at a time, those of connections given to `Serve` included: `NewServer`
 passes it to go-mms as `MMS.MaxAssociations` when that is zero. Set
-`MMS.MaxAssociations` for another bound (`math.MaxInt` for none).
-One source (an IPv4 address, an IPv6 /64) holds at most
-`MMS.MaxAssociationsPerSource` of them, 8 when it is zero or less (go-mms
-v1.22.0, since v1.33.0); the next association of that source is refused
-with AARE rejected-transient. Set it to `MaxConnections` to let one
-source, such as a gateway, hold every association.
+`MMS.MaxAssociations` for another bound. The bound is at most
+`mms.MaxAssociationsLimit` (65535); `NewServer` refuses a larger one
+(since v1.35.0). One source (an IPv4 address, an IPv6 /64; connections
+without a remote address count as one source together) holds at most
+`MMS.MaxAssociationsPerSource` of them: 8, or the bound less one when that
+is smaller, when it is zero or less (go-mms v1.25.0, since v1.35.0; 8
+since v1.33.0). The next association of that source is refused with AARE
+rejected-transient. When the bound is above 1, `NewServer` refuses a share
+of the bound or more, so no source holds every association; a gateway
+with one upstream sets `MaxConnections` to 1 or lets it take its share.
 
 The server calls application code under a recover: `OnConnect`,
 `OnDisconnect`, the `FileProvider`, `Authenticate`, `Metrics` and a

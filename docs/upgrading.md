@@ -4,6 +4,29 @@ Behaviour changes between minor releases of go-iec61850 v1, and the
 option that restores the previous behaviour where there is one. The
 release notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.35.0: the per-source share stays below the bound; the Authorizer is bounded
+
+**What changed** (go-mms v1.25.0).
+
+- The per-source share stays below the association bound (`MMS.MaxAssociations`, or `MaxConnections` when it is not set) when the bound is above 1. `NewServer` refuses `MMS.MaxAssociationsPerSource` of the bound or more with an error matching `ErrInvalidArgument` and `mms.ErrInvalidArgument`. The default share is 8, or the bound less one when that is smaller: with `MaxConnections` 5 one source holds 4.
+- The association bound is at most `mms.MaxAssociationsLimit` (65535): `NewServer` refuses a larger `MaxConnections` when `MMS.MaxAssociations` is not set, and a larger `MMS.MaxAssociations`.
+- Every connection is counted against a source: connections whose transport reports no remote address count as one source together (GHSA-h5f3-phw8-869q). Servers that serve `ListenAndServe` from an `iso.Listener` are not affected; a `Serve` of a transport of the application's own is.
+- The decisions made in go-mms's Authorizer (every request other than a Read or Write of variables and a control, and `MMS.Authorize`) wait at most `MMS.AuthorizeTimeout` (5 s by default, 1 minute at most): one that has not returned refuses its request and is counted in `mms.Server.AuthorizerStats`.
+- go-mms no longer waits in `Serve` for a transport `Send` that ignores cancellation, and a client whose association ends on its own does not wait for a transport `Close` that blocks.
+
+**Who notices.** Servers that set the share to the bound or more, or `MaxConnections` above 65535: `NewServer` fails. Servers with a bound from 2 to 8 and the default share: one source holds one association less than the bound. Programs that serve many associations at once over their own transports without a remote address. Authorizers that take longer than 5 s for the MMS-layer requests.
+
+**Why.** With a share of the bound, or a transport without an address, one source could take every association place; a blocking Authorizer held its association without a bound.
+
+**To restore the previous behaviour.** None. A device that serves one upstream with every association sets `MaxConnections` (or `MMS.MaxAssociations`) to 1, or lets that upstream take its share; a transport of the application's own implements `mms.RemoteAddrTransport` so that each peer is counted apart; an Authorizer that needs longer sets `MMS.AuthorizeTimeout`, up to `mms.MaxAuthorizeTimeout`.
+
+```go
+srv, err := iec61850.NewServer(model, iec61850.ServerOptions{
+	MaxConnections: 1, // a gateway's one upstream holds the one association
+	MMS:            mms.ServerOptions{AuthorizeTimeout: 10 * time.Second},
+})
+```
+
 ## v1.34.0: requests given up end the association; negative timeouts refused
 
 **What changed.**
@@ -62,7 +85,8 @@ c, err := iec61850.Dial(ctx, addr, iec61850.DialOptions{
   Before, one source could hold every association (`MaxConnections`,
   1024 by default). The next association of that source is refused with
   AARE rejected-transient; other sources are still served. Associations
-  over transports without a remote address are not counted.
+  over transports without a remote address were not counted (until
+  v1.35.0, with go-mms v1.25.0: GHSA-h5f3-phw8-869q).
 - go-mms v1.23.0: a negative `MMS.AssociationTimeout` or
   `MMS.WriteTimeout` means the default (30 s, 10 s), no longer no bound;
   `Server.Shutdown` may take up to its bound (at most 5 s) when the
@@ -93,17 +117,9 @@ clients, or tests that connect many clients from one host.
 **Why.** With the default options one source could take every
 association place of the server, and other clients were refused.
 
-**To restore the previous behaviour.** Set
-`ServerOptions.MMS.MaxAssociationsPerSource` to `MaxConnections` (or to
-`MMS.MaxAssociations` when that is set): one source may then hold every
-association again. No zero or negative value restores it.
-
-```go
-srv, err := iec61850.NewServer(model, iec61850.ServerOptions{
-	MaxConnections: 1024,
-	MMS:            mms.ServerOptions{MaxAssociationsPerSource: 1024},
-})
-```
+**To restore the previous behaviour.** Withdrawn in v1.35.0: go-mms
+v1.25.0 refuses a share of the association bound or more, and no option
+restores the behaviour before. See v1.35.0.
 
 ## v1.32.0: application code off the protocol goroutines
 

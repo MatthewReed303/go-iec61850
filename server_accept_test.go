@@ -84,12 +84,25 @@ func acceptServer(t *testing.T, opts ServerOptions) *Server {
 	return srv
 }
 
+// scriptedPeers numbers the connections of dialScripted.
+var scriptedPeers atomic.Uint32
+
+// nextScriptedAddr returns an address of its own for each test
+// connection: 10.x.y.z, port 50000. Since go-mms v1.25.0
+// (GHSA-h5f3-phw8-869q) connections without a remote address count as
+// one source together, so tests that hold many associations at once give
+// each connection its own.
+func nextScriptedAddr() net.Addr {
+	n := scriptedPeers.Add(1)
+	return &net.TCPAddr{IP: net.IPv4(10, byte(n>>16), byte(n>>8), byte(n)), Port: 50000}
+}
+
 // dialScripted hands the server end of a new in-memory transport to ln
 // and opens an association on the client end.
 func dialScripted(t *testing.T, ln *scriptedListener) (*mms.Client, error) {
 	t.Helper()
 	clientT, serverT := loopbackPair(t)
-	ln.results <- acceptResult{t: serverT}
+	ln.results <- acceptResult{t: sourceTransport{Transport: serverT, addr: nextScriptedAddr()}}
 	mc, err := mms.NewClient(context.Background(), clientT, mms.DialOptions{})
 	if err == nil {
 		t.Cleanup(func() { _ = mc.Abort(context.Background()) })

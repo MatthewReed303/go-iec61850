@@ -5,7 +5,9 @@ package iec61850
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -35,9 +37,10 @@ func dialFrom(t *testing.T, ln *scriptedListener, ip string) error {
 
 // With the default options a server holds at most 8 associations of one
 // source (go-mms ServerOptions.MaxAssociationsPerSource, 8 by default
-// since go-mms v1.22.0); the next one from that source is refused and
-// another source is still served. MMS.MaxAssociationsPerSource set to the
-// bound on all associations lets one source take every place, as before.
+// since go-mms v1.22.0), or the association bound less one when that is
+// smaller (go-mms v1.25.0); the next one from that source is refused and
+// another source is still served. A share of one less than the bound
+// leaves one place for another source.
 func TestServer_AssociationsPerSource(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -47,7 +50,9 @@ func TestServer_AssociationsPerSource(t *testing.T) {
 	}{
 		{"default", ServerOptions{}, 8, true},
 		{"MMS.MaxAssociationsPerSource 3", ServerOptions{MMS: mms.ServerOptions{MaxAssociationsPerSource: 3}}, 3, true},
-		{"every place", ServerOptions{MaxConnections: 20, MMS: mms.ServerOptions{MaxAssociationsPerSource: 20}}, 20, true},
+		{"MaxConnections 5", ServerOptions{MaxConnections: 5}, 4, true},
+		{"MaxConnections 2", ServerOptions{MaxConnections: 2}, 1, true},
+		{"all places but one", ServerOptions{MaxConnections: 20, MMS: mms.ServerOptions{MaxAssociationsPerSource: 19}}, 19, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,12 +76,47 @@ func TestServer_AssociationsPerSource(t *testing.T) {
 				if err := dialFrom(t, ln, "192.0.2.1"); tc.refuse && err == nil {
 					t.Errorf("association %d of one source was served, want it refused", tc.served+1)
 				}
-				if tc.served < 20 {
-					if err := dialFrom(t, ln, "192.0.2.2"); err != nil {
-						t.Errorf("another source refused: %v", err)
-					}
+				if err := dialFrom(t, ln, "192.0.2.2"); err != nil {
+					t.Errorf("another source refused: %v", err)
 				}
 			})
+		})
+	}
+}
+
+// NewServer refuses a per-source share of the association bound or more
+// when the bound is above 1, whether the bound is MMS.MaxAssociations or
+// MaxConnections, and a bound above mms.MaxAssociationsLimit: no option
+// lets one source, or an unbounded number of associations, take every
+// place (go-mms v1.25.0). A bound of 1 takes any share.
+func TestNewServer_AssociationBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts ServerOptions
+		what string // the start of the error, "" when accepted
+	}{
+		{"share of MaxConnections", ServerOptions{MaxConnections: 20, MMS: mms.ServerOptions{MaxAssociationsPerSource: 20}}, "iec61850: ServerOptions.MMS (MaxAssociations from MaxConnections): mms: ServerOptions.MaxAssociationsPerSource"},
+		{"share above the default bound", ServerOptions{MMS: mms.ServerOptions{MaxAssociationsPerSource: DefaultMaxConnections}}, "iec61850: ServerOptions.MMS (MaxAssociations from MaxConnections): mms: ServerOptions.MaxAssociationsPerSource"},
+		{"share of MMS.MaxAssociations", ServerOptions{MMS: mms.ServerOptions{MaxAssociations: 4, MaxAssociationsPerSource: 4}}, "iec61850: ServerOptions.MMS: mms: ServerOptions.MaxAssociationsPerSource"},
+		{"MaxConnections above the limit", ServerOptions{MaxConnections: mms.MaxAssociationsLimit + 1}, "iec61850: ServerOptions.MMS (MaxAssociations from MaxConnections): mms: ServerOptions.MaxAssociations"},
+		{"MaxConnections above the limit, MMS.MaxAssociations set", ServerOptions{MaxConnections: mms.MaxAssociationsLimit + 1, MMS: mms.ServerOptions{MaxAssociations: 10}}, ""},
+		{"share below the bound", ServerOptions{MaxConnections: 20, MMS: mms.ServerOptions{MaxAssociationsPerSource: 19}}, ""},
+		{"share above go-mms's default bound, below MaxConnections", ServerOptions{MMS: mms.ServerOptions{MaxAssociationsPerSource: 500}}, ""},
+		{"negative timeout with the bound from MaxConnections", ServerOptions{MMS: mms.ServerOptions{WriteTimeout: -1}}, "iec61850: ServerOptions.MMS: mms: ServerOptions.WriteTimeout"},
+		{"one connection, any share", ServerOptions{MaxConnections: 1, MMS: mms.ServerOptions{MaxAssociationsPerSource: 8}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := NewServer(specModel(), tc.opts)
+			if tc.what == "" {
+				if err != nil {
+					t.Fatalf("NewServer = %v", err)
+				}
+				srv.Close()
+				return
+			}
+			if srv != nil || !errors.Is(err, ErrInvalidArgument) || !errors.Is(err, mms.ErrInvalidArgument) || !strings.HasPrefix(fmt.Sprint(err), tc.what) {
+				t.Errorf("NewServer = %v, %v; want nil and an error matching ErrInvalidArgument and mms.ErrInvalidArgument beginning %q", srv, err, tc.what)
+			}
 		})
 	}
 }
