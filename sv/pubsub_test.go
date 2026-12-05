@@ -676,39 +676,56 @@ func TestPublisherSendErrors(t *testing.T) {
 	}
 }
 
-// TestPublisherCatchUp drives the publisher with a clock that jumps ahead:
-// it sends a burst, then skips the samples it cannot catch up with.
+// slowTransport takes d for every frame it sends.
+type slowTransport struct {
+	Transport
+	d time.Duration
+}
+
+func (t slowTransport) Send(b []byte) error {
+	time.Sleep(t.d)
+	return t.Transport.Send(b)
+}
+
+// TestPublisherCatchUp drives the publisher behind its schedule (a slow
+// transport): it sends a burst, then skips the samples it cannot catch up
+// with.
 func TestPublisherCatchUp(t *testing.T) {
-	t.Parallel()
-	clk := newFakeClock()
-	hub := NewHub()
-	rx := hub.NewPort(MAC{})
-	cfg := pubConfig()
-	cfg.Now = clk.Now
-	cfg.MaxBurst = 4
-	cfg.AlignSecond = true
-	p, _ := NewPublisher(hub.NewPort(MAC{}), cfg)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- p.Run(ctx) }()
-	// Advance the clock until the publisher falls behind a full burst.
-	waitFor(t, func() bool { clk.Add(200 * time.Millisecond); return p.State().Skipped > 0 })
-	cancel()
-	if err := <-done; err != nil {
-		t.Errorf("Run: %v", err)
-	}
-	st := p.State()
-	if st.Frames < 4 || st.Late == 0 {
-		t.Errorf("state %+v", st)
-	}
-	f, err := rx.Recv(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := Decode(f)
-	if err != nil || g.PDU.ASDUs[0].SmpCnt != 0 {
-		t.Errorf("first aligned sample: %v %+v", err, g)
-	}
+	// The samples are paced on the host's monotonic clock (since v1.32.0;
+	// before, on PublisherConfig.Now): in the bubble a transport that
+	// takes 5 ms per frame leaves the publisher behind a full burst.
+	synctest.Test(t, func(t *testing.T) {
+		hub := NewHub()
+		rx := hub.NewPort(MAC{})
+		cfg := pubConfig()
+		cfg.MaxBurst = 4
+		cfg.AlignSecond = true
+		p, err := NewPublisher(slowTransport{Transport: hub.NewPort(MAC{}), d: 5 * time.Millisecond}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx) }()
+		time.Sleep(2 * time.Second) // the next whole second, then frames
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+		st := p.State()
+		if st.Frames < 4 || st.Late == 0 || st.Skipped == 0 {
+			t.Errorf("state %+v", st)
+		}
+		f, err := rx.Recv(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		g, err := Decode(f)
+		if err != nil || g.PDU.ASDUs[0].SmpCnt != 0 {
+			t.Errorf("first aligned sample: %v %+v", err, g)
+		}
+		_ = p.Close()
+	})
 }
 
 // TestSamplesChannelOwnsData checks that samples sent on the channel do
