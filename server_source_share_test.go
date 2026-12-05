@@ -76,6 +76,9 @@ func TestServer_AssociationsPerSource(t *testing.T) {
 				if err := dialFrom(t, ln, "192.0.2.1"); tc.refuse && err == nil {
 					t.Errorf("association %d of one source was served, want it refused", tc.served+1)
 				}
+				// The refused association's connection gives its
+				// MaxConnections place back when its Serve returns.
+				synctest.Wait()
 				if err := dialFrom(t, ln, "192.0.2.2"); err != nil {
 					t.Errorf("another source refused: %v", err)
 				}
