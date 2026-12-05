@@ -123,6 +123,11 @@ err = pub.Publish(values)   // state change: stNum+1, sqNum 0, schedule restarts
   increments (wrapping from 2^32-1 to 1), sqNum restarts at 0 and counts
   retransmissions (wrapping to 1). `InitialStNum` sets the first stNum;
   `SetEnabled(true)` after a disable restarts at stNum 1 (7-2 18.2.3.6).
+- **T increases with the states.** The T of a new state is the time it
+  was made, decided in the order of the states: when that time is not
+  after the T of the state before on the UtcTime grid (2^-24 s), as when
+  two calls sample the time in the other order than they make their
+  states or the clock goes back, the new T is the T before plus 2^-24 s.
 - **Configuration ranges** (`ErrInvalidConfig`): `Dst` must have the
   multicast bit (8-1 Table 12); GocbRef and DatSet at most 129 octets, an
   explicit GoID at most 65 (8-1 18.1.2.5.2; the default GoID, the
@@ -204,7 +209,7 @@ Supervision is per stream (source MAC, APPID, gocbRef):
 | `EventSqNumGap` | sqNum skipped retransmissions |
 | `EventDuplicate` | same stNum and sqNum again |
 | `EventOutOfOrder` | an older stNum/sqNum |
-| `EventRestart` | publisher restart: stNum went back to 1, or stNum/sqNum did not advance (or stNum went down) while `T` is newer than that of the last accepted state (7-2 18.2.3.5: T only changes with a new state); a frame with an older `T` is reordering |
+| `EventRestart` | publisher restart: stNum went back to 0 or 1, or stNum/sqNum did not advance (or stNum went down), while `T` is after that of the last accepted state (7-2 18.2.3.5: T only changes with a new state); with an older or equal `T` the frame is out of order (`EventOutOfOrder`, not delivered as a new state) |
 | `EventInvalid` | validation failed |
 | `EventSupervision` | the stream status changed |
 

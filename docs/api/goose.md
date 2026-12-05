@@ -549,8 +549,9 @@ const (
 	EventOutOfOrder
 
 	// EventRestart reports that the publisher restarted: stNum went
-	// back to 0 or 1, or stNum/sqNum did not advance but T is newer than
+	// back to 0 or 1, or stNum/sqNum did not advance, and T is after
 	// that of the last accepted state. The message is also delivered.
+	// With an older or equal T such a message is [EventOutOfOrder].
 	EventRestart
 
 	// EventInvalid reports a message that failed validation; Event.Err
@@ -965,6 +966,8 @@ func (p *Publisher) Publish(values []*mms.Value) error
 ```
 
 Publish starts a new state with the given dataset values: stNum is incremented (rolling over to 1), sqNum reset to 0, T set to now, and the message queued for the Transport at once. The retransmission curve restarts.
+
+T increases strictly with the states: when the time sampled for a new state is not after the T of the state before it on the UtcTime grid (2^-24 s), as when two calls sample the time in the other order than they make their states, or the clock goes back, the new state's T is that T plus 2^-24 s.
 
 The number of values and their types must match the previous state (or PublisherConfig.Values); otherwise Publish fails with ErrInvalidValue and nothing is sent. The values are deep-copied.
 

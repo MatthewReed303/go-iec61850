@@ -54,8 +54,9 @@ const (
 	EventOutOfOrder
 
 	// EventRestart reports that the publisher restarted: stNum went
-	// back to 0 or 1, or stNum/sqNum did not advance but T is newer than
+	// back to 0 or 1, or stNum/sqNum did not advance, and T is after
 	// that of the last accepted state. The message is also delivered.
+	// With an older or equal T such a message is [EventOutOfOrder].
 	EventRestart
 
 	// EventInvalid reports a message that failed validation; Event.Err
@@ -1100,9 +1101,10 @@ func (sub *Subscription) processLocked(f *Frame, now time.Time, o *observations)
 				st.sup.SqNumGaps++
 				extra = append(extra, EventSqNumGap)
 			}
-		case p.StNum <= 1 && prevSt > 1 && !p.T.Before(st.lastT):
-			// A reset to stNum 0/1 with a T no older than the last
-			// state is a restart; an older T is a late frame.
+		case p.StNum <= 1 && prevSt > 1 && p.T.After(st.lastT):
+			// A reset to stNum 0/1 with a T after that of the last
+			// state is a restart; an older or equal T is a late frame
+			// (T increases with the states, 7-2 18.2.3.5).
 			st.sup.Restarts++
 			extra = append(extra, EventRestart)
 			newState = true

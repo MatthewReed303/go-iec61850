@@ -1,5 +1,33 @@
 # go-iec61850 Releases
 
+## v1.34.1
+
+**Date:** 2026-12-05
+**Previous release:** v1.34.0
+
+GOOSE state order and time stamps. The T of a GOOSE publisher's states increases strictly with stNum. The subscriber takes a lower stNum for a publisher restart only when its T is after that of the last accepted state. No exported identifier is added, removed or changed (gorelease).
+
+### Fixed
+
+- **The T of a new GOOSE state could be older than that of the state before.** `Publish`, `SetFlags`, `SetEnabled` and `Run`'s initial state sample the time before they take the publisher's lock (since v1.32.0), so two of them could make their states in the other order than they sampled the time. The state with the higher stNum then carried the older T, and a subscriber that received a delayed or repeated frame of the earlier state after the later one took it for a restart and delivered it as a new state. T is now decided under the lock in the order of the states: when the sampled time is not after the T before on the UtcTime grid (2^-24 s), the new T is that T plus 2^-24 s. The clock is still read without the lock.
+- **The GOOSE subscriber took a lower stNum with an equal T for a restart.** A frame whose stNum went back to 0 or 1 after a stNum above 1 was a restart when its T was not older than that of the last accepted state. It is now a restart only when its T is after it (`EventRestart`, also for a lower stNum above 1 and for an equal stNum, as before), and otherwise out of order (`EventOutOfOrder`, counted in `OutOfOrder`, not delivered as a new state). A publisher that restarts stamps its first state with a later T.
+
+### Documentation
+
+- GOOSE.md: T increases with the states; `EventRestart` needs a later T. `Publisher.Publish`, `EventRestart`. docs/api regenerated.
+
+### Testing
+
+- `TestStateOrder_TimeSampledInOtherOrder`: the initial state and a `Publish` that sampled the time first: the second state has the later T, and a later copy of the first state's frame is counted out of order, not delivered.
+- `TestStateOrder_LowerStNumSameT`: stNum 1, 2, then 1 again with the same T: the states 1 and 2 are delivered, the last frame is out of order.
+- `TestStateOrder_RGOOSEDelayedSPDU`: over R-GOOSE, a frame of the first state that arrives after the second state is counted out of order, not delivered as a new state.
+- `TestStateOrder_ConcurrentPublish`: `Publish` on 8 goroutines at once: T increases strictly with stNum on the wire.
+- `TestStateTime`: the T of a new state on the UtcTime grid, across a second.
+- `TestSubscriberSequenceSupervision`: stNum 1 with the T of the last state is out of order; with a later T it is a restart.
+- `TestChaosLossReorderDuplicate` no longer fails intermittently ("state went backwards").
+
+---
+
 ## v1.34.0
 
 **Date:** 2026-12-05
