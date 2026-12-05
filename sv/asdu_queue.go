@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/otfabric/go-iec61850/internal/goid"
+	"github.com/otfabric/go-iec61850/internal/oncall"
 )
 
 // DefaultASDUQueue is the default of SubscriptionConfig.ASDUQueue: the
@@ -51,8 +51,8 @@ type asduQueue struct {
 	wake    chan struct{} // a frame was queued, or the queue was closed
 	timer   *time.Timer   // the idle exit; only the goroutine uses it
 
-	stopped atomic.Bool   // set by close: no further OnASDU call starts
-	id      atomic.Uint64 // the delivery goroutine, for a Close from OnASDU
+	stopped atomic.Bool  // set by close: no further OnASDU call starts
+	self    oncall.Group // the delivery goroutine, for a Close from OnASDU
 
 	// Delivery-goroutine state; a goroutine restarted after a Goexit
 	// takes it over (the go statement orders the accesses).
@@ -195,8 +195,10 @@ func (sl *asduSlot) fill(f *Frame) {
 // further OnASDU call and drops what is queued. A call of
 // runtime.Goexit ends it: the call is counted in CallbacksRecovered and
 // a new goroutine goes on with the next ASDU.
-func (q *asduQueue) run() {
-	q.id.Store(goid.ID())
+func (q *asduQueue) run() { oncall.Run(oncall.ASDU, &q.self, q.deliver) }
+
+// deliver is the body of run.
+func (q *asduQueue) deliver() {
 	returned := false
 	defer func() {
 		if !returned {
@@ -263,9 +265,13 @@ func (q *asduQueue) close() {
 	signal(q.wake)
 }
 
-// wait waits for the delivery goroutine to end, until ctx is done. It
-// does not wait when called from OnASDU. Once the queue is closed the
-// goroutine ends when the OnASDU call in progress, if any, returns.
+// wait waits for the delivery goroutine to end, until ctx is done and at
+// most 5 s; a wait that ends first is counted in CloseAbandoned. It does
+// not wait when called from OnASDU; called from the OnASDU of another
+// subscription while this one delivers, it cannot tell the two apart and
+// does not wait either, counted in CloseAbandoned. Once the queue is
+// closed the goroutine ends when the OnASDU call in progress, if any,
+// returns.
 func (q *asduQueue) wait(ctx context.Context) error {
 	q.mu.Lock()
 	if !q.running {
@@ -277,16 +283,20 @@ func (q *asduQueue) wait(ctx context.Context) error {
 	}
 	idle := q.idleCh
 	q.mu.Unlock()
-	if goid.ID() == q.id.Load() {
+	switch oncall.Self(oncall.ASDU, &q.self) {
+	case oncall.Own:
 		return nil
-	}
-	select {
-	case <-idle:
-		return nil
-	case <-ctx.Done():
+	case oncall.Maybe:
 		q.sub.closeAbandoned.Add(1)
-		return ctx.Err()
+		return nil
+	case oncall.Elsewhere:
+		// Not recognised as one of the caller's own: wait, bounded, below.
 	}
+	if err := oncall.Wait(ctx, idle); err != nil {
+		q.sub.closeAbandoned.Add(1)
+		return err
+	}
+	return nil
 }
 
 // idle reports whether no frame is queued or being delivered.

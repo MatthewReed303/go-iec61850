@@ -2008,7 +2008,10 @@ type SubscriptionCounters struct {
 	CallbacksRecovered uint64
 
 	// CloseAbandoned counts the closes of the subscription that stopped
-	// waiting for an OnASDU call in progress at DefaultCloseTimeout.
+	// waiting for an OnASDU call in progress at DefaultCloseTimeout (or
+	// the end of the Subscriber's Close context), and those called from
+	// the OnASDU of another subscription while this one delivered, which
+	// do not wait for it. It only grows.
 	CloseAbandoned uint64
 }
 ```

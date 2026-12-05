@@ -218,6 +218,54 @@ func TestDefault_SVCloseBounded(t *testing.T) {
 	}
 }
 
+// C4: a Close called from the OnASDU of another subscription while this
+// one delivers cannot tell the two goroutines apart: it returns at once and
+// counts itself in CloseAbandoned, so that two subscriptions never wait for
+// each other.
+func TestOnASDU_CloseFromAnotherSubscription(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sb, err := NewSubscriber(nil, SubscriberConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered, release := make(chan struct{}), make(chan struct{})
+		var mu sync.Mutex
+		var got []Sample
+		b, err := sb.Subscribe(SubscriptionConfig{OnASDU: heldOnASDU(entered, release, &mu, &got)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb.HandleFrame(frameWith(t, nil, 0))
+		<-entered
+		sa, err := NewSubscriber(nil, SubscriberConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		var once sync.Once
+		a, err := sa.Subscribe(SubscriptionConfig{OnASDU: func(*Sample) {
+			once.Do(func() { done <- b.Close() })
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sa.HandleFrame(frameWith(t, nil, 0))
+		if err := <-done; err != nil {
+			t.Fatalf("b.Close from a's OnASDU = %v, want nil", err)
+		}
+		if c := b.Counters(); c.CloseAbandoned != 1 {
+			t.Errorf("b CloseAbandoned = %d, want 1", c.CloseAbandoned)
+		}
+		if c := a.Counters(); c.CloseAbandoned != 0 {
+			t.Errorf("a CloseAbandoned = %d, want 0", c.CloseAbandoned)
+		}
+		close(release)
+		synctest.Wait()
+		_ = sa.Close()
+		_ = sb.Close()
+	})
+}
+
 // C4: OnASDU may close its subscription and the subscriber: Close does
 // not wait for the call it is made from.
 func TestOnASDU_CloseFromTheCallback(t *testing.T) {

@@ -205,6 +205,34 @@ func TestBackgroundTasks_StopBound(t *testing.T) {
 	})
 }
 
+// stop called on a task of another server, while this server's task
+// runs, cannot tell its caller from this server's task: it waits until
+// one task is left, does not wait for it and counts it as abandoned.
+// stop without a deadline ends at the 5 s bound.
+func TestBackgroundTasks_StopFromAnotherServersTask(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var a, b backgroundTasks
+		release := make(chan struct{})
+		b.start(func(context.Context) { <-release }) // ignores its context
+		synctest.Wait()
+		fromA := make(chan error, 1)
+		a.start(func(context.Context) { fromA <- b.stop(context.Background()) })
+		if err := <-fromA; err != nil {
+			t.Fatalf("b.stop from a's task = %v, want nil", err)
+		}
+		if n := b.abandoned.Load(); n != 1 {
+			t.Errorf("b abandoned = %d, want 1", n)
+		}
+		start := time.Now()
+		if err := b.stop(context.Background()); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 5*time.Second {
+			t.Errorf("stop(context.Background()) with a held task = %v after %v, want DeadlineExceeded at 5s", err, time.Since(start))
+		}
+		close(release)
+		b.waitIdle()
+		a.waitIdle()
+	})
+}
+
 // C4: Close called from a time-activated operate's OnOperate or
 // CheckSynchro, which run on a background task after operTm, returns.
 func TestClose_FromTimeActivatedCallbacks(t *testing.T) {

@@ -20,7 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/otfabric/go-iec61850/internal/goid"
+	"github.com/otfabric/go-iec61850/internal/oncall"
 )
 
 // Stats counts the observations of one or more lanes.
@@ -35,8 +35,11 @@ type Stats struct {
 	Recovered uint64
 	// Exited is the number of calls that called runtime.Goexit.
 	Exited uint64
-	// Abandoned is the number of Close calls that stopped waiting for
-	// the lane because their context ended first.
+	// Abandoned is the number of Close calls that stopped waiting for the
+	// lane because their context or the wait's bound (5 s) ended first,
+	// of Flush calls that stopped at the bound, and of Close and Flush
+	// calls on a goroutine of another lane while this lane delivered,
+	// which do not wait for it. It only grows.
 	Abandoned uint64
 }
 
@@ -71,8 +74,7 @@ type Lane[T any] struct {
 	taken    uint64    // observations taken off the ring so far
 	barriers []barrier // Flush calls waiting for taken to reach a count
 
-	id    atomic.Uint64 // the delivering goroutine
-	idBuf [64]byte      // goid.Into's scratch space, used by the delivering goroutine
+	self oncall.Group // the delivering goroutine
 
 	delivered, dropped, recovered, exited, abandoned atomic.Uint64
 }
@@ -91,7 +93,7 @@ type barrier struct {
 // observations waiting.
 func New[T any](size int, deliver func(T), onPanic func(any, []byte), onExit func()) *Lane[T] {
 	q := &Lane[T]{size: size, deliver: deliver, onPanic: onPanic, onExit: onExit}
-	q.run = q.loop
+	q.run = func() { oncall.Run(oncall.Lane, &q.self, q.loop) }
 	return q
 }
 
@@ -156,37 +158,58 @@ func (q *Lane[T]) Stats() Stats {
 }
 
 // Flush waits until every observation queued before the call has been
-// delivered or dropped, or until ctx is done, and then returns ctx's
-// error. Called from the lane's goroutine it returns nil at once: it
-// would wait for itself.
+// delivered or dropped, or until ctx is done or 5 s have passed: then it
+// returns ctx's error or context.DeadlineExceeded, and counts itself in
+// Abandoned at the 5 s. Called from the lane's goroutine it returns
+// nil at once: it would wait for itself. Called from the goroutine of
+// another lane while this one delivers, it cannot tell the two apart: it
+// returns nil at once and counts itself in Abandoned.
 func (q *Lane[T]) Flush(ctx context.Context) error {
 	q.mu.Lock()
 	if q.taken == q.accepted && !q.running {
 		q.mu.Unlock()
 		return nil
 	}
-	if goid.ID() == q.id.Load() {
+	if q.skip() {
 		q.mu.Unlock()
 		return nil
 	}
 	b := barrier{at: q.accepted, done: make(chan struct{})}
 	q.barriers = append(q.barriers, b)
 	q.mu.Unlock()
-	select {
-	case <-b.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	atBound, err := oncall.WaitBound(ctx, b.done)
+	if atBound {
+		q.abandoned.Add(1) // the bound, not the caller's context
 	}
+	return err
+}
+
+// skip reports whether a Flush or Close is called on the lane's goroutine
+// and must not wait for it; a goroutine that may be another lane's is
+// counted in Abandoned.
+func (q *Lane[T]) skip() bool {
+	switch oncall.Self(oncall.Lane, &q.self) {
+	case oncall.Own:
+		return true
+	case oncall.Maybe:
+		q.abandoned.Add(1)
+		return true
+	case oncall.Elsewhere:
+		// Not recognised as one of the caller's own: the caller waits.
+	}
+	return false
 }
 
 // Close makes Put drop further observations and waits, until ctx is
-// done, for the goroutine to deliver those already queued and end. When
-// ctx ends first, the goroutine drops what is still queued (counted)
-// and ends once the call in progress returns; Close counts itself in
-// Abandoned and returns ctx's error. Called from the lane's goroutine it
-// returns nil at once: the goroutine delivers what is queued after the
-// call returns.
+// done and at most 5 s, for the goroutine to deliver those already
+// queued and end. When ctx or the 5 s end first, the goroutine drops what
+// is still queued (counted) and ends once the call in progress returns;
+// Close counts itself in Abandoned and returns ctx's error or
+// context.DeadlineExceeded. Called from the lane's goroutine it returns
+// nil at once: the goroutine delivers what is queued after the call
+// returns. Called from the goroutine of another lane while this one
+// delivers, it returns nil at once as well and counts itself in
+// Abandoned.
 func (q *Lane[T]) Close(ctx context.Context) error {
 	q.mu.Lock()
 	q.closed = true
@@ -199,19 +222,17 @@ func (q *Lane[T]) Close(ctx context.Context) error {
 	}
 	idle := q.idle
 	q.mu.Unlock()
-	if goid.ID() == q.id.Load() {
+	if q.skip() {
 		return nil
 	}
-	select {
-	case <-idle:
-		return nil
-	case <-ctx.Done():
+	if err := oncall.Wait(ctx, idle); err != nil {
 		q.mu.Lock()
 		q.discard = true
 		q.mu.Unlock()
 		q.abandoned.Add(1)
-		return ctx.Err()
+		return err
 	}
+	return nil
 }
 
 // Shut makes Put drop further observations; those already queued are
@@ -258,7 +279,6 @@ func (q *Lane[T]) stoppedLocked() {
 }
 
 func (q *Lane[T]) loop() {
-	q.id.Store(goid.Into(&q.idBuf))
 	normal := false
 	defer func() {
 		if normal {

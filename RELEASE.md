@@ -5,19 +5,38 @@
 **Date:** 2026-12-05
 **Previous release:** v1.32.0
 
-go-mms v1.19.0. The client's control results are taken with go-mms report watches instead of the report interceptor, which go-mms v1.19.0 runs on its report delivery goroutine. No API change.
+Bumps go-mms to v1.21.1 (go-mms v1.20.0 fixed GHSA-933x-v2w2-8wqf) and go-cotp to v1.4.4, and adapts the client's control results to go-mms. The library's waits for its own callback goroutines no longer identify goroutines by reading their stacks. No API change (gorelease: compatible).
 
 ### Changed
 
-- **Dependency: go-mms v1.19.0.**
-- **Control results are watched.** A control write (`Operate`, `Select`, `SelectWithValue`, `Cancel`) opens a go-mms report watch on the VMD `LastApplError` before the write; the LastApplError sent ahead of a negative response (IEC 61850-8-1 20.11) is in the watch when the response returns, matched by control object and ctlNum on the caller's goroutine. `OperateWait` watches the control's `Oper` for its CommandTermination. Both reach the caller while a report callback holds the delivery goroutine.
-- **Unwatched control reports** (a CommandTermination without an `OperateWait`, a LastApplError of no pending write) reach the client's report handler on the delivery goroutine, update `ReadLastApplError` and are not dispatched to a report control block.
-- **`Server.Shutdown` of the MMS server** waits for go-mms's own handlers at most go-mms's `ServerOptions.DrainTimeout` (5 s by default); go-iec61850's `Server.Shutdown` and `ListenAndServe` were already bounded and counted in v1.32.0 (`ConnectionsAbandoned`).
+- **Dependencies: go-mms v1.21.1** (from v1.18.0) **and go-cotp v1.4.4** (from v1.4.2). Inherited behaviour, see go-mms's notes for v1.19.0 to v1.21.1:
+  - The MMS server's records and `SecurityEvents` reach the application on a goroutine of the server.
+  - An `iso.Listener` hands its log records and security events to the application on a goroutine of its own.
+  - The MMS server's `Shutdown` waits for its handlers at most `ServerOptions.DrainTimeout` (5 s by default). go-iec61850's `Server.Shutdown` and `ListenAndServe` were already bounded and counted in v1.32.0 (`ConnectionsAbandoned`).
+  - A client `Transport.Send` is bounded by `DialOptions.SendTimeout` (5 s by default).
+  - The MMS server calls its `Metrics` on a goroutine of the server, after the event.
+  - The MMS client's `Close` waits for a report callback that is running, within its context and `DialOptions.DrainTimeout` (5 s by default), and delivers what is queued behind it.
+- **Control results are watched.** go-mms now runs its report interceptor on its report delivery goroutine, so the client takes control results with go-mms report watches instead:
+  - A control write (`Operate`, `Select`, `SelectWithValue`, `Cancel`) opens a report watch on the VMD `LastApplError` before the write. The LastApplError sent ahead of a negative response (IEC 61850-8-1 20.11) is in the watch when the response returns, and is matched by control object and ctlNum on the caller's goroutine.
+  - `OperateWait` watches the control's `Oper` for its CommandTermination.
+  - Both reach the caller while a report callback holds the delivery goroutine.
+- **Unwatched control reports**, such as a CommandTermination without an `OperateWait` or a LastApplError of no pending write, reach the client's report handler on the delivery goroutine. They update `ReadLastApplError` and are not dispatched to a report control block.
+- **Waits for the library's callback goroutines.** The observation lanes, callback queues, SV `OnASDU` and GOOSE `Handler` goroutines, the connection goroutines of `ListenAndServe` and the background tasks of controls now tell whether a `Close`, `Flush`, `Shutdown` or `Wait` is called on one of their own goroutines from the call stack (`runtime.Callers`), not from goroutine identifiers. Two behaviours follow:
+  - A `Close`, `Flush` or `Shutdown` called from a callback of another instance of the same kind, while this instance's goroutine runs (for example, from the `Handler` of one GOOSE subscription, `CloseContext` of another subscription whose `Handler` runs), cannot tell the two goroutines apart. It does not wait for this instance's goroutine and counts the call as abandoned (`CloseAbandoned`, `ObservationsAbandoned`, `ConnectionsAbandoned`). Before, it waited, within its bound where it had one. Two such callbacks can no longer wait for each other.
+  - `goose.Subscription.CloseContext` waits for the `Handler` at most `DefaultCloseTimeout` (5 s) whatever its context, as `Close` does. It then returns `context.DeadlineExceeded` and counts `CloseAbandoned`. Before, it waited until its context ended.
 
 ### Testing
 
-- `TestControl_ResultsWhileReportHandlerHeld`: with the report handler held by an unwatched CommandTermination, a refused `OperateWait` carries its LastApplError and an `OperateWait` receives its CommandTermination.
+- `TestNoGoroutineIdentity`: no non-test code of the module reads goroutine stacks with `runtime.Stack`, and none imports a goroutine-identity package.
+- internal/oncall: the trampolines are pinned as frames of their own under the default inlining and with `-gcflags=all=-l`; the frame walk reaches a trampoline 5000 frames down; `Wait` and `WaitAllBut` end at their context and at the 5 s bound.
+- Calls from another instance's callback return at once and are counted: `TestLane_FlushAndCloseFromAnotherLane`, `TestQueue_WaitFromAnotherQueue`, `TestOnASDU_CloseFromAnotherSubscription`, `TestSubscription_CloseContext/from_another_subscription's_Handler`, `TestWaitServedConns_FromConnectionGoroutines`, `TestBackgroundTasks_StopFromAnotherServersTask`.
+- Bounds without a deadline: `TestLane_FlushBoundWithoutDeadline`, `TestSubscription_CloseContext/held_Handler,_no_deadline`.
+- `TestControl_ResultsWhileReportHandlerHeld`: with the report handler held by an unwatched CommandTermination, a refused `OperateWait` carries its LastApplError, and an `OperateWait` receives its CommandTermination.
 - `TestTermination_ByCtlNum`, control_lastapplerror_test.go: the decoding and matching of watched reports.
+- control_watch_test.go: a control write and an `OperateWait` after the association ended, an `Oper` name that is no MMS Identifier, the end of the wait for a CommandTermination at a closed watch and at `Close`.
+- `TestReportBuffer_SynchronousOptionIgnored` no longer reports the RCB's lock as held by `Append`'s caller when another goroutine held it for a moment (the probe was a `TryLock`, an intermittent failure).
+
+---
 
 ## v1.32.0
 

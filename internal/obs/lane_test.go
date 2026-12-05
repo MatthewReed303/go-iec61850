@@ -290,3 +290,68 @@ func TestLane_PutAllocatesNothing(t *testing.T) {
 		t.Fatalf("%v allocations per Put", n)
 	}
 }
+
+// Flush and Close called on the goroutine of another lane while this lane
+// delivers cannot tell that goroutine from this lane's own: they return at
+// once and count themselves in Abandoned, so that two lanes never wait
+// for each other.
+func TestLane_FlushAndCloseFromAnotherLane(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &recorder{hold: 1, release: make(chan struct{})}
+		b := New(4, r.deliver, nil, nil)
+		b.Put(1)
+		synctest.Wait() // b delivers 1 and holds
+		results := make(chan [2]error, 1)
+		a := New(4, func(int) {
+			results <- [2]error{b.Flush(context.Background()), b.Close(context.Background())}
+		}, nil, nil)
+		a.Put(0)
+		got := <-results
+		if got != [2]error{nil, nil} {
+			t.Fatalf("Flush, Close of b from a's goroutine = %v, want nil, nil", got)
+		}
+		if n := b.Stats().Abandoned; n != 2 {
+			t.Fatalf("b Abandoned = %d, want 2", n)
+		}
+		if n := a.Stats().Abandoned; n != 0 {
+			t.Fatalf("a Abandoned = %d, want 0", n)
+		}
+		close(r.release)
+		if err := b.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// A Flush without a deadline stops at the bound (5 s) and counts itself
+// in Abandoned; one that ends at its own context does not.
+func TestLane_FlushBoundWithoutDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &recorder{hold: 1, release: make(chan struct{})}
+		q := New(4, r.deliver, nil, nil)
+		q.Put(1)
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := q.Flush(ctx); !errors.Is(err, context.DeadlineExceeded) || q.Stats().Abandoned != 0 {
+			t.Fatalf("Flush at its context = %v, Abandoned %d; want DeadlineExceeded, 0", err, q.Stats().Abandoned)
+		}
+		start := time.Now()
+		if err := q.Flush(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Flush(context.Background()) with a held call = %v", err)
+		}
+		if d := time.Since(start); d != 5*time.Second {
+			t.Fatalf("Flush waited %v, want the 5 s bound", d)
+		}
+		if n := q.Stats().Abandoned; n != 1 {
+			t.Fatalf("Abandoned = %d, want 1", n)
+		}
+		close(r.release)
+		if err := q.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

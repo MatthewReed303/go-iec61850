@@ -15,8 +15,8 @@ import (
 
 	"github.com/otfabric/go-mms"
 
-	"github.com/otfabric/go-iec61850/internal/goid"
 	"github.com/otfabric/go-iec61850/internal/obs"
+	"github.com/otfabric/go-iec61850/internal/oncall"
 	"github.com/otfabric/go-iec61850/internal/servermodel"
 	"github.com/otfabric/go-iec61850/scl"
 )
@@ -118,8 +118,11 @@ type Server struct {
 	maxConns int
 
 	// Counters of Stats.
-	connsRefused         atomic.Uint64
-	connsAbandoned       atomic.Uint64
+	connsRefused   atomic.Uint64
+	connsAbandoned atomic.Uint64
+	// connGoroutines are the connection goroutines of ListenAndServe, so
+	// that a Shutdown called on one of them does not wait for itself.
+	connGoroutines       oncall.Group
 	reportStageOverflows atomic.Uint64
 
 	// cb calls application code under a recover and counts the calls
@@ -147,10 +150,7 @@ type Server struct {
 
 // servedConn is one connection goroutine of [Server.ListenAndServe].
 type servedConn struct {
-	// goroutine identifies it, so that a Shutdown called from code that
-	// runs on it (a handler, the Authorizer) does not wait for itself.
-	goroutine atomic.Uint64
-	done      chan struct{} // closed when the goroutine returns
+	done chan struct{} // closed when the goroutine returns
 	// abandoned is set when Shutdown or ListenAndServe stopped waiting
 	// for the goroutine; it is counted once.
 	abandoned atomic.Bool
@@ -1062,32 +1062,43 @@ const shutdownBudget = 5 * time.Second
 // waitServedConns waits until the connection goroutines of ListenAndServe
 // have returned, except the one it is called on, or until ctx ends, when
 // it returns ctx's error.
+//
+// Called on a connection goroutine of the server (Shutdown from a
+// handler or the Authorizer), it waits until at most one still runs: its
+// own. When it cannot tell that the goroutine is one of this server's
+// (another server's connection goroutines run too), the one left is
+// counted in ConnectionsAbandoned and ListenAndServe stops waiting for
+// it.
 func (s *Server) waitServedConns(ctx context.Context) error {
-	self := goid.ID()
+	where := oncall.Self(oncall.Conn, &s.connGoroutines)
 	s.lnMu.Lock()
 	pending := make([]*servedConn, 0, len(s.conns))
 	for sc := range s.conns {
-		if sc.goroutine.Load() != self {
-			pending = append(pending, sc)
-		}
+		pending = append(pending, sc)
 	}
 	s.lnMu.Unlock()
-	for i, sc := range pending {
-		select {
-		case <-sc.done:
-		case <-ctx.Done():
-			// The goroutines still running are held by application code
-			// (a handler, the Authorizer) that ignores its context: they
-			// are counted, and ListenAndServe stops waiting for them.
-			for _, rest := range pending[i:] {
-				s.abandonConn(rest)
-			}
-			ch := s.gaveUp()
-			s.gaveUpOnce.Do(func() { close(ch) })
-			return ctx.Err()
-		}
+	keep := 0
+	if where != oncall.Elsewhere {
+		keep = 1
 	}
-	return nil
+	dones := make([]<-chan struct{}, len(pending))
+	for i, sc := range pending {
+		dones[i] = sc.done
+	}
+	open, err := oncall.WaitAllBut(ctx, dones, keep)
+	if err == nil && (len(open) == 0 || where == oncall.Own) {
+		return nil
+	}
+	// The goroutines still running are held by application code (a
+	// handler, the Authorizer) that ignores its context, or may be
+	// another server's caller: they are counted, and ListenAndServe stops
+	// waiting for them.
+	for _, i := range open {
+		s.abandonConn(pending[i])
+	}
+	ch := s.gaveUp()
+	s.gaveUpOnce.Do(func() { close(ch) })
+	return err
 }
 
 // MMS returns the underlying MMS server for advanced configuration
@@ -1298,9 +1309,8 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 			}
 		}
 		served.Add(1)
-		go func() {
+		go oncall.Run(oncall.Conn, &s.connGoroutines, func() {
 			defer served.Done()
-			sc.goroutine.Store(goid.ID())
 			defer func() {
 				s.lnMu.Lock()
 				delete(s.conns, sc)
@@ -1311,7 +1321,7 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 			if serveErr := s.Serve(connCtx, transport); serveErr != nil {
 				s.logger.Debug("iec61850: connection closed", "error", serveErr)
 			}
-		}()
+		})
 	}
 }
 

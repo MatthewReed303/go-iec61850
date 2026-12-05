@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-iec61850/internal/callq"
-	"github.com/otfabric/go-iec61850/internal/goid"
+	"github.com/otfabric/go-iec61850/internal/oncall"
 	"github.com/otfabric/go-iec61850/internal/panicval"
 	"github.com/otfabric/go-iec61850/internal/stamp"
 	"github.com/otfabric/go-iec61850/l2"
@@ -285,7 +285,10 @@ type SubscriptionCounters struct {
 	CallbacksRecovered uint64
 
 	// CloseAbandoned counts the [Subscription.CloseContext] calls that
-	// returned at their context while the Handler's goroutine still ran.
+	// returned while the Handler's goroutine still ran: at their context,
+	// at DefaultCloseTimeout, or called from the Handler of another
+	// subscription while this one's Handler ran, which they do not wait
+	// for. It only grows.
 	CloseAbandoned uint64
 }
 
@@ -531,7 +534,7 @@ func (s *Subscriber) Subscribe(cfg SubscriptionConfig) (*Subscription, error) {
 	s.mu.Unlock()
 	if cfg.Handler != nil {
 		sub.handlerDone = make(chan struct{})
-		sub.wg.Go(sub.handleEvents)
+		sub.wg.Go(sub.runHandler)
 	}
 	s.logger.Info("goose: subscription created", "gocbRef", cfg.GocbRef, "dst", cfg.Dst.String(), "appIDs", cfg.AppIDs)
 	return sub, nil
@@ -677,9 +680,9 @@ type Subscription struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
-	// handlerID identifies the goroutine that calls the Handler, so that
-	// a Close called from the Handler does not wait for itself.
-	handlerID atomic.Uint64
+	// handler is the goroutine that calls the Handler, so that a Close
+	// called from the Handler does not wait for itself.
+	handler oncall.Group
 	// handlerDone is closed when the Handler's goroutine has ended after
 	// the event channel was closed; nil without a Handler.
 	handlerDone chan struct{}
@@ -734,18 +737,20 @@ func (sub *Subscription) Counters() SubscriptionCounters {
 	return SubscriptionCounters{StreamsRefused: refused, CallbacksRecovered: sub.recovered.Load(), CloseAbandoned: sub.closeAbandoned.Load()}
 }
 
+// runHandler runs handleEvents on the Handler's goroutine.
+func (sub *Subscription) runHandler() { oncall.Run(oncall.Handler, &sub.handler, sub.handleEvents) }
+
 // handleEvents hands the queued events to the Handler until the queue is
 // closed. A Handler that calls runtime.Goexit ends the goroutine: it is
 // logged and counted in CallbacksRecovered, and a new goroutine hands
 // the next events on.
 func (sub *Subscription) handleEvents() {
-	sub.handlerID.Store(goid.ID())
 	returned := false
 	defer func() {
 		if !returned {
 			sub.recovered.Add(1)
 			sub.s.logger.Error("goose: Handler callback called runtime.Goexit", "gocbRef", sub.cfg.GocbRef)
-			sub.wg.Go(sub.handleEvents)
+			sub.wg.Go(sub.runHandler)
 		}
 	}()
 	for ev := range sub.events {
@@ -832,26 +837,37 @@ func (sub *Subscription) Close() error {
 const DefaultCloseTimeout = 5 * time.Second
 
 // CloseContext is [Subscription.Close] with a bound on the wait for the
-// Handler: it waits for the Handler's goroutine only until ctx is done.
-// It then returns ctx's error and counts the call in
+// Handler: it waits for the Handler's goroutine only until ctx is done,
+// and at most DefaultCloseTimeout whatever ctx (since v1.32.1). It then
+// returns ctx's error or context.DeadlineExceeded and counts the call in
 // SubscriptionCounters.CloseAbandoned; the subscription is closed all the
 // same (no event is queued any more), and the Handler's goroutine hands
 // the events still queued to the Handler and ends once the Handler
 // returns. Called from the Handler, CloseContext returns at once, as
-// Close does. Without a Handler there is nothing to wait for.
+// Close does. Called from the Handler of another subscription while this
+// one's Handler runs, it cannot tell the two apart: it returns at once
+// and counts the call in CloseAbandoned. Without a Handler there is
+// nothing to wait for.
 func (sub *Subscription) CloseContext(ctx context.Context) error {
 	sub.s.remove(sub)
 	sub.shut()
-	if sub.handlerDone == nil || goid.ID() == sub.handlerID.Load() {
+	if sub.handlerDone == nil {
 		return nil
 	}
-	select {
-	case <-sub.handlerDone:
+	switch oncall.Self(oncall.Handler, &sub.handler) {
+	case oncall.Own:
 		return nil
-	case <-ctx.Done():
+	case oncall.Maybe:
 		sub.closeAbandoned.Add(1)
-		return ctx.Err()
+		return nil
+	case oncall.Elsewhere:
+		// Not recognised as one of the caller's own: wait, bounded, below.
 	}
+	if err := oncall.Wait(ctx, sub.handlerDone); err != nil {
+		sub.closeAbandoned.Add(1)
+		return err
+	}
+	return nil
 }
 
 // shut closes the subscription without waiting for the Handler.

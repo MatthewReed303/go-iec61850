@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,8 +15,6 @@ import (
 	"time"
 
 	"github.com/otfabric/go-mms"
-
-	"github.com/otfabric/go-iec61850/internal/goid"
 )
 
 // Tests of the stage of an application ReportBuffer (report_stage.go):
@@ -370,24 +370,56 @@ func TestReportBufferStage_KeepsOrder(t *testing.T) {
 type lockProbeBuffer struct {
 	*MemoryReportBuffer
 	rt       atomic.Pointer[rcbRuntime]
-	caller   atomic.Uint64
 	sameG    atomic.Bool
 	locked   atomic.Bool
 	appended chan struct{}
 }
 
 func (b *lockProbeBuffer) Append(e ReportEntry) []ReportEntry {
-	b.sameG.Store(goid.ID() == b.caller.Load())
+	b.sameG.Store(calledFrom("TestReportBuffer_SynchronousOptionIgnored"))
 	if rt := b.rt.Load(); rt != nil {
-		if rt.mu.TryLock() {
+		// Another goroutine takes the RCB's lock: it gets it unless the
+		// caller holds it while Append runs. A TryLock here would also fail
+		// while another goroutine held the lock for a moment.
+		got := make(chan struct{})
+		go func() {
+			rt.mu.Lock()
+			close(got)
 			rt.mu.Unlock()
+		}()
+		select {
+		case <-got:
 			b.locked.Store(false)
-		} else {
+		case <-time.After(time.Second):
 			b.locked.Store(true)
 		}
 	}
 	b.appended <- struct{}{}
 	return b.MemoryReportBuffer.Append(e)
+}
+
+// calledFrom reports whether a function whose name contains fn is on the
+// calling goroutine's stack, walked until it is exhausted.
+func calledFrom(fn string) bool {
+	pcs := make([]uintptr, 64)
+	for {
+		n := runtime.Callers(1, pcs)
+		if n < len(pcs) {
+			pcs = pcs[:n]
+			break
+		}
+		pcs = make([]uintptr, 2*len(pcs))
+	}
+	frames := runtime.CallersFrames(pcs)
+	for {
+		f, more := frames.Next()
+		if strings.Contains(f.Function, fn) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 // An application buffer is called on the engine's goroutine with no lock
@@ -400,7 +432,6 @@ func TestReportBuffer_SynchronousOptionIgnored(t *testing.T) {
 			buf := &lockProbeBuffer{MemoryReportBuffer: NewMemoryReportBuffer(0, 0), appended: make(chan struct{}, 1)}
 			srv, _, rt := stagedServer(t, buf, ServerOptions{SynchronousReportBuffer: synchronous})
 			buf.rt.Store(rt)
-			buf.caller.Store(goid.ID())
 			srv.SetValue(context.Background(), specModKey, mms.NewInteger(1))
 			select {
 			case <-buf.appended:
