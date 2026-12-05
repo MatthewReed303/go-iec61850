@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MIT
+
+package iec61850
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/otfabric/go-mms"
+)
+
+// A connection goroutine of ListenAndServe held by application code that
+// does not return (an Authorizer, a variable's Read) bounds neither
+// Shutdown nor ListenAndServe (since v1.32.0): Shutdown returns its
+// context's error when the context ends, ListenAndServe returns at once
+// after it, or 5 s after its own context ended when Close was called
+// instead, and the goroutine is counted in ConnectionsAbandoned. Close
+// returns within its 5 s. The times are the fake time of the synctest
+// bubble.
+func TestConnectionHeld_CloseAndShutdownBounded(t *testing.T) {
+	for _, held := range []string{"Authorizer", "variable Read"} {
+		for _, closer := range []string{"Shutdown", "Close"} {
+			t.Run(held+"/"+closer, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					h := newHoldCalls()
+					defer h.open()
+					opts := ServerOptions{}
+					if held == "Authorizer" {
+						opts.Authorize = func(_ context.Context, req AuthorizationRequest) error {
+							if req.Service == ACSIGetDataValues {
+								h.hold()
+							}
+							return nil
+						}
+					}
+					model, err := NewServerModelFromSCL(specControlSCL(t, specCF{}), "InteropIED", "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					srv, err := NewServer(model, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					item := mms.ItemID("GGIO1$ST$DPCSO1$stVal")
+					if held == "variable Read" {
+						item = "HeldVariable"
+						if err := srv.MMS().RegisterVariable(mms.Variable{
+							Name:     mms.ObjectName{Scope: mms.ObjectScopeDomain, Domain: ctlLD, ItemID: item},
+							TypeSpec: mms.TypeSpec{Type: mms.ValueTypeInteger, Size: 32},
+							Read: func(context.Context) (*mms.Value, error) {
+								h.hold()
+								return mms.NewInteger(1), nil
+							},
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					ln := newClosingListener()
+					lctx, cancelServe := context.WithCancel(context.Background())
+					defer cancelServe()
+					served := make(chan error, 1)
+					go func() { served <- srv.ListenAndServe(lctx, ln) }()
+
+					_, mc, err := associate(t, ln)
+					if err != nil {
+						t.Fatal(err)
+					}
+					go func() {
+						_, _ = mc.Read(context.Background(), mms.ReadRequest{DomainID: ctlLD, ItemID: item})
+					}()
+					<-h.entered
+
+					const limit = 2 * time.Second
+					start := time.Now()
+					if closer == "Shutdown" {
+						ctx, cancel := context.WithTimeout(context.Background(), limit)
+						defer cancel()
+						if err := srv.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+							t.Errorf("Shutdown with the %s held = %v, want %v", held, err, context.DeadlineExceeded)
+						}
+						if d := time.Since(start); d > limit {
+							t.Errorf("Shutdown took %v, want at most %v", d, limit)
+						}
+					} else {
+						cancelServe()
+						srv.Close()
+						if d := time.Since(start); d > closeTaskBudget {
+							t.Errorf("Close took %v, want at most %v", d, closeTaskBudget)
+						}
+					}
+					select {
+					case err := <-served:
+						want := mms.ErrServerClosed
+						if closer == "Close" {
+							want = context.Canceled
+						}
+						if !errors.Is(err, want) {
+							t.Errorf("ListenAndServe = %v, want %v", err, want)
+						}
+					case <-time.After(closeTaskBudget + time.Second):
+						t.Fatalf("ListenAndServe did not return with the %s held", held)
+					}
+					if d := time.Since(start); d > closeTaskBudget {
+						t.Errorf("ListenAndServe returned %v after %s, want at most %v", d, closer, closeTaskBudget)
+					}
+					if n := srv.Stats().ConnectionsAbandoned; n != 1 {
+						t.Errorf("ConnectionsAbandoned = %d, want 1", n)
+					}
+					// A later Shutdown counts the goroutine once.
+					ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+					defer cancel2()
+					_ = srv.Shutdown(ctx2)
+					if n := srv.Stats().ConnectionsAbandoned; n != 1 {
+						t.Errorf("ConnectionsAbandoned after a second Shutdown = %d, want 1", n)
+					}
+
+					// Once the held call returns, the goroutine ends and a
+					// Shutdown returns nil.
+					h.open()
+					ctx3, cancel3 := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel3()
+					if err := srv.Shutdown(ctx3); err != nil {
+						t.Errorf("Shutdown after the release = %v", err)
+					}
+					_ = ln.Close()
+				})
+			})
+		}
+	}
+}
+
+// A connection goroutine that returned before Shutdown or ListenAndServe
+// stopped waiting is not counted as abandoned.
+func TestConnectionHeld_ReturnedNotAbandoned(t *testing.T) {
+	model, err := NewServerModelFromSCL(specControlSCL(t, specCF{}), "InteropIED", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(model, ServerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+	sc := &servedConn{done: make(chan struct{})}
+	close(sc.done)
+	srv.abandonConn(sc)
+	if n := srv.Stats().ConnectionsAbandoned; n != 0 {
+		t.Errorf("ConnectionsAbandoned after a returned goroutine = %d, want 0", n)
+	}
+}

@@ -206,14 +206,20 @@ func (s ACSIService) String() string {
 //
 // It runs on the goroutine of the association's [Server.Serve]: while it
 // runs, that association's next request waits and the other associations
-// go on. A control being decided stays in its state meanwhile (Selecting
-// for a select; Testing or WaitActivation for an operate), so other
-// associations' commands for it are refused as the control model says.
-// ctx is the request's context ([mms.ServerConnFromContext],
+// go on. A control service is decided on receipt, before the control
+// leaves its state (IEC 61850-7-2:2010 20.2.1, 20.2.2 a), 20.3.3 a),
+// 20.4 a)): while the decision runs, the control stays as it was and the
+// other associations' commands for it are carried out or refused as if
+// the request had not arrived (since v1.32.0; before, the control was
+// Selecting, Testing or WaitActivation meanwhile, and the other
+// associations' commands were refused). An Operate the Authorizer refuses
+// to the client that holds an SBO selection ends that selection. ctx is
+// the request's context ([mms.ServerConnFromContext],
 // [mms.InvokeIDFromContext]); it carries no deadline of the library's and
 // ends when the association ends. A decision that blocks grants nothing
-// and holds the association, its MaxConnections place and, for a control,
-// that control until it returns or [Server.Shutdown]'s context ends. It
+// and holds the association and its MaxConnections place until it
+// returns; [Server.Shutdown] stops waiting for it when its context ends
+// and counts the connection in [ServerStats].ConnectionsAbandoned. It
 // must not call Shutdown except in a new goroutine: Shutdown waits for the
 // request.
 //

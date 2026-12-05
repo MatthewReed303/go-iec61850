@@ -1468,7 +1468,11 @@ observer is counted in `CallbacksRecovered` and ends that call only.
 
 The Authorizer is asked once per variable of a Read or Write, once per
 control service and once per other confirmed MMS request, after the
-server's own checks and before the effect; it can only refuse. A panic
+server's own checks and before the effect; it can only refuse. A control
+service is decided before the control leaves its state (since v1.32.0):
+while the Authorizer runs, other associations' commands for that control
+are served as if the request had not arrived, and the state is checked
+again once it allows. A panic
 refuses, `runtime.Goexit` refuses and ends the association, and an allow
 after the association ended, `Close` or `Shutdown` refuses with
 `ErrDecisionEnded`. Unset, the request path allocates as before.
@@ -1501,6 +1505,7 @@ type ServerStats struct {
     CallbacksRecovered uint64 // calls of application code that did not return normally
     ReportBufferStageOverflows uint64 // report entries lost to a full ReportBufferStage (since v1.29.0)
     LogRecordsDropped  uint64 // log records the full log queue dropped (since v1.32.0)
+    ConnectionsAbandoned  uint64 // connection goroutines Shutdown or ListenAndServe stopped waiting for (since v1.32.0)
     ObservationsDropped   uint64 // observer calls not made: full or closed lane (since v1.32.0)
     ObservationsAbandoned uint64 // observer lanes Close or Shutdown stopped waiting for (since v1.32.0)
 }
@@ -1520,7 +1525,11 @@ It returns after the connection goroutines it started have returned
 (their `OnDisconnect` queued, not necessarily called; since v1.32.0):
 when `ctx` ends, after `Shutdown`, and
 after an accept error that is not temporary, which first ends the
-connections it serves.
+connections it serves. A connection goroutine held by application code
+that ignores its context (an `Authorizer`, a variable's `Read`) does not
+hold it beyond a bound (since v1.32.0): after `Shutdown`, once `Shutdown`
+stopped waiting; otherwise at most 5 s. It is counted in
+`ConnectionsAbandoned` and returns on its own.
 
 `MaxConnections` is also the bound on the associations the server holds
 at a time, those of connections given to `Serve` included: `NewServer`

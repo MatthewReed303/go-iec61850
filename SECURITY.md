@@ -199,6 +199,15 @@ the association, writes to read-only FCs. Those refusals are answered on
 the wire; the control refusals are also reported as `SecurityControl` events
 ([OBSERVABILITY.md](OBSERVABILITY.md#security-events)).
 
+A control service the control model would accept is decided by
+`Authorize` before the control leaves its state (IEC 61850-7-2:2010
+20.2.1, 20.2.2 a), 20.3.3 a), 20.4 a): the access authority is determined
+on receipt), and the state is checked again after the decision. While
+the decision runs, and while its `SecurityEvents` observer runs, the
+control is not reserved: a refused request never holds it, and the other
+associations' commands for it are served (since v1.32.0; before, the
+control was Selecting, Testing or WaitActivation meanwhile).
+
 ### Identity
 
 | Identity | Kind | Where |

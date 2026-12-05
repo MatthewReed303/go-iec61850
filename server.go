@@ -107,6 +107,11 @@ type Server struct {
 	// downCh is closed when shutdown is set; it ends the accept backoff
 	// of ListenAndServe. Guarded by lnMu, created on first use.
 	downCh chan struct{}
+	// gaveUpCh is closed when a Shutdown stopped waiting for the
+	// connection goroutines (its context ended): ListenAndServe then
+	// stops waiting for them too. Guarded by lnMu, created on first use.
+	gaveUpCh   chan struct{}
+	gaveUpOnce sync.Once
 
 	// maxConns bounds conns (ServerOptions.MaxConnections, default
 	// filled in).
@@ -114,6 +119,7 @@ type Server struct {
 
 	// Counters of Stats.
 	connsRefused         atomic.Uint64
+	connsAbandoned       atomic.Uint64
 	reportStageOverflows atomic.Uint64
 
 	// cb calls application code under a recover and counts the calls
@@ -141,10 +147,38 @@ type Server struct {
 
 // servedConn is one connection goroutine of [Server.ListenAndServe].
 type servedConn struct {
-	// goroutine identifies it, so that a Shutdown called from a hook that
-	// runs on it (OnConnect, OnDisconnect) does not wait for itself.
+	// goroutine identifies it, so that a Shutdown called from code that
+	// runs on it (a handler, the Authorizer) does not wait for itself.
 	goroutine atomic.Uint64
 	done      chan struct{} // closed when the goroutine returns
+	// abandoned is set when Shutdown or ListenAndServe stopped waiting
+	// for the goroutine; it is counted once.
+	abandoned atomic.Bool
+}
+
+// abandonConn counts sc in ConnectionsAbandoned unless it has returned
+// or was counted before.
+func (s *Server) abandonConn(sc *servedConn) {
+	select {
+	case <-sc.done:
+		return
+	default:
+	}
+	if sc.abandoned.CompareAndSwap(false, true) {
+		s.connsAbandoned.Add(1)
+		s.logger.Warn("iec61850: stopped waiting for a connection goroutine held by application code")
+	}
+}
+
+// gaveUp returns the channel closed when a Shutdown stopped waiting for
+// the connection goroutines.
+func (s *Server) gaveUp() chan struct{} {
+	s.lnMu.Lock()
+	defer s.lnMu.Unlock()
+	if s.gaveUpCh == nil {
+		s.gaveUpCh = make(chan struct{})
+	}
+	return s.gaveUpCh
 }
 
 // ServerOptions configures the IEC 61850 server.
@@ -432,6 +466,14 @@ type ServerStats struct {
 	// (see [ServerOptions].Logger). Since v1.32.0.
 	LogRecordsDropped uint64
 
+	// ConnectionsAbandoned counts the connection goroutines of
+	// ListenAndServe that Shutdown or ListenAndServe stopped waiting for
+	// because application code on them (a handler, the Authorizer) had
+	// not returned: Shutdown when its context ended, ListenAndServe 5 s
+	// after its context ended or its listener failed. Each is counted
+	// once; it returns on its own when that code does. Since v1.32.0.
+	ConnectionsAbandoned uint64
+
 	// ObservationsDropped counts the observer calls (SecurityEvents,
 	// OnConnect, OnDisconnect) not made: a SecurityEvent that found its
 	// association's lane full, an observation queued after Shutdown
@@ -456,6 +498,7 @@ func (s *Server) Stats() ServerStats {
 	return ServerStats{
 		Connections:                n,
 		ConnectionsRefused:         s.connsRefused.Load(),
+		ConnectionsAbandoned:       s.connsAbandoned.Load(),
 		CallbacksRecovered:         s.cb.count(),
 		ReportBufferStageOverflows: s.reportStageOverflows.Load(),
 		LogRecordsDropped:          s.logStats().Dropped,
@@ -964,10 +1007,13 @@ func (s *Server) publishingEngines() []publishingEngine {
 // ListenAndServe started has returned: its [Server.Serve] has released
 // what the association held, and its observer calls (OnDisconnect
 // included) have been made. When ctx ends while such a goroutine still
-// runs, or an observer has not returned, Shutdown stops waiting, stops
-// the engines and returns ctx's error: the observer's lane is counted in
-// [ServerStats].ObservationsAbandoned and what it still holds is dropped
-// (since v1.32.0); a later Shutdown waits again. Connections the caller
+// runs (held by application code that ignores its context, such as an
+// Authorizer or a variable's Read), or an observer has not returned,
+// Shutdown stops waiting, stops the engines and returns ctx's error: the
+// goroutine is counted in [ServerStats].ConnectionsAbandoned and
+// ListenAndServe stops waiting for it too; the observer's lane is
+// counted in [ServerStats].ObservationsAbandoned and what it still holds
+// is dropped (since v1.32.0); a later Shutdown waits again. Connections the caller
 // serves with [Server.Serve] on goroutines of its own are the caller's to
 // wait for; their observer lanes are flushed within ctx and stay open
 // for their OnDisconnect.
@@ -1014,10 +1060,18 @@ func (s *Server) waitServedConns(ctx context.Context) error {
 		}
 	}
 	s.lnMu.Unlock()
-	for _, sc := range pending {
+	for i, sc := range pending {
 		select {
 		case <-sc.done:
 		case <-ctx.Done():
+			// The goroutines still running are held by application code
+			// (a handler, the Authorizer) that ignores its context: they
+			// are counted, and ListenAndServe stops waiting for them.
+			for _, rest := range pending[i:] {
+				s.abandonConn(rest)
+			}
+			ch := s.gaveUp()
+			s.gaveUpOnce.Do(func() { close(ch) })
 			return ctx.Err()
 		}
 	}
@@ -1117,7 +1171,11 @@ func (s *Server) Serve(ctx context.Context, conn mms.Transport) (err error) {
 // returned (their OnDisconnect queued, see [ServerOptions].OnDisconnect):
 // after ctx ends, which ends their associations; after [Server.Shutdown],
 // which concludes them; and after an accept error that is not temporary,
-// when it first ends the connections it serves.
+// when it first ends the connections it serves. A goroutine held by
+// application code that ignores its context does not hold it beyond a
+// bound (since v1.32.0): after Shutdown it returns once Shutdown has
+// stopped waiting; otherwise it waits at most 5 s. The goroutine is
+// counted in [ServerStats].ConnectionsAbandoned and returns on its own.
 func (s *Server) ListenAndServe(ctx context.Context, ln mms.TransportListener) error {
 	return s.listenAndServeWithHooks(ctx, ln)
 }
@@ -1153,12 +1211,14 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 	// the listener fails, and waited for before returning.
 	connCtx, cancelConns := context.WithCancel(ctx)
 	var served sync.WaitGroup
+	mine := make(map[*servedConn]struct{})
 	defer func() {
 		s.lnMu.Lock()
 		delete(s.hookListeners, ln)
+		down := s.shutdown
 		s.lnMu.Unlock()
 		_ = ln.Close()
-		served.Wait()
+		s.waitConnsOf(mine, &served, down)
 		cancelConns()
 	}()
 
@@ -1217,6 +1277,14 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 		}
 		s.conns[sc] = struct{}{}
 		s.lnMu.Unlock()
+		mine[sc] = struct{}{}
+		for c := range mine {
+			select {
+			case <-c.done:
+				delete(mine, c)
+			default:
+			}
+		}
 		served.Add(1)
 		go func() {
 			defer served.Done()
@@ -1232,6 +1300,36 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 				s.logger.Debug("iec61850: connection closed", "error", serveErr)
 			}
 		}()
+	}
+}
+
+// waitConnsOf waits for the connection goroutines of one ListenAndServe
+// call (mine, counted by served): after Shutdown (down) until they have
+// returned or Shutdown stopped waiting for them; otherwise (its context
+// ended or its listener failed, which ended their associations) at most
+// closeTaskBudget. A goroutine still running then is held by application
+// code that ignores its context: it is counted in ConnectionsAbandoned
+// and left to return on its own.
+func (s *Server) waitConnsOf(mine map[*servedConn]struct{}, served *sync.WaitGroup, down bool) {
+	all := make(chan struct{})
+	go func() {
+		served.Wait()
+		close(all)
+	}()
+	var bound <-chan time.Time
+	if !down {
+		t := time.NewTimer(closeTaskBudget)
+		defer t.Stop()
+		bound = t.C
+	}
+	select {
+	case <-all:
+		return
+	case <-s.gaveUp():
+	case <-bound:
+	}
+	for sc := range mine {
+		s.abandonConn(sc)
 	}
 }
 
