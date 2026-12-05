@@ -15,8 +15,8 @@ import (
 
 	"github.com/otfabric/go-mms"
 
-	"github.com/otfabric/go-iec61850/internal/goid"
 	"github.com/otfabric/go-iec61850/internal/obs"
+	"github.com/otfabric/go-iec61850/internal/oncall"
 	"github.com/otfabric/go-iec61850/internal/servermodel"
 	"github.com/otfabric/go-iec61850/scl"
 )
@@ -118,8 +118,21 @@ type Server struct {
 	maxConns int
 
 	// Counters of Stats.
-	connsRefused         atomic.Uint64
-	connsAbandoned       atomic.Uint64
+	connsRefused   atomic.Uint64
+	connsAbandoned atomic.Uint64
+	// lnCloses are the listener Closes started by Shutdown or
+	// ListenAndServe and not returned yet, one per listener. Guarded by
+	// lnMu.
+	lnCloses map[mms.TransportListener]*listenerClose
+	// lnClosesAbandoned and lnClosesRunning count the listener Closes
+	// that Shutdown or ListenAndServe stopped waiting for, and those of
+	// them still running (ServerStats.ListenerClosesAbandoned and
+	// ListenerClosesAbandonedRunning).
+	lnClosesAbandoned atomic.Uint64
+	lnClosesRunning   atomic.Int64
+	// connGoroutines are the connection goroutines of ListenAndServe, so
+	// that a Shutdown called on one of them does not wait for itself.
+	connGoroutines       oncall.Group
 	reportStageOverflows atomic.Uint64
 
 	// cb calls application code under a recover and counts the calls
@@ -147,10 +160,7 @@ type Server struct {
 
 // servedConn is one connection goroutine of [Server.ListenAndServe].
 type servedConn struct {
-	// goroutine identifies it, so that a Shutdown called from code that
-	// runs on it (a handler, the Authorizer) does not wait for itself.
-	goroutine atomic.Uint64
-	done      chan struct{} // closed when the goroutine returns
+	done chan struct{} // closed when the goroutine returns
 	// abandoned is set when Shutdown or ListenAndServe stopped waiting
 	// for the goroutine; it is counted once.
 	abandoned atomic.Bool
@@ -365,6 +375,12 @@ type ServerOptions struct {
 	// time, those of connections given to [Server.Serve] included, unless
 	// MMS.MaxAssociations is set ([mms.ServerOptions]; math.MaxInt there
 	// removes the bound).
+	//
+	// One source (an IPv4 address, an IPv6 /64) holds at most
+	// MMS.MaxAssociationsPerSource of these associations, 8 when it is
+	// zero or less (go-mms v1.22.0, since go-iec61850 v1.33.0; before,
+	// one source could hold all of them). Set it to MaxConnections to let
+	// one source, such as a gateway, hold every association.
 	MaxConnections int
 
 	// MinIntegrityPeriod is the smallest non-zero IntgPd that may be
@@ -486,6 +502,16 @@ type ServerStats struct {
 	// Shutdown stopped waiting for because an observer had not returned
 	// within its bound. Since v1.32.0.
 	ObservationsAbandoned uint64
+
+	// ListenerClosesAbandoned counts the Closes of listeners of
+	// ListenAndServe that Shutdown or ListenAndServe stopped waiting for
+	// at their bound, each once: an iso.Listener's Close waits for its
+	// log handler and security events up to its handshake timeout
+	// (go-mms v1.23.0). ListenerClosesAbandonedRunning is how many of
+	// them have not returned yet; it drops when one returns. Since
+	// v1.33.0.
+	ListenerClosesAbandoned        uint64
+	ListenerClosesAbandonedRunning int
 }
 
 // Stats returns the counters of the server. It is safe to call from any
@@ -504,6 +530,9 @@ func (s *Server) Stats() ServerStats {
 		LogRecordsDropped:          s.logStats().Dropped,
 		ObservationsDropped:        ost.Dropped,
 		ObservationsAbandoned:      ost.Abandoned + flushAbandoned,
+
+		ListenerClosesAbandoned:        s.lnClosesAbandoned.Load(),
+		ListenerClosesAbandonedRunning: int(s.lnClosesRunning.Load()),
 	}
 }
 
@@ -1023,6 +1052,14 @@ func (s *Server) publishingEngines() []publishingEngine {
 // wait for; their observer lanes are flushed within ctx and stay open
 // for their OnDisconnect.
 //
+// The listeners are closed on goroutines of their own and waited for
+// within the same bound (since v1.33.0): an iso.Listener's Close waits
+// for its log handler and security events up to its handshake timeout
+// (go-mms v1.23.0). When ctx ends first, Shutdown counts the Close in
+// [ServerStats].ListenerClosesAbandoned (and, until it returns,
+// ListenerClosesAbandonedRunning), returns ctx's error, and
+// ListenAndServe stops waiting for that Close too.
+//
 // Shutdown may be called from OnConnect, OnDisconnect or SecurityEvents:
 // it does not wait for the lane it is called on. It may be called from
 // OnExecute and the other background callbacks of controls: it does not
@@ -1040,10 +1077,18 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			close(s.downCh)
 		}
 	}
+	lns := make([]mms.TransportListener, 0, len(s.hookListeners))
 	for ln := range s.hookListeners {
-		_ = ln.Close()
+		lns = append(lns, ln)
 	}
 	s.lnMu.Unlock()
+	// The listeners are closed on goroutines of their own, outside lnMu:
+	// an iso.Listener's Close waits for its log handler and security
+	// events up to its handshake timeout (go-mms v1.23.0).
+	closes := make([]*listenerClose, 0, len(lns))
+	for _, ln := range lns {
+		closes = append(closes, s.closeListener(ln))
+	}
 	err := s.mms.Shutdown(ctx)
 	if werr := s.waitServedConns(ctx); err == nil {
 		err = werr
@@ -1051,7 +1096,72 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if cerr := s.close(ctx); err == nil {
 		err = cerr
 	}
+	for _, c := range closes {
+		select {
+		case <-c.done:
+		case <-ctx.Done():
+			c.abandon()
+			s.logger.Warn("iec61850: shutdown stopped waiting for a listener to close", "error", ctx.Err())
+			if err == nil {
+				err = ctx.Err()
+			}
+			// ListenAndServe stops waiting for it too.
+			ch := s.gaveUp()
+			s.gaveUpOnce.Do(func() { close(ch) })
+		}
+	}
 	return err
+}
+
+// listenerClose is the Close of one listener, run on a goroutine of its
+// own: go-mms bounds an iso.Listener's Close by its handshake timeout.
+type listenerClose struct {
+	s    *Server
+	done chan struct{} // closed when Close has returned
+
+	mu        sync.Mutex
+	returned  bool
+	abandoned bool
+}
+
+// closeListener starts the Close of ln, or returns the one started.
+func (s *Server) closeListener(ln mms.TransportListener) *listenerClose {
+	s.lnMu.Lock()
+	defer s.lnMu.Unlock()
+	if c := s.lnCloses[ln]; c != nil {
+		return c
+	}
+	c := &listenerClose{s: s, done: make(chan struct{})}
+	if s.lnCloses == nil {
+		s.lnCloses = make(map[mms.TransportListener]*listenerClose)
+	}
+	s.lnCloses[ln] = c
+	go func() {
+		_ = ln.Close()
+		s.lnMu.Lock()
+		delete(s.lnCloses, ln)
+		s.lnMu.Unlock()
+		c.mu.Lock()
+		c.returned = true
+		if c.abandoned {
+			s.lnClosesRunning.Add(-1)
+		}
+		c.mu.Unlock()
+		close(c.done)
+	}()
+	return c
+}
+
+// abandon counts the Close as abandoned, once, unless it has returned.
+func (c *listenerClose) abandon() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.returned || c.abandoned {
+		return
+	}
+	c.abandoned = true
+	c.s.lnClosesAbandoned.Add(1)
+	c.s.lnClosesRunning.Add(1)
 }
 
 // shutdownBudget bounds [Server.Shutdown] in all, whatever its context:
@@ -1062,32 +1172,43 @@ const shutdownBudget = 5 * time.Second
 // waitServedConns waits until the connection goroutines of ListenAndServe
 // have returned, except the one it is called on, or until ctx ends, when
 // it returns ctx's error.
+//
+// Called on a connection goroutine of the server (Shutdown from a
+// handler or the Authorizer), it waits until at most one still runs: its
+// own. When it cannot tell that the goroutine is one of this server's
+// (another server's connection goroutines run too), the one left is
+// counted in ConnectionsAbandoned and ListenAndServe stops waiting for
+// it.
 func (s *Server) waitServedConns(ctx context.Context) error {
-	self := goid.ID()
+	where := oncall.Self(oncall.Conn, &s.connGoroutines)
 	s.lnMu.Lock()
 	pending := make([]*servedConn, 0, len(s.conns))
 	for sc := range s.conns {
-		if sc.goroutine.Load() != self {
-			pending = append(pending, sc)
-		}
+		pending = append(pending, sc)
 	}
 	s.lnMu.Unlock()
-	for i, sc := range pending {
-		select {
-		case <-sc.done:
-		case <-ctx.Done():
-			// The goroutines still running are held by application code
-			// (a handler, the Authorizer) that ignores its context: they
-			// are counted, and ListenAndServe stops waiting for them.
-			for _, rest := range pending[i:] {
-				s.abandonConn(rest)
-			}
-			ch := s.gaveUp()
-			s.gaveUpOnce.Do(func() { close(ch) })
-			return ctx.Err()
-		}
+	keep := 0
+	if where != oncall.Elsewhere {
+		keep = 1
 	}
-	return nil
+	dones := make([]<-chan struct{}, len(pending))
+	for i, sc := range pending {
+		dones[i] = sc.done
+	}
+	open, err := oncall.WaitAllBut(ctx, dones, keep)
+	if err == nil && (len(open) == 0 || where == oncall.Own) {
+		return nil
+	}
+	// The goroutines still running are held by application code (a
+	// handler, the Authorizer) that ignores its context, or may be
+	// another server's caller: they are counted, and ListenAndServe stops
+	// waiting for them.
+	for _, i := range open {
+		s.abandonConn(pending[i])
+	}
+	ch := s.gaveUp()
+	s.gaveUpOnce.Do(func() { close(ch) })
+	return err
 }
 
 // MMS returns the underlying MMS server for advanced configuration
@@ -1229,8 +1350,9 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 		delete(s.hookListeners, ln)
 		down := s.shutdown
 		s.lnMu.Unlock()
-		_ = ln.Close()
-		s.waitConnsOf(mine, &served, down)
+		// The listener's Close is waited for within the bound of the
+		// connections (see closeListener).
+		s.waitConnsOf(mine, &served, down, s.closeListener(ln))
 		cancelConns()
 	}()
 
@@ -1298,9 +1420,8 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 			}
 		}
 		served.Add(1)
-		go func() {
+		go oncall.Run(oncall.Conn, &s.connGoroutines, func() {
 			defer served.Done()
-			sc.goroutine.Store(goid.ID())
 			defer func() {
 				s.lnMu.Lock()
 				delete(s.conns, sc)
@@ -1311,7 +1432,7 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 			if serveErr := s.Serve(connCtx, transport); serveErr != nil {
 				s.logger.Debug("iec61850: connection closed", "error", serveErr)
 			}
-		}()
+		})
 	}
 }
 
@@ -1321,11 +1442,15 @@ func (s *Server) listenAndServeWithHooks(ctx context.Context, ln mms.TransportLi
 // ended or its listener failed, which ended their associations) at most
 // closeTaskBudget. A goroutine still running then is held by application
 // code that ignores its context: it is counted in ConnectionsAbandoned
-// and left to return on its own.
-func (s *Server) waitConnsOf(mine map[*servedConn]struct{}, served *sync.WaitGroup, down bool) {
+// and left to return on its own. The Close of the call's listener
+// (lnClose) is waited for within the same bound; one still running then
+// is counted in ListenerClosesAbandoned and left to return on its own
+// (go-mms bounds it).
+func (s *Server) waitConnsOf(mine map[*servedConn]struct{}, served *sync.WaitGroup, down bool, lnClose *listenerClose) {
 	all := make(chan struct{})
 	go func() {
 		served.Wait()
+		<-lnClose.done
 		close(all)
 	}()
 	var bound <-chan time.Time
@@ -1342,6 +1467,12 @@ func (s *Server) waitConnsOf(mine map[*servedConn]struct{}, served *sync.WaitGro
 	}
 	for sc := range mine {
 		s.abandonConn(sc)
+	}
+	select {
+	case <-lnClose.done:
+	default:
+		lnClose.abandon()
+		s.logger.Warn("iec61850: ListenAndServe stopped waiting for its listener to close")
 	}
 }
 

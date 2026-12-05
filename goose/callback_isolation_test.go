@@ -297,6 +297,77 @@ func TestSubscription_CloseContext(t *testing.T) {
 			}
 		})
 	})
+	t.Run("held Handler, no deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			s, err := NewSubscriber(NewHub().NewPort(MAC{}), SubscriberConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub, err := s.Subscribe(SubscriptionConfig{Handler: func(Event) {
+				close(entered)
+				<-release
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub.process(streamFrame(0, 1, 0), time.Unix(1000, 0))
+			<-entered
+			start := time.Now()
+			if err := sub.CloseContext(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("CloseContext(context.Background()) = %v, want DeadlineExceeded", err)
+			}
+			if d := time.Since(start); d != DefaultCloseTimeout {
+				t.Errorf("CloseContext waited %v, want DefaultCloseTimeout", d)
+			}
+			if c := sub.Counters(); c.CloseAbandoned != 1 {
+				t.Errorf("CloseAbandoned = %d, want 1", c.CloseAbandoned)
+			}
+			close(release)
+			synctest.Wait()
+			_ = s.Close()
+		})
+	})
+	t.Run("from another subscription's Handler", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, err := NewSubscriber(NewHub().NewPort(MAC{}), SubscriberConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			b, err := s.Subscribe(SubscriptionConfig{GocbRef: "B", Handler: func(Event) {
+				close(entered)
+				<-release
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.process(streamFrame(0, 1, 0), time.Unix(1000, 0))
+			<-entered
+			done := make(chan error, 1)
+			var once sync.Once
+			a, err := s.Subscribe(SubscriptionConfig{GocbRef: "A", Handler: func(Event) {
+				once.Do(func() { done <- b.CloseContext(context.Background()) })
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.process(streamFrame(0, 1, 0), time.Unix(1000, 0))
+			if err := <-done; err != nil {
+				t.Fatalf("b.CloseContext from a's Handler = %v, want nil", err)
+			}
+			if c := b.Counters(); c.CloseAbandoned != 1 {
+				t.Errorf("b CloseAbandoned = %d, want 1", c.CloseAbandoned)
+			}
+			if c := a.Counters(); c.CloseAbandoned != 0 {
+				t.Errorf("a CloseAbandoned = %d, want 0", c.CloseAbandoned)
+			}
+			close(release)
+			_ = s.Close()
+		})
+	})
 	t.Run("no Handler", func(t *testing.T) {
 		s, err := NewSubscriber(NewHub().NewPort(MAC{}), SubscriberConfig{})
 		if err != nil {

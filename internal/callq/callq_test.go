@@ -126,3 +126,29 @@ func TestQueue_WaitAfterGoexit(t *testing.T) {
 		}
 	})
 }
+
+// Wait called from a call of another queue while this queue runs a call
+// cannot tell that call's goroutine from this queue's own: it returns at
+// once and counts itself in Abandoned, so that two queues never wait for
+// each other.
+func TestQueue_WaitFromAnotherQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := New(4, nil)
+		release := make(chan struct{})
+		b.Put(func() { <-release })
+		synctest.Wait()
+		a := New(4, nil)
+		fromA := make(chan error, 1)
+		a.Put(func() { fromA <- b.Wait(context.Background()) })
+		if err := <-fromA; err != nil {
+			t.Fatalf("b.Wait from a call of a = %v, want nil", err)
+		}
+		if b.Abandoned() != 1 || a.Abandoned() != 0 {
+			t.Fatalf("Abandoned: b %d, a %d; want 1, 0", b.Abandoned(), a.Abandoned())
+		}
+		close(release)
+		if err := b.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

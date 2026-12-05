@@ -1508,6 +1508,8 @@ type ServerStats struct {
     ConnectionsAbandoned  uint64 // connection goroutines Shutdown or ListenAndServe stopped waiting for (since v1.32.0)
     ObservationsDropped   uint64 // observer calls not made: full or closed lane (since v1.32.0)
     ObservationsAbandoned uint64 // observer lanes Close or Shutdown stopped waiting for (since v1.32.0)
+    ListenerClosesAbandoned        uint64 // listener Closes Shutdown or ListenAndServe stopped waiting for (since v1.33.0)
+    ListenerClosesAbandonedRunning int    // of those, the ones not returned yet (since v1.33.0)
 }
 ```
 
@@ -1529,12 +1531,22 @@ connections it serves. A connection goroutine held by application code
 that ignores its context (an `Authorizer`, a variable's `Read`) does not
 hold it beyond a bound (since v1.32.0): after `Shutdown`, once `Shutdown`
 stopped waiting; otherwise at most 5 s. It is counted in
-`ConnectionsAbandoned` and returns on its own.
+`ConnectionsAbandoned` and returns on its own. The `Close` of the
+listener is waited for within the same bounds, and by `Shutdown` within
+its context (since v1.33.0): an `iso.Listener`'s `Close` waits for its
+log handler and security events up to its handshake timeout (go-mms
+v1.23.0). One still running then is counted in `ListenerClosesAbandoned`
+(and `ListenerClosesAbandonedRunning` until it returns).
 
 `MaxConnections` is also the bound on the associations the server holds
 at a time, those of connections given to `Serve` included: `NewServer`
 passes it to go-mms as `MMS.MaxAssociations` when that is zero. Set
 `MMS.MaxAssociations` for another bound (`math.MaxInt` for none).
+One source (an IPv4 address, an IPv6 /64) holds at most
+`MMS.MaxAssociationsPerSource` of them, 8 when it is zero or less (go-mms
+v1.22.0, since v1.33.0); the next association of that source is refused
+with AARE rejected-transient. Set it to `MaxConnections` to let one
+source, such as a gateway, hold every association.
 
 The server calls application code under a recover: `OnConnect`,
 `OnDisconnect`, the `FileProvider`, `Authenticate`, `Metrics` and a

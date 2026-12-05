@@ -414,8 +414,19 @@ func (c *Client) writeControlValue(ctx context.Context, ref Ref, value *mms.Valu
 	}
 
 	c.initReportDispatch()
-	w := c.watchLastApplError(controlKey(string(domainID), string(itemID)), ctlNum)
-	defer c.unwatchLastApplError(w)
+	key := controlKey(string(domainID), string(itemID))
+	c.ctlMu.Lock()
+	c.markAddressedLocked(key)
+	c.ctlMu.Unlock()
+	// The server sends the LastApplError of a refused control write before
+	// the negative response (IEC 61850-8-1:2011 20.6.5, 20.7.5, 20.8.5,
+	// 20.11): a watch opened before the write holds it when Write returns.
+	w, err := c.mmsClient.WatchReports(mms.ReportWatchOptions{Variables: []mms.ObjectName{lastApplErrorName}})
+	if err != nil {
+		// The watched name is valid: only an ended association fails.
+		return nil, fmt.Errorf("%w: %w", ErrClosed, err)
+	}
+	defer w.Close()
 
 	_, err = c.mmsClient.Write(ctx, mms.WriteRequest{
 		DomainID: domainID,
@@ -423,7 +434,7 @@ func (c *Client) writeControlValue(ctx context.Context, ref Ref, value *mms.Valu
 		Value:    value,
 	})
 	if err != nil {
-		return w.result(), err
+		return c.takeLastApplError(w, key, ctlNum), err
 	}
 	return nil, nil
 }

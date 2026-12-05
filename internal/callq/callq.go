@@ -18,7 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/otfabric/go-iec61850/internal/goid"
+	"github.com/otfabric/go-iec61850/internal/oncall"
 )
 
 // Queue is a bounded queue of calls. The zero value is not usable; use
@@ -30,7 +30,7 @@ type Queue struct {
 	running bool
 	closed  bool          // Put discards
 	idle    chan struct{} // closed when running becomes false; made by Wait
-	id      atomic.Uint64 // the goroutine that runs the calls
+	self    oncall.Group  // the goroutine that runs the calls
 
 	onExit func() // called when a call ended its goroutine (runtime.Goexit)
 
@@ -77,8 +77,10 @@ func (q *Queue) Dropped() uint64 { return q.dropped.Load() }
 // Exited returns the number of calls that called runtime.Goexit.
 func (q *Queue) Exited() uint64 { return q.exited.Load() }
 
-// Abandoned returns the number of Wait calls that ended with their
-// context while a call was queued or running.
+// Abandoned returns the number of Wait calls that stopped waiting while a
+// call was queued or running: their context ended first, or the wait's
+// bound (5 s), or they were called on the goroutine of another queue
+// while this one ran a call and did not wait for it. It only grows.
 func (q *Queue) Abandoned() uint64 { return q.abandoned.Load() }
 
 // Idle reports whether no call is queued or running.
@@ -96,10 +98,12 @@ func (q *Queue) Close() {
 	q.mu.Unlock()
 }
 
-// Wait waits until no call is queued or running, or until ctx is done:
-// then it counts the wait in Abandoned and returns ctx's error. Called
-// from a call of the queue it returns nil at once: that call would wait
-// for itself.
+// Wait waits until no call is queued or running, or until ctx is done or
+// 5 s have passed: then it counts the wait in Abandoned and returns ctx's
+// error or context.DeadlineExceeded. Called from a call of the queue it
+// returns nil at once: that call would wait for itself. Called from a
+// call of another queue while this one runs a call, it cannot tell the
+// two apart: it returns nil at once and counts itself in Abandoned.
 func (q *Queue) Wait(ctx context.Context) error {
 	q.mu.Lock()
 	if !q.running {
@@ -111,16 +115,20 @@ func (q *Queue) Wait(ctx context.Context) error {
 	}
 	idle := q.idle
 	q.mu.Unlock()
-	if goid.ID() == q.id.Load() {
+	switch oncall.Self(oncall.Queue, &q.self) {
+	case oncall.Own:
 		return nil
-	}
-	select {
-	case <-idle:
-		return nil
-	case <-ctx.Done():
+	case oncall.Maybe:
 		q.abandoned.Add(1)
-		return ctx.Err()
+		return nil
+	case oncall.Elsewhere:
+		// Not recognised as one of the caller's own: wait, bounded, below.
 	}
+	if err := oncall.Wait(ctx, idle); err != nil {
+		q.abandoned.Add(1)
+		return err
+	}
+	return nil
 }
 
 // stoppedLocked records that no call runs; q.mu is held.
@@ -132,8 +140,10 @@ func (q *Queue) stoppedLocked() {
 	}
 }
 
-func (q *Queue) run() {
-	q.id.Store(goid.ID())
+func (q *Queue) run() { oncall.Run(oncall.Queue, &q.self, q.calls) }
+
+// calls runs the queued calls until none is left.
+func (q *Queue) calls() {
 	normal := false
 	defer func() {
 		if normal {

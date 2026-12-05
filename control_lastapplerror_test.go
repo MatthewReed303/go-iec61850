@@ -195,7 +195,7 @@ func TestOperateWait_ClosedAndInvalid(t *testing.T) {
 	}()
 	// The operate write has been answered once OperateWait waits for the
 	// termination.
-	if !leakcheck.WaitBlocked("iec61850.(*Client).OperateWait", 5*time.Second) {
+	if !leakcheck.WaitBlocked("iec61850.(*Client).awaitTermination", 5*time.Second) {
 		t.Fatal("OperateWait does not wait for the termination")
 	}
 	_ = c.Close(ctx)
@@ -204,9 +204,6 @@ func TestOperateWait_ClosedAndInvalid(t *testing.T) {
 	}
 	if _, err := c.OperateWait(ctx, ref, params); !errors.Is(err, ErrClosed) {
 		t.Errorf("OperateWait on a closed client = %v", err)
-	}
-	if _, err := c.addTerminationWaiter("k", "r", 0); !errors.Is(err, ErrClosed) {
-		t.Errorf("addTerminationWaiter after close = %v", err)
 	}
 }
 
@@ -229,7 +226,7 @@ func TestOperateWait_ConnectionLost(t *testing.T) {
 		_, err := c.OperateWait(ctx, ref, params)
 		done <- err
 	}()
-	if !leakcheck.WaitBlocked("iec61850.(*Client).OperateWait", 5*time.Second) {
+	if !leakcheck.WaitBlocked("iec61850.(*Client).awaitTermination", 5*time.Second) {
 		t.Fatal("OperateWait does not wait for the termination")
 	}
 	_ = c.mmsClient.Abort(ctx)
@@ -338,55 +335,46 @@ func TestHandleControlReport_Routing(t *testing.T) {
 		t.Error("undecodable LastApplError not handled")
 	}
 
-	// A LastApplError alone goes to the control write in flight.
-	w := c.watchLastApplError("LD/GGIO1$CO$SPCSO1", 1)
-	other := c.watchLastApplError("LD/GGIO1$CO$SPCSO2", 1)
+	// A LastApplError answers the control write of its control and
+	// ctlNum.
+	laeOf := func(ctlNum *mms.Value, cause int64) *mms.InformationReportIndication {
+		return &mms.InformationReportIndication{
+			Variables: []mms.ObjectName{laeName},
+			Values:    []*mms.Value{laeValue("LD/GGIO1$CO$SPCSO1$Oper", ctlNum, cause)},
+		}
+	}
+	key1, key2 := "LD/GGIO1$CO$SPCSO1", "LD/GGIO1$CO$SPCSO2"
+	if got := c.lastApplErrorOf(laeOf(mms.NewUnsigned(1), 18), key1, 1); got == nil || got.AddCause != AddCauseObjectNotSelected {
+		t.Errorf("LastApplError of the write = %+v", got)
+	}
+	if got := c.lastApplErrorOf(laeOf(mms.NewUnsigned(1), 18), key2, 1); got != nil {
+		t.Errorf("LastApplError of another control = %+v", got)
+	}
 	// CTL-17: a write of the same control with another ctlNum does not
 	// get it (IEC 61850-8-1 20.11 NOTE).
-	otherNum := c.watchLastApplError("LD/GGIO1$CO$SPCSO1", 2)
-	c.handleControlReport(&mms.InformationReportIndication{
-		Variables: []mms.ObjectName{laeName},
-		Values:    []*mms.Value{laeValue("LD/GGIO1$CO$SPCSO1$Oper", mms.NewUnsigned(1), 18)},
-	})
-	if w.result() == nil || w.result().AddCause != AddCauseObjectNotSelected || other.result() != nil || otherNum.result() != nil {
-		t.Errorf("LastApplError routed to %+v / %+v / %+v", w.result(), other.result(), otherNum.result())
+	if got := c.lastApplErrorOf(laeOf(mms.NewUnsigned(1), 18), key1, 2); got != nil {
+		t.Errorf("LastApplError of another ctlNum = %+v", got)
 	}
 	// The four-member layout has no ctlNum: matched by the control alone.
-	c.handleControlReport(&mms.InformationReportIndication{
-		Variables: []mms.ObjectName{laeName},
-		Values:    []*mms.Value{laeValue("LD/GGIO1$CO$SPCSO1$Oper", nil, 19)},
-	})
-	if otherNum.result() == nil || otherNum.result().AddCause != AddCauseObjectAlreadySelected {
-		t.Errorf("four-member LastApplError not routed: %+v", otherNum.result())
+	if got := c.lastApplErrorOf(laeOf(nil, 19), key1, 2); got == nil || got.AddCause != AddCauseObjectAlreadySelected {
+		t.Errorf("four-member LastApplError = %+v", got)
 	}
-	c.unwatchLastApplError(w)
-	c.unwatchLastApplError(other)
-	c.unwatchLastApplError(otherNum)
+	if got := c.lastApplErrorOf(&mms.InformationReportIndication{Variables: []mms.ObjectName{laeName}, Values: []*mms.Value{mms.NewBoolean(true)}}, key1, 1); got != nil {
+		t.Errorf("undecodable LastApplError = %+v", got)
+	}
 
 	// A negative termination with an undecodable LastApplError is still
-	// negative; waiters are served in order.
+	// negative; one of another ctlNum ends another operate.
 	key := controlKey("LD", "GGIO1$CO$SPCSO1$Oper")
-	first, _ := c.addTerminationWaiter(key, "LD/GGIO1.SPCSO1", 0)
-	second, _ := c.addTerminationWaiter(key, "LD/GGIO1.SPCSO1", 0)
-	c.handleControlReport(&mms.InformationReportIndication{
+	term, ok := c.termination(&mms.InformationReportIndication{
 		Variables: []mms.ObjectName{laeName, oper},
 		Values:    []*mms.Value{mms.NewBoolean(true), mms.NewBoolean(true)},
-	})
-	select {
-	case term := <-first.ch:
-		if term.Positive() || term.LastApplError.CntrlObj != key {
-			t.Errorf("termination = %+v", term)
-		}
-	default:
-		t.Fatal("first waiter not served")
+	}, key, "LD/GGIO1.SPCSO1", 0)
+	if !ok || term.Positive() || term.LastApplError.CntrlObj != key {
+		t.Errorf("termination = %+v, %v", term, ok)
 	}
-	if len(second.ch) != 0 {
-		t.Error("second waiter served too")
-	}
-	c.removeTerminationWaiter(key, second)
-	c.removeTerminationWaiter(key, second) // already gone
-	if len(c.ctlWaiters) != 0 {
-		t.Errorf("waiters left: %v", c.ctlWaiters)
+	if _, ok := c.termination(&mms.InformationReportIndication{Variables: []mms.ObjectName{laeName}, Values: []*mms.Value{mms.NewBoolean(true)}}, key, "r", 0); ok {
+		t.Error("a report without the Oper is a termination")
 	}
 }
 
@@ -449,5 +437,55 @@ func TestLogSendFailure(t *testing.T) {
 	s.logSendFailure("LastApplError", "LD/LN$CO$DO$Oper", errors.New("gone"))
 	if !strings.Contains(buf.String(), "LastApplError send failed") || !strings.Contains(buf.String(), "gone") {
 		t.Errorf("log = %q", buf.String())
+	}
+}
+
+// The LastApplError of a refused control and the CommandTermination of
+// OperateWait reach the caller while the report handler is held by
+// another report: they are watched, not delivered through the handler.
+func TestControl_ResultsWhileReportHandlerHeld(t *testing.T) {
+	c := controlPair(t, ControlHandler{})
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	c.initReportDispatch() // installs the client's handler, replaced here
+	c.mmsClient.OnInformationReport(func(*mms.InformationReportIndication) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+	})
+	ctx := waitCtx(t)
+	ref := mustParseRef(t, ctlSBOw)
+
+	// The CommandTermination of an Operate without a waiter goes to the
+	// handler, which holds it.
+	p := OperateParams{CtlVal: BoolCtlVal(true), CtlNum: 1}
+	if err := c.SelectWithValue(ctx, ref, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Operate(ctx, ref, p); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("the report handler was not called")
+	}
+
+	_, err := c.OperateWait(ctx, ref, OperateParams{CtlVal: BoolCtlVal(true), CtlNum: 2})
+	var ce *ControlError
+	if !errors.As(err, &ce) || ce.LastApplError == nil || ce.LastApplError.CtlNum != 2 || ce.AddCause != AddCauseObjectNotSelected {
+		t.Fatalf("refused OperateWait while the handler is held = %v (%+v)", err, ce)
+	}
+
+	p = OperateParams{CtlVal: BoolCtlVal(false), CtlNum: 3}
+	if err := c.SelectWithValue(ctx, ref, p); err != nil {
+		t.Fatal(err)
+	}
+	term, err := c.OperateWait(ctx, ref, p)
+	if err != nil || term == nil || !term.Positive() {
+		t.Fatalf("OperateWait while the handler is held = %+v, %v", term, err)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/otfabric/go-iec61850/internal/oncall"
 	"github.com/otfabric/go-mms"
 )
 
@@ -166,4 +167,80 @@ func TestConnectionHeld_ReturnedNotAbandoned(t *testing.T) {
 	if n := srv.Stats().ConnectionsAbandoned; n != 0 {
 		t.Errorf("ConnectionsAbandoned after a returned goroutine = %d, want 0", n)
 	}
+}
+
+// Shutdown's wait for the connection goroutines called on a connection
+// goroutine (a handler, the Authorizer): on one of this server's it does
+// not wait for itself; on another server's, while this server's goroutine
+// runs, it cannot tell the two apart, does not wait for this server's and
+// counts it in ConnectionsAbandoned.
+func TestWaitServedConns_FromConnectionGoroutines(t *testing.T) {
+	newSrv := func(t *testing.T) *Server {
+		model, err := NewServerModelFromSCL(specControlSCL(t, specCF{}), "InteropIED", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, err := NewServer(model, ServerOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv
+	}
+	// serve registers a connection goroutine of s that runs fn.
+	serve := func(s *Server, fn func()) {
+		sc := &servedConn{done: make(chan struct{})}
+		s.lnMu.Lock()
+		if s.conns == nil {
+			s.conns = make(map[*servedConn]struct{})
+		}
+		s.conns[sc] = struct{}{}
+		s.lnMu.Unlock()
+		go oncall.Run(oncall.Conn, &s.connGoroutines, func() {
+			defer func() {
+				s.lnMu.Lock()
+				delete(s.conns, sc)
+				s.lnMu.Unlock()
+				close(sc.done)
+			}()
+			fn()
+		})
+	}
+	t.Run("own server", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := newSrv(t)
+			defer s.Close()
+			got := make(chan error, 1)
+			serve(s, func() { got <- s.waitServedConns(context.Background()) })
+			if err := <-got; err != nil {
+				t.Fatalf("waitServedConns from its own connection = %v", err)
+			}
+			if n := s.connsAbandoned.Load(); n != 0 {
+				t.Errorf("ConnectionsAbandoned = %d, want 0", n)
+			}
+		})
+	})
+	t.Run("another server", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			a, b := newSrv(t), newSrv(t)
+			defer a.Close()
+			defer b.Close()
+			release := make(chan struct{})
+			serve(b, func() { <-release })
+			synctest.Wait()
+			got := make(chan error, 1)
+			serve(a, func() { got <- b.waitServedConns(context.Background()) })
+			if err := <-got; err != nil {
+				t.Fatalf("b's wait from a's connection = %v, want nil", err)
+			}
+			if n := b.connsAbandoned.Load(); n != 1 {
+				t.Errorf("b ConnectionsAbandoned = %d, want 1", n)
+			}
+			select {
+			case <-b.gaveUp():
+			default:
+				t.Error("ListenAndServe of b was not told to stop waiting")
+			}
+			close(release)
+		})
+	})
 }

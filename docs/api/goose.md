@@ -1438,8 +1438,8 @@ type Subscription struct {
 
 	// recovered counts Handler calls that did not return normally.
 
-	// handlerID identifies the goroutine that calls the Handler, so that
-	// a Close called from the Handler does not wait for itself.
+	// handler is the goroutine that calls the Handler, so that a Close
+	// called from the Handler does not wait for itself.
 
 	// handlerDone is closed when the Handler's goroutine has ended after
 	// the event channel was closed; nil without a Handler.
@@ -1469,7 +1469,7 @@ Close waits for the Handler at most DefaultCloseTimeout, as [Subscription.CloseC
 func (sub *Subscription) CloseContext(ctx context.Context) error
 ```
 
-CloseContext is [Subscription.Close](#func-subscription-close) with a bound on the wait for the Handler: it waits for the Handler's goroutine only until ctx is done. It then returns ctx's error and counts the call in SubscriptionCounters.CloseAbandoned; the subscription is closed all the same (no event is queued any more), and the Handler's goroutine hands the events still queued to the Handler and ends once the Handler returns. Called from the Handler, CloseContext returns at once, as Close does. Without a Handler there is nothing to wait for.
+CloseContext is [Subscription.Close](#func-subscription-close) with a bound on the wait for the Handler: it waits for the Handler's goroutine only until ctx is done, and at most DefaultCloseTimeout whatever ctx (since v1.33.0). It then returns ctx's error or context.DeadlineExceeded and counts the call in SubscriptionCounters.CloseAbandoned; the subscription is closed all the same (no event is queued any more), and the Handler's goroutine hands the events still queued to the Handler and ends once the Handler returns. Called from the Handler, CloseContext returns at once, as Close does. Called from the Handler of another subscription while this one's Handler runs, it cannot tell the two apart: it returns at once and counts the call in CloseAbandoned. Without a Handler there is nothing to wait for.
 
 #### func (Subscription) Counters
 
@@ -1578,7 +1578,10 @@ type SubscriptionCounters struct {
 	CallbacksRecovered uint64
 
 	// CloseAbandoned counts the [Subscription.CloseContext] calls that
-	// returned at their context while the Handler's goroutine still ran.
+	// returned while the Handler's goroutine still ran: at their context,
+	// at DefaultCloseTimeout, or called from the Handler of another
+	// subscription while this one's Handler ran, which they do not wait
+	// for. It only grows.
 	CloseAbandoned uint64
 }
 ```
