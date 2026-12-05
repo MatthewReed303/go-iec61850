@@ -191,6 +191,20 @@ func encodeUTCTime(t time.Time, quality uint8) ([]byte, error) {
 	return c, nil
 }
 
+// utcUnits is t on the UtcTime grid, in units of 2^-24 s since the
+// epoch, rounded as encodeUTCTime rounds it.
+func utcUnits(t time.Time) int64 {
+	ns := uint64(max(t.Nanosecond(), 0))
+	return t.Unix()<<24 | int64(min((ns<<24+5e8)/1e9, 0xffffff))
+}
+
+// utcTimeOfUnits is the time of u units of 2^-24 s since the epoch, as
+// decodeUTCTime gives it: utcUnits(utcTimeOfUnits(u)) == u.
+func utcTimeOfUnits(u int64) time.Time {
+	frac := uint64(u & 0xffffff)
+	return time.Unix(u>>24, int64((frac*1e9+(1<<23))>>24)).UTC()
+}
+
 func decodeUTCTime(c []byte) (time.Time, uint8) {
 	secs := binary.BigEndian.Uint32(c[0:4])
 	frac := uint64(c[4])<<16 | uint64(c[5])<<8 | uint64(c[6])

@@ -427,27 +427,31 @@ func TestSubscriberSequenceSupervision(t *testing.T) {
 	steps := []struct {
 		st, sq uint32
 		want   []EventKind
+		t      time.Duration // T, after the epoch
 	}{
-		{1, 0, []EventKind{EventSupervision, EventMessage}},
-		{1, 1, []EventKind{EventMessage}},
-		{1, 1, []EventKind{EventDuplicate}},
-		{1, 3, []EventKind{EventSqNumGap, EventMessage}},
-		{1, 2, []EventKind{EventOutOfOrder}},
-		{2, 0, []EventKind{EventMessage}},
-		{5, 0, []EventKind{EventStNumGap, EventMessage}},
-		{6, 2, []EventKind{EventSqNumGap, EventMessage}},
-		{4, 0, []EventKind{EventOutOfOrder}},
-		{1, 0, []EventKind{EventRestart, EventMessage}},
-		{0x80000000, 0, []EventKind{EventStNumGap, EventMessage}},
-		{0xffffffff, 0, []EventKind{EventStNumGap, EventMessage}},
-		{0xffffffff, 0x7fffffff, []EventKind{EventSqNumGap, EventMessage}},
-		{0xffffffff, 0xfffffffe, []EventKind{EventSqNumGap, EventMessage}},
-		{0xffffffff, 0xffffffff, []EventKind{EventMessage}},
-		{0xffffffff, 1, []EventKind{EventMessage}}, // sqNum rollover to 1
-		{1, 0, []EventKind{EventMessage}},          // stNum rollover to 1
+		{1, 0, []EventKind{EventSupervision, EventMessage}, 0},
+		{1, 1, []EventKind{EventMessage}, 0},
+		{1, 1, []EventKind{EventDuplicate}, 0},
+		{1, 3, []EventKind{EventSqNumGap, EventMessage}, 0},
+		{1, 2, []EventKind{EventOutOfOrder}, 0},
+		{2, 0, []EventKind{EventMessage}, 0},
+		{5, 0, []EventKind{EventStNumGap, EventMessage}, 0},
+		{6, 2, []EventKind{EventSqNumGap, EventMessage}, 0},
+		{4, 0, []EventKind{EventOutOfOrder}, 0},
+		// stNum 1 with the T of the last state is a late frame; with a
+		// later T it is a restart.
+		{1, 0, []EventKind{EventOutOfOrder}, 0},
+		{1, 0, []EventKind{EventRestart, EventMessage}, time.Second},
+		{0x80000000, 0, []EventKind{EventStNumGap, EventMessage}, 0},
+		{0xffffffff, 0, []EventKind{EventStNumGap, EventMessage}, 0},
+		{0xffffffff, 0x7fffffff, []EventKind{EventSqNumGap, EventMessage}, 0},
+		{0xffffffff, 0xfffffffe, []EventKind{EventSqNumGap, EventMessage}, 0},
+		{0xffffffff, 0xffffffff, []EventKind{EventMessage}, 0},
+		{0xffffffff, 1, []EventKind{EventMessage}, 0}, // sqNum rollover to 1
+		{1, 0, []EventKind{EventMessage}, 0},          // stNum rollover to 1
 	}
 	for i, s := range steps {
-		h.seq(s.st, s.sq)
+		h.feed(func(f *Frame) { f.PDU.StNum, f.PDU.SqNum, f.PDU.T = s.st, s.sq, time.Unix(0, int64(s.t)) })
 		evs := h.drain()
 		if !eqKinds(kinds(evs), s.want...) {
 			t.Fatalf("step %d (%d,%d): events %v, want %v", i, s.st, s.sq, kinds(evs), s.want)
@@ -458,7 +462,7 @@ func TestSubscriberSequenceSupervision(t *testing.T) {
 		t.Fatalf("streams = %d", len(sup))
 	}
 	s := sup[0]
-	if s.Status != StatusOK || !s.St || s.LastStNum != 1 || s.LastSqNum != 0 || s.Duplicates != 1 || s.OutOfOrder != 2 ||
+	if s.Status != StatusOK || !s.St || s.LastStNum != 1 || s.LastSqNum != 0 || s.Duplicates != 1 || s.OutOfOrder != 3 ||
 		s.StNumGaps != 3 || s.SqNumGaps != 4 || s.Restarts != 1 || s.ConfRevNum != 1 || s.RxConfRevNum != 1 {
 		t.Errorf("supervision = %+v", s)
 	}

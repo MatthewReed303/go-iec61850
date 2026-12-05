@@ -378,6 +378,12 @@ func (p *Publisher) State() PublisherState {
 // the message queued for the Transport at once. The retransmission
 // curve restarts.
 //
+// T increases strictly with the states: when the time sampled for a new
+// state is not after the T of the state before it on the UtcTime grid
+// (2^-24 s), as when two calls sample the time in the other order than
+// they make their states, or the clock goes back, the new state's T is
+// that T plus 2^-24 s.
+//
 // The number of values and their types must match the previous state
 // (or PublisherConfig.Values); otherwise Publish fails with
 // [ErrInvalidValue] and nothing is sent. The values are deep-copied.
@@ -500,7 +506,7 @@ func (p *Publisher) newStateLocked(now stampedNow) error {
 		p.stNum = 1
 	}
 	p.sqNum = 0
-	p.tChange, p.tq = now.t, now.tq
+	p.tChange, p.tq = stateTime(p.tChange, now.t), now.tq
 	p.started = true
 	p.interval = p.cfg.MinTime
 	p.nextAt = now.now.Add(p.interval)
@@ -509,6 +515,23 @@ func (p *Publisher) newStateLocked(now stampedNow) error {
 		return nil
 	}
 	return p.queueLocked(false)
+}
+
+// stateTime is the T of a new state sampled at t whose previous state has
+// T prev (zero before the first state): t, or prev plus one UtcTime unit
+// (2^-24 s) when t is not after prev on the UtcTime grid. The time is
+// sampled before the publisher's lock is taken, so two state changes may
+// sample it in the other order; T is decided under the lock, in the order
+// of the states, and increases strictly with them (IEC 61850-7-2 18.2.3.5:
+// T is the time of the last state change).
+func stateTime(prev, t time.Time) time.Time {
+	if prev.IsZero() {
+		return t
+	}
+	if u := utcUnits(prev); utcUnits(t) <= u {
+		return utcTimeOfUnits(u + 1)
+	}
+	return t
 }
 
 func (p *Publisher) signal() {
