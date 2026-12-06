@@ -379,14 +379,18 @@ type ServerOptions struct {
 	//
 	// It is also the bound on the associations the server holds at a
 	// time, those of connections given to [Server.Serve] included, unless
-	// MMS.MaxAssociations is set ([mms.ServerOptions]; math.MaxInt there
-	// removes the bound).
+	// MMS.MaxAssociations is set ([mms.ServerOptions]). That bound is at
+	// most [mms.MaxAssociationsLimit] (65535): [NewServer] refuses a
+	// larger MaxConnections when MMS.MaxAssociations is not set, and a
+	// larger MMS.MaxAssociations (since v1.35.0).
 	//
-	// One source (an IPv4 address, an IPv6 /64) holds at most
-	// MMS.MaxAssociationsPerSource of these associations, 8 when it is
-	// zero or less (go-mms v1.22.0, since go-iec61850 v1.33.0; before,
-	// one source could hold all of them). Set it to MaxConnections to let
-	// one source, such as a gateway, hold every association.
+	// MMS.MaxAssociationsPerSource is the share of these associations of
+	// one source (an IPv4 address, an IPv6 /64): by default 8 or the bound
+	// less one when that is smaller (go-mms v1.25.0, since go-iec61850
+	// v1.35.0; 8 since v1.33.0). [NewServer] refuses a share of the bound
+	// or more when the bound is above 1. A device that serves one upstream, such as a gateway, with
+	// every association sets MaxConnections (or MMS.MaxAssociations) to
+	// 1, or lets that upstream take its share.
 	MaxConnections int
 
 	// MinIntegrityPeriod is the smallest non-zero IntgPd that may be
@@ -585,16 +589,21 @@ func (s *Server) logStats() obs.Stats {
 // accept client connections.
 //
 // Options go-mms refuses ([mms.ServerOptions.Validate]: a negative
-// MMS.AssociationTimeout or MMS.WriteTimeout) are an error matching
-// [ErrInvalidArgument] and [mms.ErrInvalidArgument]. Since v1.34.0.
+// MMS.AssociationTimeout or MMS.WriteTimeout, since v1.34.0; an
+// MMS.AuthorizeTimeout out of its range, an association bound above
+// [mms.MaxAssociationsLimit], or an MMS.MaxAssociationsPerSource of the
+// association bound or more, since v1.35.0) are an error matching
+// [ErrInvalidArgument] and [mms.ErrInvalidArgument]. The association
+// bound is MMS.MaxAssociations, or MaxConnections when it is not set.
 func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 	if model == nil {
 		return nil, fmt.Errorf("iec61850: nil server model")
 	}
-	// go-mms refuses a negative timeout (v1.24.0); NewServer refuses it
-	// here, where it can return an error, before anything is built.
-	if err := opts.MMS.Validate(); err != nil {
-		return nil, optionsError{what: "ServerOptions.MMS", err: err}
+	// go-mms refuses these options (v1.24.0, v1.25.0); NewServer refuses
+	// them here, where it can return an error, before anything is built,
+	// with the association bound it will give go-mms.
+	if err := validateServerMMS(opts); err != nil {
+		return nil, err
 	}
 
 	if errs := model.ValidateWith(servermodel.ValidateOptions{AllowEmptyReportDatSet: opts.AllowEmptyReportDatSet}); len(errs) > 0 {
@@ -652,10 +661,7 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 	// MaxAssociations is zero). Unless MMS.MaxAssociations is set, the
 	// bound is MaxConnections, so that every connection ListenAndServe
 	// serves can associate.
-	maxConns := opts.MaxConnections
-	if maxConns <= 0 {
-		maxConns = DefaultMaxConnections
-	}
+	maxConns := maxConnsOrDefault(opts.MaxConnections)
 	if mmsOpts.MaxAssociations == 0 {
 		mmsOpts.MaxAssociations = maxConns
 	}
@@ -1562,4 +1568,38 @@ func isTemporaryAcceptError(err error) bool {
 	}
 	t, ok := errors.AsType[temporary](err)
 	return ok && t.Temporary()
+}
+
+// maxConnsOrDefault resolves ServerOptions.MaxConnections.
+func maxConnsOrDefault(n int) int {
+	if n <= 0 {
+		return DefaultMaxConnections
+	}
+	return n
+}
+
+// validateServerMMS checks opts.MMS as NewServer gives it to go-mms: with
+// MMS.MaxAssociations, or MaxConnections when it is not set. An error that
+// only the bound taken from MaxConnections causes names it.
+func validateServerMMS(opts ServerOptions) error {
+	resolved := opts.MMS
+	derived := resolved.MaxAssociations == 0
+	if derived {
+		resolved.MaxAssociations = maxConnsOrDefault(opts.MaxConnections)
+	}
+	err := resolved.Validate()
+	if err == nil {
+		return nil
+	}
+	what := "ServerOptions.MMS"
+	if derived {
+		// A bound of 1 takes any share and is within the limit: when the
+		// options pass with it, the bound from MaxConnections failed.
+		probe := resolved
+		probe.MaxAssociations = 1
+		if probe.Validate() == nil {
+			what = "ServerOptions.MMS (MaxAssociations from MaxConnections)"
+		}
+	}
+	return optionsError{what: what, err: err}
 }
