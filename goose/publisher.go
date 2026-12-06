@@ -252,6 +252,20 @@ type PublisherState struct {
 	Sent         uint64        // frames sent
 	SendErrors   uint64        // frames the transport rejected (or panicked on)
 	SendDropped  uint64        // frames not sent: SendQueue was full, or Close
+
+	// SendAbandoned counts the calls of the Transport's Send that a
+	// [Publisher.CloseContext] (or Close) stopped waiting for at its bound;
+	// it only grows. SendAbandonedRunning is how many of them have not
+	// returned yet. Since v1.36.0.
+	SendAbandoned        uint64
+	SendAbandonedRunning int
+
+	// ClockAbandoned counts the calls of PublisherConfig.Clock (or Now)
+	// that a [Publisher.CloseContext] (or Close) stopped waiting for at
+	// its bound; it only grows. ClockAbandonedRunning is how many of them
+	// have not returned yet. Since v1.36.0.
+	ClockAbandoned        uint64
+	ClockAbandonedRunning int
 }
 
 // DefaultSendQueue is the default of PublisherConfig.SendQueue.
@@ -365,11 +379,19 @@ func (p *Publisher) Config() PublisherConfig {
 
 // State returns the current sequence state.
 func (p *Publisher) State() PublisherState {
+	sendAbandoned, sendRunning := p.sender.CallsAbandoned()
+	var clockAbandoned uint64
+	var clockRunning int
+	if p.clock != nil {
+		clockAbandoned, clockRunning = p.clock.Abandoned()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return PublisherState{
 		StNum: p.stNum, SqNum: p.sqNum, T: p.tChange, Enabled: p.enabled, Interval: p.interval,
 		Sent: p.sent, SendErrors: p.errs.Load(), SendDropped: p.sender.Stats().Dropped,
+		SendAbandoned: sendAbandoned, SendAbandonedRunning: sendRunning,
+		ClockAbandoned: clockAbandoned, ClockAbandonedRunning: clockRunning,
 	}
 }
 
@@ -705,21 +727,57 @@ func (p *Publisher) Run(ctx context.Context) error {
 	}
 }
 
-// Close stops the publisher. Run returns and further calls fail with
-// [ErrClosed]. The transport is not closed. Close does not wait for the
-// Transport: the frames already queued are still sent, and a frame built
-// after Close (by a Publish in progress) is dropped and counted. Nor
-// does it wait for the Metrics calls and log records already queued:
-// they are still delivered (use [Publisher.FlushObservations] to wait
-// for them), and those of a frame sent after Close are dropped and
-// counted.
+// Close stops the publisher: Run returns and further calls fail with
+// [ErrClosed]. The transport is not closed. Close is CloseContext with a
+// context of [DefaultCloseTimeout].
 func (p *Publisher) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultCloseTimeout)
+	defer cancel()
+	return p.CloseContext(ctx)
+}
+
+// CloseContext stops the publisher, as Close does, and drains it within a
+// bound: it waits for the frames already queued to be sent, for a call of
+// the Clock in progress and for the Metrics calls and log records already
+// queued, until ctx is done and at most [DefaultCloseTimeout] in all,
+// whatever ctx. It then returns nil, or ctx's error or
+// context.DeadlineExceeded when it stopped waiting: the frames and
+// observations still queued are dropped and counted
+// ([PublisherState].SendDropped, [ObservationStats].Dropped), and a call
+// of the Transport's Send or of the Clock that has not returned is
+// abandoned and counted ([PublisherState].SendAbandoned and
+// SendAbandonedRunning, ClockAbandoned and ClockAbandonedRunning) until it
+// returns. A frame built after Close (by a Publish in progress) is
+// dropped and counted.
+//
+// Called from the Transport's Send, a Metrics method or the Logger's
+// handler, it does not wait for the call it is made from: what that
+// goroutine still has queued is delivered after the call returns.
+// CloseContext is safe to call more than once and from several
+// goroutines; each call waits as above, and a call of application code
+// is counted as abandoned once.
+//
+// Since v1.36.0. Before, Close did not wait: the frames and observations
+// queued were delivered after it returned, and a Send or Clock call that
+// did not return was counted nowhere.
+func (p *Publisher) CloseContext(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, DefaultCloseTimeout)
+	defer cancel()
 	p.closeOnce.Do(func() {
 		close(p.closed)
 		p.sender.Shut()
 		p.obs.shut()
 	})
-	return nil
+	err := p.sender.Close(ctx)
+	if p.clock != nil {
+		if e := p.clock.Wait(ctx); e != nil && err == nil {
+			err = e
+		}
+	}
+	if e := p.obs.close(ctx); e != nil && err == nil {
+		err = e
+	}
+	return err
 }
 
 // ObservationStats returns the counts of the publisher's Metrics calls

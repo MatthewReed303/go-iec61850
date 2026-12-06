@@ -3,6 +3,84 @@
 Behaviour changes between minor releases of go-iec61850 v1, and how to
 migrate. The release notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.36.0: Authorize bounded at every decision; Close counts what it stops waiting for; publishers drain on Close
+
+**What changed.**
+
+- Every call of `ServerOptions.Authorize` runs on a goroutine of its own
+  and is waited for at most `ServerOptions.AuthorizeTimeout` (5 s by
+  default, at most `MaxAuthorizeTimeout`, 1 min): at each decision point,
+  the variables of a Read or Write, the control services and the other
+  MMS requests. A call that has not returned then refuses its operation
+  with a reason matching `ErrDecisionTimedOut`, logged at Warn and counted
+  in `ServerStats.AuthorizerAbandoned` (and `AuthorizerAbandonedRunning`
+  until it returns). Until it returns, the next decisions of its
+  association are refused without calling it
+  (`AuthorizerNotCalled`); the decision it returns late is discarded
+  (`AuthorizerLate`). Before, a decision was waited for as long as it
+  took, and its association's requests waited with it. `NewServer`
+  refuses a negative `AuthorizeTimeout` or one above 1 min (an error
+  matching `ErrInvalidArgument`); zero is the default.
+- `Server.Close` and `Shutdown` count each call of application code they
+  stop waiting for in `ServerStats`, once, with a running count until it
+  returns, and log it once at Warn: control tasks
+  (`ControlTasksAbandoned`), `SettingGroupHandler` callbacks
+  (`SettingGroupCallbacksAbandoned`), a `ReportBuffer`
+  (`ReportBufferCallsAbandoned`), the GOOSE and SV publishers'
+  `Transport`, `Source` and `Clock` (`PublisherCallsAbandoned`), and a
+  call of `ServerOptions.Clock` in progress, which they now wait for
+  within their bound (`ClockCallsAbandoned`). No goroutine of the library
+  is left waiting for such a call.
+- `goose.Publisher.Close` and `sv.Publisher.Close` wait, at most
+  `DefaultCloseTimeout` (5 s), for the frames queued before them (GOOSE),
+  for `Run` (SV), for a `Clock` call in progress and for the `Metrics`
+  calls and log records queued; `CloseContext` takes a context. A call
+  of the `Transport`, the `Source` or the `Clock` that has not returned
+  is counted in `PublisherState.SendAbandoned` or `ClockAbandoned`. The
+  subscribers' `Close` waits for a call of `SubscriberConfig.Now` in
+  progress within the same bound (`SubscriberCounters.ClockAbandoned`).
+  Before, `Close` did not wait for the publishers' goroutines.
+- The GOOSE subscriber: a frame out of order no longer refreshes the
+  stream's timeAllowedToLive supervision nor sets its status to `ok`.
+  A stream of which only such frames arrive times out
+  (`EventTimeout`); after that, a lower stNum, or a lower sqNum of the
+  same stNum, is a restart whatever its `T`.
+
+**Who notices.** Servers whose `Authorizer` takes longer than 5 s, or
+waits for something that may not come: those operations are now refused
+(set `AuthorizeTimeout`, up to 1 min). Programs that call
+`Publisher.Close` with frames queued or a `Transport` that blocks: `Close`
+now takes up to 5 s and can return `context.DeadlineExceeded`. GOOSE
+subscribers of a publisher that restarts with a
+`T` that is not after its last one: its frames, out of order until now
+whatever the time, are now taken as a restart once the stream has timed
+out, and the stream reports `timeout` meanwhile instead of `ok`.
+
+**Why.** A decision hook and the waits of `Close` are bounded by the
+library and fail closed, and what they stop waiting for is counted where
+an operator sees it. A stream whose frames are all rejected is not
+alive.
+
+**Migration.** No option restores the old behaviour: no value of
+`AuthorizeTimeout` removes the bound. An `Authorizer` that needs longer
+sets `AuthorizeTimeout`; one that consults a remote service bounds that
+call itself, within it. Read the new `ServerStats` fields with the others.
+A publisher's application that needs `Close` to return at once passes a
+context that ends at once to `CloseContext` and reads `SendDropped`.
+
+```go
+srv, err := iec61850.NewServer(model, iec61850.ServerOptions{
+	Authorize:        authorize,
+	AuthorizeTimeout: 20 * time.Second, // at most iec61850.MaxAuthorizeTimeout
+})
+// ...
+st := srv.Stats()
+if st.AuthorizerAbandonedRunning > 0 || st.PublisherCallsAbandonedRunning > 0 {
+	slog.Warn("application calls still running", "authorizer", st.AuthorizerAbandonedRunning,
+		"publishers", st.PublisherCallsAbandonedRunning)
+}
+```
+
 ## v1.35.0: the per-source share stays below the bound; the Authorizer is bounded
 
 **What changed** (go-mms v1.25.0).

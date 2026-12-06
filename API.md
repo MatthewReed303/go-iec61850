@@ -1412,6 +1412,7 @@ type ServerOptions struct {
     // BRCB, URCB or LCB; 0: DefaultMinIntegrityPeriod (100 ms), negative: none.
     MinIntegrityPeriod time.Duration
     Authorize      Authorizer            // since v1.25.0; nil: nothing is asked
+    AuthorizeTimeout time.Duration       // bound of each Authorize call; 0: DefaultAuthorizeTimeout (5 s), at most MaxAuthorizeTimeout (1 min), negative refused (since v1.36.0)
     SecurityEvents func(SecurityEvent)   // since v1.25.0; nil: nothing is built
 }
 
@@ -1499,11 +1500,13 @@ are served as if the request had not arrived, and the state is checked
 again once it allows. A panic
 refuses, `runtime.Goexit` refuses and ends the association, and an allow
 after the association ended, `Close` or `Shutdown` refuses with
-`ErrDecisionEnded`. The decisions of the other confirmed MMS requests run
-in go-mms's Authorizer: since v1.35.0 (go-mms v1.25.0) they wait at most
-`MMS.AuthorizeTimeout` (5 s by default); one that has not returned
-refuses its request (`mms.ErrDecisionTimedOut`) and is counted in
-`Server.MMS().AuthorizerStats()`. Unset, the request path allocates as before.
+`ErrDecisionEnded`. Every decision is bounded by `AuthorizeTimeout`
+(since v1.36.0, see below). The decisions of the other confirmed MMS
+requests also run in go-mms's Authorizer: since v1.35.0 (go-mms v1.25.0)
+they wait at most `MMS.AuthorizeTimeout` (5 s by default) as well, the
+earlier bound refuses, and go-mms counts what it stops waiting for in
+`Server.MMS().AuthorizerStats()`. `ErrDecisionTimedOut` is
+`mms.ErrDecisionTimedOut`. Unset, the request path allocates as before.
 
 ### Server methods
 
@@ -1538,8 +1541,44 @@ type ServerStats struct {
     ObservationsAbandoned uint64 // observer lanes Close or Shutdown stopped waiting for (since v1.32.0)
     ListenerClosesAbandoned        uint64 // listener Closes Shutdown or ListenAndServe stopped waiting for (since v1.33.0)
     ListenerClosesAbandonedRunning int    // of those, the ones not returned yet (since v1.33.0)
+    // Since v1.36.0: the calls of application code Close or Shutdown
+    // stopped waiting for, each counted once (it only grows), and of
+    // those, the ones not returned yet (Running).
+    ControlTasksAbandoned, SettingGroupCallbacksAbandoned        uint64 // OnExecute and other control tasks; SettingGroupHandler
+    ControlTasksAbandonedRunning, SettingGroupCallbacksAbandonedRunning int
+    ReportBufferCallsAbandoned, PublisherCallsAbandoned, ClockCallsAbandoned        uint64 // ReportBuffer; GOOSE/SV Transport, Source and Clock; ServerOptions.Clock
+    ReportBufferCallsAbandonedRunning, PublisherCallsAbandonedRunning, ClockCallsAbandonedRunning int
+    // Since v1.36.0: Authorize calls the library stopped waiting for at
+    // AuthorizeTimeout (and Running), those that returned after it (Late,
+    // their decision discarded), and the decisions refused without a call
+    // while an abandoned call of their association ran (NotCalled).
+    AuthorizerAbandoned, AuthorizerLate, AuthorizerNotCalled uint64
+    AuthorizerAbandonedRunning int
 }
 ```
+
+`Close` and `Shutdown` wait for the application code the server runs
+within their bound (`Close` 5 s; `Shutdown` its context, at most 5 s):
+control tasks, `SettingGroupHandler` callbacks, a `ReportBuffer`, the
+GOOSE and SV publishers' `Transport`, `Source` and `Clock`, and a call of
+`ServerOptions.Clock` in progress. A call still running then is counted
+once in its `*Abandoned` field of `ServerStats`, and in its `*Running`
+field until it returns; each is logged once at Warn. No goroutine of the
+library waits for it (since v1.36.0; before, the publishers' and the
+report engine's were logged only, the control tasks' and setting group
+callbacks' were not counted in `ServerStats`, and the `Clock` call was
+not waited for).
+
+Every `Authorize` call runs on a goroutine of its own and is waited for
+at most `AuthorizeTimeout` (5 s by default, at most 1 min; since
+v1.36.0). A call that has not returned then refuses its operation with a
+reason matching `ErrDecisionTimedOut`, is logged at Warn and counted in
+`AuthorizerAbandoned` (and `AuthorizerAbandonedRunning`); until it
+returns, the next decisions of its association are refused without
+calling it (`AuthorizerNotCalled`), and the decision it returns late is
+discarded (`AuthorizerLate`). A panic refuses; a `runtime.Goexit` ends
+the association's goroutine, as before. No option or value removes the
+bound.
 
 A non-zero IntgPd below `MinIntegrityPeriod` written by an MMS client, or
 through `ReportEngine.HandleRCBWrite` or `JournalEngine.HandleLCBWrite`,
@@ -2009,6 +2048,10 @@ type PublisherState struct {
     Sent         uint64
     SendErrors   uint64 // frames the transport rejected (or panicked on)
     SendDropped  uint64 // frames not sent: SendQueue full, or Close (since v1.32.0)
+    // Since v1.36.0: the Transport.Send and Clock calls Close stopped
+    // waiting for (it only grows), and of those, the ones not returned yet.
+    SendAbandoned, ClockAbandoned               uint64
+    SendAbandonedRunning, ClockAbandonedRunning int
 }
 
 func NewPublisher(t Transport, cfg PublisherConfig) (*Publisher, error)
@@ -2020,8 +2063,21 @@ func (p *Publisher) State() PublisherState
 func (p *Publisher) Config() PublisherConfig
 func (p *Publisher) ObservationStats() ObservationStats
 func (p *Publisher) FlushObservations(ctx context.Context) error
-func (p *Publisher) Close() error
+func (p *Publisher) Close() error // CloseContext with a context of DefaultCloseTimeout
+func (p *Publisher) CloseContext(ctx context.Context) error // since v1.36.0
 ```
+
+`Close` and `CloseContext` drain the publisher within a bound (since
+v1.36.0; before, `Close` did not wait): they wait for the frames queued
+before them to be sent, for a `Clock` call in progress and for the
+`Metrics` calls and log records queued, until ctx is done and at most
+`DefaultCloseTimeout` (5 s) in all. They then return nil, or ctx's error
+or `context.DeadlineExceeded`: the frames and observations still queued
+are dropped and counted (`SendDropped`, `ObservationStats().Dropped`),
+and a `Send` or `Clock` call that has not returned is counted in
+`SendAbandoned` or `ClockAbandoned`, and in its `Running` count until it
+returns. Called from the Transport's `Send`, it does not wait for that
+call.
 
 Since v1.32.0 the Transport is called by a goroutine of the publisher
 only, never by `Publish`, `SetFlags`, `SetEnabled` or `Run`, and with no
@@ -2082,7 +2138,7 @@ func (s *Subscriber) CloseContext(ctx context.Context) error // waits for the Ha
 func (s *Subscriber) CallbacksRecovered() uint64 // OnDecodeError and Metrics calls
 func (s *Subscriber) DecodeErrorsDropped() uint64 // OnDecodeError calls the full queue dropped
 func (s *Subscriber) DecodeErrorsAbandoned() uint64 // closes that stopped waiting for OnDecodeError
-func (s *Subscriber) Counters() SubscriberCounters // frames and events, without application code
+func (s *Subscriber) Counters() SubscriberCounters // frames and events, without application code; ClockAbandoned(Running): Now calls Close stopped waiting for (since v1.36.0)
 func (s *Subscriber) ObservationStats() ObservationStats // Metrics calls and log records
 func (s *Subscriber) FlushObservations(ctx context.Context) error
 func (sub *Subscription) Events() <-chan Event
@@ -2356,6 +2412,11 @@ type PublisherState struct {
     Enabled bool; SmpSynch uint8; NextSmpCnt uint16
     Samples, Frames, Skipped, Late, SendErrors uint64
     Rate float64
+    // Since v1.36.0: the Runs Close stopped waiting for, held by the
+    // Transport's Send or the Source, and the Clock calls; it only grows.
+    // Running: of those, the ones not returned yet.
+    SendAbandoned, ClockAbandoned               uint64
+    SendAbandonedRunning, ClockAbandonedRunning int
 }
 
 func NewPublisher(t Transport, cfg PublisherConfig) (*Publisher, error)
@@ -2369,7 +2430,8 @@ func (p *Publisher) State() PublisherState
 func (p *Publisher) Config() PublisherConfig
 func (p *Publisher) ObservationStats() ObservationStats
 func (p *Publisher) FlushObservations(ctx context.Context) error
-func (p *Publisher) Close() error
+func (p *Publisher) Close() error // CloseContext with a context of DefaultCloseTimeout
+func (p *Publisher) CloseContext(ctx context.Context) error // since v1.36.0: waits for Run, the Clock and the observations, bounded
 func SamplesPerSecond(smpRate uint16, mod SmpMod, nominalFrequency float64) float64
 func DefaultSmpCntWrap(rate float64) int
 ```
@@ -2464,7 +2526,7 @@ func (s *Subscriber) Close() error // waits for OnASDU at most DefaultCloseTimeo
 func (s *Subscriber) CallbacksRecovered() uint64 // OnDecodeError and Metrics calls
 func (s *Subscriber) DecodeErrorsDropped() uint64 // OnDecodeError calls the full queue dropped
 func (s *Subscriber) DecodeErrorsAbandoned() uint64 // closes that stopped waiting for OnDecodeError
-func (s *Subscriber) Counters() SubscriberCounters // frames and events, without application code
+func (s *Subscriber) Counters() SubscriberCounters // frames and events, without application code; ClockAbandoned(Running): Now calls Close stopped waiting for (since v1.36.0)
 func (s *Subscriber) ObservationStats() ObservationStats // Metrics calls and log records
 func (s *Subscriber) FlushObservations(ctx context.Context) error
 func (sub *Subscription) Events() <-chan Event

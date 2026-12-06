@@ -3,6 +3,7 @@
 package iec61850
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -99,7 +100,13 @@ type SVEngine struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	// wg holds the publishers' Run goroutines (see GOOSEEngine.wg).
+	wg          goroutineGroup
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	// abandoned sums the Runs held by a Transport or Source that the
+	// closes of the publishers stopped waiting for.
+	abandoned abandonCounts
 
 	mu    sync.RWMutex
 	svcbs map[string]*svcbRuntime // key: store-key prefix "LD/LLN0$MS$name"
@@ -140,6 +147,7 @@ func (s *Server) EnableSV(opts SVOptions) (*SVEngine, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &SVEngine{s: s, opts: opts, src: opts.Transport.HardwareAddr(), log: opts.Logger, logs: logs, ctx: ctx, cancel: cancel, svcbs: map[string]*svcbRuntime{}}
+	e.closeCtx, e.closeCancel = context.WithCancel(context.Background())
 	for i := range s.model.LogicalDevices {
 		ld := &s.model.LogicalDevices[i]
 		for j := range ld.LogicalNodes {
@@ -229,21 +237,62 @@ func (e *SVEngine) SetEnabled(ref string, enabled bool) error {
 }
 
 // Stop stops all publishers. It is idempotent; [Server.Close] calls it.
-// It waits at most 5 seconds for the publishers' goroutines (see
-// [Server.Close]): a publisher whose Transport or Source does not return
-// is abandoned (it ends when the call returns). Before v1.32.0 Stop
-// waited for them without a bound.
+// It closes the publishers ([sv.Publisher.CloseContext]) and waits for
+// their goroutines, at most 5 seconds in all (see [Server.Close]): a
+// publisher whose Transport or Source does not return is abandoned (it
+// ends when the call returns), counted in
+// [ServerStats].PublisherCallsAbandoned and, until it returns,
+// PublisherCallsAbandonedRunning, and logged at Warn (since v1.36.0;
+// before, only logged). Before v1.32.0 Stop waited for them without a
+// bound.
 func (e *SVEngine) Stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), closeTaskBudget)
 	defer cancel()
 	_ = e.stop(ctx)
 }
 
-// stop stops all publishers and waits for their goroutines until ctx
-// ends; it then returns ctx's error.
+// stop stops all publishers, closes them and waits for their goroutines
+// until ctx ends; it then returns ctx's error.
 func (e *SVEngine) stop(ctx context.Context) error {
 	e.cancel()
-	return waitGroupContext(ctx, &e.wg)
+	e.mu.RLock()
+	rts := make([]*svcbRuntime, 0, len(e.svcbs))
+	for _, rt := range e.svcbs {
+		rts = append(rts, rt)
+	}
+	e.mu.RUnlock()
+	sort.Slice(rts, func(i, j int) bool { return rts[i].prefix < rts[j].prefix })
+	var err error
+	for _, rt := range rts {
+		rt.mu.Lock()
+		pub := rt.pub
+		rt.mu.Unlock()
+		if pub != nil {
+			if cerr := e.retire(ctx, rt.prefix, pub); cerr != nil && err == nil {
+				err = cerr
+			}
+		}
+	}
+	stopClosing := context.AfterFunc(ctx, e.closeCancel)
+	defer stopClosing()
+	// Those still closing when the wait ends stop waiting then.
+	defer e.closeCancel()
+	_, werr := e.wg.wait(ctx, false)
+	return cmp.Or(err, werr)
+}
+
+// retire closes pub within ctx, keeps its counts of abandoned calls and
+// logs a Run held by the Transport or the Source it stopped waiting for.
+func (e *SVEngine) retire(ctx context.Context, ref string, pub *sv.Publisher) error {
+	err := pub.CloseContext(ctx)
+	added := e.abandoned.record(pub, func() (uint64, int) {
+		st := pub.State()
+		return st.SendAbandoned + st.ClockAbandoned, st.SendAbandonedRunning + st.ClockAbandonedRunning
+	})
+	if added > 0 {
+		e.log.Warn("iec61850: SV publisher closed without waiting for its Transport or Source", "svcbRef", ref, "abandoned", added, "error", err)
+	}
+	return err
 }
 
 func (rt *svcbRuntime) key(field string) string { return rt.prefix + "$" + field }
@@ -330,14 +379,13 @@ func (rt *svcbRuntime) enable(on bool, src sv.MAC) (svID string, leaves int, cha
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if !on {
+		// Run returns and its goroutine closes the publisher: the close
+		// is never made under mu.
 		if rt.stop != nil {
 			rt.stop()
 			rt.stop = nil
 		}
-		if rt.pub != nil {
-			_ = rt.pub.Close()
-			rt.pub = nil
-		}
+		rt.pub = nil
 		rt.e.s.store.Set(rt.key("SvEna"), mms.NewBoolean(false))
 		return "", 0, true, nil
 	}
@@ -404,7 +452,7 @@ func (rt *svcbRuntime) enable(on bool, src sv.MAC) (svID string, leaves int, cha
 		// (runtime.Goexit): the publisher is closed by a deferred call.
 		returned := false
 		defer func() {
-			_ = pub.Close()
+			_ = rt.e.retire(rt.e.closeCtx, rt.prefix, pub)
 			if !returned {
 				rt.e.s.cb.exited("SV publisher", "svcbRef", rt.prefix)
 			}

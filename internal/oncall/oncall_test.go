@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-var allKinds = []Kind{Lane, Queue, ASDU, Handler, Conn, Task}
+var allKinds = []Kind{Lane, Queue, ASDU, Handler, Conn, Task, Clock, Publish}
 
 // Every trampoline is a frame of its own, so that Self recognises the
 // goroutine of its group: under the default inlining (this run) and, run

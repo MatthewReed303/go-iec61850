@@ -21,7 +21,9 @@ import (
 const DefaultASDUQueue = 256
 
 // DefaultCloseTimeout bounds how long [Subscription.Close] and
-// [Subscriber.Close] wait for an OnASDU call in progress to return.
+// [Subscriber.Close] wait for an OnASDU call in progress to return, and
+// how long [Publisher.Close] and [Publisher.CloseContext] drain the
+// publisher (since v1.36.0).
 const DefaultCloseTimeout = 5 * time.Second
 
 // asduQueue hands the accepted ASDUs of a subscription to OnASDU on a

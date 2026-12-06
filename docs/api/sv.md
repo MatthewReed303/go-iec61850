@@ -105,7 +105,7 @@ DefaultASDUQueue is the default of SubscriptionConfig.ASDUQueue: the number of r
 const DefaultCloseTimeout = 5 * time.Second
 ```
 
-DefaultCloseTimeout bounds how long [Subscription.Close](#func-subscription-close) and [Subscriber.Close](#func-subscriber-close) wait for an OnASDU call in progress to return.
+DefaultCloseTimeout bounds how long [Subscription.Close](#func-subscription-close) and [Subscriber.Close](#func-subscriber-close) wait for an OnASDU call in progress to return, and how long [Publisher.Close](#func-publisher-close) and [Publisher.CloseContext](#func-publisher-closecontext) drain the publisher (since v1.36.0).
 
 ```go
 const DefaultDecodeErrorQueue = 64
@@ -1103,6 +1103,11 @@ type Publisher struct {
 
 	// Scratch storage of the sending goroutine.
 
+	// run is the Run in progress, nil when none runs; self is its
+	// goroutine, so that a Close called from the Transport or the Source
+	// does not wait for itself. A Run that a Close stopped waiting for is
+	// counted in abandoned and, until it returns, abandonedRunning.
+
 }
 ```
 
@@ -1122,9 +1127,19 @@ NewPublisher validates cfg and returns a publisher on t.
 func (p *Publisher) Close() error
 ```
 
-Close stops Run. It does not close the transport.
+Close stops Run. It does not close the transport. Close is CloseContext with a context of DefaultCloseTimeout.
 
-Close does not wait for the Metrics calls and log records already queued: they are still delivered (use [Publisher.FlushObservations](#func-publisher-flushobservations) to wait for them), and later ones are dropped and counted.
+#### func (Publisher) CloseContext
+
+```go
+func (p *Publisher) CloseContext(ctx context.Context) error
+```
+
+CloseContext stops Run, as Close does, and drains the publisher within a bound: it waits for a Run in progress to return (it returns at once unless the Transport's Send or the Source holds it), for a call of the Clock in progress and for the Metrics calls and log records already queued, until ctx is done and at most DefaultCloseTimeout in all, whatever ctx. It then returns nil, or ctx's error or context.DeadlineExceeded when it stopped waiting: the observations still queued are dropped and counted ([ObservationStats](#type-observationstats).Dropped), and a Run held by the Transport or the Source, or a call of the Clock, that has not returned is abandoned and counted ([PublisherState](#type-publisherstate). SendAbandoned and SendAbandonedRunning, ClockAbandoned and ClockAbandonedRunning) until it returns.
+
+Called from the Transport's Send or the Source, it does not wait for the Run it is called from; called from a Metrics method or the Logger's handler, it does not wait for that call's queue. CloseContext is safe to call more than once and from several goroutines; each call waits as above, and a Run is counted as abandoned once.
+
+Since v1.36.0. Before, Close did not wait: the observations queued were delivered after it returned, and a Send or Source call that did not return was counted nowhere.
 
 #### func (Publisher) Config
 
@@ -1153,7 +1168,7 @@ ObservationStats returns the counts of the publisher's Metrics calls and log rec
 #### func (Publisher) Run
 
 ```go
-func (p *Publisher) Run(ctx context.Context) error
+func (p *Publisher) Run(ctx context.Context) (err error)
 ```
 
 Run sends the stream until ctx is done (returning nil) or the publisher is closed (returning nil). Transport errors are counted and logged but do not stop Run, except ErrClosed from the transport, which is returned. Run may be called only once at a time.
@@ -1352,6 +1367,20 @@ type PublisherState struct {
 
 	// Rate is the configured rate in samples per second.
 	Rate float64
+
+	// SendAbandoned counts the Runs that a [Publisher.CloseContext] (or
+	// Close) stopped waiting for at its bound, held by the Transport's
+	// Send or the Source; it only grows. SendAbandonedRunning is how many
+	// of them have not returned yet. Since v1.36.0.
+	SendAbandoned        uint64
+	SendAbandonedRunning int
+
+	// ClockAbandoned counts the calls of PublisherConfig.Clock (or Now)
+	// that a [Publisher.CloseContext] (or Close) stopped waiting for at
+	// its bound; it only grows. ClockAbandonedRunning is how many of them
+	// have not returned yet. Since v1.36.0.
+	ClockAbandoned        uint64
+	ClockAbandonedRunning int
 }
 ```
 
@@ -1663,7 +1692,7 @@ CheckTimeouts runs one timeout check (Run calls it periodically).
 func (s *Subscriber) Close() error
 ```
 
-Close stops Run and closes every subscription. It does not close the transport. Run returns nil, also when it is waiting for a frame on a transport that delivers none: Close ends the context Run gives to the transport's Recv. Close does not wait for Run to return. It waits for the OnASDU calls in progress as [Subscription.Close](#func-subscription-close) does, and stops the OnDecodeError calls and waits for those queued (see [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue)), at most DefaultCloseTimeout in all, and then returns [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded). Close is safe to call more than once and from multiple goroutines, OnASDU and OnDecodeError included.
+Close stops Run and closes every subscription. It does not close the transport. Run returns nil, also when it is waiting for a frame on a transport that delivers none: Close ends the context Run gives to the transport's Recv. Close does not wait for Run to return. It waits for the OnASDU calls in progress as [Subscription.Close](#func-subscription-close) does, and stops the OnDecodeError calls and waits for those queued (see [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue)), and waits for a call of SubscriberConfig.Now in progress (since v1.36.0; one that has not returned is counted in [SubscriberCounters](#type-subscribercounters).ClockAbandoned), at most DefaultCloseTimeout in all, and then returns [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded). Close is safe to call more than once and from multiple goroutines, OnASDU and OnDecodeError included.
 
 #### func (Subscriber) Counters
 
@@ -1838,6 +1867,13 @@ type SubscriberCounters struct {
 	// Events counts the events of the subscriptions (Metrics.Event);
 	// EventsDropped those dropped because the event queue was full.
 	Events, EventsDropped uint64
+
+	// ClockAbandoned counts the calls of SubscriberConfig.Now that a
+	// Close stopped waiting for at its bound; it only grows.
+	// ClockAbandonedRunning is how many of them have not returned yet.
+	// Since v1.36.0.
+	ClockAbandoned        uint64
+	ClockAbandonedRunning int
 }
 ```
 

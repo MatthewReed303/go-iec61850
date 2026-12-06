@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-mms"
@@ -19,6 +22,23 @@ import (
 // operation does not start. It is [mms.ErrDecisionEnded], so errors.Is
 // matches either. Since v1.25.0.
 var ErrDecisionEnded = mms.ErrDecisionEnded
+
+// DefaultAuthorizeTimeout is the bound of a call of the [Authorizer] when
+// [ServerOptions].AuthorizeTimeout is zero. Since v1.36.0.
+const DefaultAuthorizeTimeout = 5 * time.Second
+
+// MaxAuthorizeTimeout is the largest [ServerOptions].AuthorizeTimeout:
+// [NewServer] refuses a larger one. Since v1.36.0.
+const MaxAuthorizeTimeout = time.Minute
+
+// ErrDecisionTimedOut is matched by the reason of an operation the server
+// refused without the [Authorizer]'s decision: the Authorizer had not
+// returned within [ServerOptions].AuthorizeTimeout, or it was not called
+// because a call of it for the same association that had not returned
+// within its bound still ran. Such an operation is refused like any other
+// refusal of the Authorizer. It is [mms.ErrDecisionTimedOut]: the
+// refusals of go-mms's own bound match it too. Since v1.36.0.
+var ErrDecisionTimedOut = mms.ErrDecisionTimedOut
 
 // ACSIService is the IEC 61850-7-2 service of an [AuthorizationRequest]
 // and a [SecurityEvent], as IEC 61850-8-1 maps it to MMS. Since v1.25.0.
@@ -204,33 +224,44 @@ func (s ACSIService) String() string {
 // ended, after [Server.Close] or after [Server.Shutdown] started refuses
 // with [ErrDecisionEnded].
 //
-// A Read or Write of variables, and a control service, is decided on the
-// goroutine of the association's [Server.Serve]. Every other request, and
-// the decision of [mms.ServerOptions].Authorize set in MMS, is decided in
-// go-mms's Authorizer, which since go-mms v1.25.0 (go-iec61850 v1.35.0)
-// runs on a goroutine of its own and waits at most MMS.AuthorizeTimeout
-// (5 s by default): a decision that has not returned by then refuses the
-// request ([mms.ErrDecisionTimedOut]) and is counted in
-// [mms.Server.AuthorizerStats], and the association's next such requests
-// are refused without asking it meanwhile. Either way, while it runs, that
-// association's next request waits and the other associations go on.
+// Every decision (a variable's Read or Write, a control service, every
+// other MMS request) runs on a goroutine of its own, and the request
+// waits for it at most [ServerOptions].AuthorizeTimeout (5 s by default;
+// no value waits without a bound). ctx is the request's context
+// ([mms.ServerConnFromContext], [mms.InvokeIDFromContext]); its deadline
+// is the AuthorizeTimeout, and it ends when the association ends. A
+// decision that has not returned at the bound, or when ctx ends first,
+// grants nothing: the operation is refused (the reason matches
+// [ErrDecisionTimedOut] at the bound, [ErrDecisionEnded] when ctx ended)
+// and answered at once, the call is abandoned, counted in
+// [ServerStats].AuthorizerAbandoned and, until it returns,
+// AuthorizerAbandonedRunning, and logged at Warn; the association's
+// further operations are refused without calling the Authorizer while it
+// runs (AuthorizerNotCalled), and what it returns is discarded
+// (AuthorizerLate). Before v1.36.0 the
+// request waited for it until it returned or [Server.Shutdown] stopped
+// waiting.
 //
-// A control service is decided on receipt, before the control leaves its
-// state (IEC 61850-7-2:2010 20.2.1, 20.2.2 a), 20.3.3 a), 20.4 a)): while
-// the decision runs, the control stays as it was and the other
-// associations' commands for it are carried out or refused as if the
-// request had not arrived (since v1.32.0; before, the control was
-// Selecting, Testing or WaitActivation meanwhile, and the other
-// associations' commands were refused). An Operate the Authorizer refuses
-// to the client that holds an SBO selection ends that selection. ctx is
-// the request's context ([mms.ServerConnFromContext],
-// [mms.InvokeIDFromContext]); it ends when the association ends, and in
-// go-mms's Authorizer at MMS.AuthorizeTimeout. A decision on the Serve
-// goroutine that blocks grants nothing and holds the association and its
-// MaxConnections place until it returns; [Server.Shutdown] stops waiting
-// for it when its context ends and counts the connection in
-// [ServerStats].ConnectionsAbandoned. It must not call Shutdown except in
-// a new goroutine: Shutdown waits for the request.
+// The requests other than a Read or Write of variables and a control
+// service are decided in go-mms's Authorizer (since go-iec61850 v1.35.0),
+// which runs the decision, after [mms.ServerOptions].Authorize set in MMS,
+// on a goroutine of its own as well and waits at most MMS.AuthorizeTimeout
+// (5 s by default); the earlier of the two bounds refuses. go-mms counts
+// what it stops waiting for in [mms.Server.AuthorizerStats], and
+// [ErrDecisionTimedOut] is [mms.ErrDecisionTimedOut], so its refusals
+// match it too.
+//
+// While a decision runs, that association's next request waits and the
+// other associations go on. A control service is decided on receipt,
+// before the control leaves its state (IEC 61850-7-2:2010 20.2.1, 20.2.2
+// a), 20.3.3 a), 20.4 a)): while the decision runs, the control stays as
+// it was and the other associations' commands for it are carried out or
+// refused as if the request had not arrived (since v1.32.0; before, the
+// control was Selecting, Testing or WaitActivation meanwhile, and the
+// other associations' commands were refused). An Operate the Authorizer
+// refuses to the client that holds an SBO selection ends that selection.
+// It must not call Shutdown except in a new goroutine: Shutdown waits for
+// the request.
 //
 // It must be safe for concurrent use.
 type Authorizer func(ctx context.Context, req AuthorizationRequest) error
@@ -380,6 +411,62 @@ type serverSecurity struct {
 	// ended reports whether the server is closed or shutting down; set by
 	// NewServer once the Server exists.
 	ended func() bool
+
+	// timeout is ServerOptions.AuthorizeTimeout resolved.
+	timeout time.Duration
+	// pending are the abandoned calls still running, by association:
+	// that association's operations are refused without a call while one
+	// runs.
+	pendingMu sync.Mutex
+	pending   map[*mms.ServerConn]*decisionCall
+	// The counts of ServerStats.Authorizer*.
+	abandoned        atomic.Uint64
+	abandonedRunning atomic.Int64
+	late             atomic.Uint64
+	notCalled        atomic.Uint64
+}
+
+// authorizeTimeout resolves ServerOptions.AuthorizeTimeout: zero is the
+// default; NewServer refuses a negative one or one above the maximum.
+func authorizeTimeout(d time.Duration) (time.Duration, error) {
+	switch {
+	case d == 0:
+		return DefaultAuthorizeTimeout, nil
+	case d < 0 || d > MaxAuthorizeTimeout:
+		return 0, optionsError{what: "ServerOptions.AuthorizeTimeout", err: fmt.Errorf("%v out of range (0 for %v, at most %v)", d, DefaultAuthorizeTimeout, MaxAuthorizeTimeout)}
+	}
+	return d, nil
+}
+
+// decisionTimeoutError is the reason of an operation refused without the
+// Authorizer's decision.
+type decisionTimeoutError struct {
+	bound     time.Duration
+	notCalled bool
+}
+
+func (e *decisionTimeoutError) Error() string {
+	if e.notCalled {
+		return fmt.Sprintf("iec61850: the authorizer was not called: a call of it for this association that did not return within %v still runs", e.bound)
+	}
+	return fmt.Sprintf("iec61850: the authorizer did not return within %v", e.bound)
+}
+
+func (e *decisionTimeoutError) Is(target error) bool { return target == ErrDecisionTimedOut }
+
+// errAuthorizeBound is the cause of the context of a decision that
+// AuthorizeTimeout ended. It matches context.DeadlineExceeded.
+var errAuthorizeBound = fmt.Errorf("authorizer not returned within ServerOptions.AuthorizeTimeout: %w", context.DeadlineExceeded)
+
+// decisionCall is one call of the Authorizer on a goroutine of its own.
+type decisionCall struct {
+	done   chan struct{} // closed when the call's goroutine ended
+	reason error
+	exited bool // the Authorizer called runtime.Goexit
+
+	mu        sync.Mutex
+	returned  bool
+	abandoned bool
 }
 
 // decide asks the Authorizer about req, filling Conn and InvokeID from
@@ -406,21 +493,127 @@ func (sec *serverSecurity) decide(ctx context.Context, req AuthorizationRequest)
 	return reason
 }
 
-// call runs the Authorizer under the guard: a panic refuses.
-func (sec *serverSecurity) call(ctx context.Context, req AuthorizationRequest) (err error) {
-	normal := false
+// call asks the Authorizer about req on a goroutine of its own and waits
+// for it until ctx ends or the timeout has passed. A call that has not
+// returned then is abandoned: counted until it returns, recorded for its
+// association so that the
+// association's next operations are refused without calling it again,
+// and its decision discarded when it comes. The reason is then an error
+// matching ErrDecisionTimedOut at the bound, ErrDecisionEnded when ctx
+// ended first. A panic refuses; an Authorizer that calls runtime.Goexit
+// ends the calling goroutine, as when it ran there.
+func (sec *serverSecurity) call(ctx context.Context, req AuthorizationRequest) error {
+	if sec.pendingFor(req.Conn) {
+		sec.notCalled.Add(1)
+		return &decisionTimeoutError{bound: sec.timeout, notCalled: true}
+	}
+	dctx, cancel := context.WithTimeoutCause(ctx, sec.timeout, errAuthorizeBound)
+	defer cancel()
+	c := &decisionCall{done: make(chan struct{})}
+	go func() {
+		returned := false
+		defer func() {
+			c.mu.Lock()
+			c.returned, c.exited = true, !returned
+			abandoned := c.abandoned
+			c.mu.Unlock()
+			if abandoned {
+				// Its decision is discarded.
+				if !returned {
+					sec.cb.exited("Authorizer", "service", req.Service.String(), "ref", req.Reference)
+				}
+				sec.late.Add(1)
+				sec.abandonedRunning.Add(-1)
+				sec.clearPending(req.Conn, c)
+			}
+			close(c.done)
+		}()
+		c.reason = sec.guarded(dctx, req)
+		returned = true
+	}()
+	select {
+	case <-c.done:
+	case <-dctx.Done():
+		if err := sec.abandon(dctx, req, c); err != nil {
+			return err
+		}
+		// It returned as the bound came: abandon saw c.returned under
+		// c.mu, after the goroutine had set c.reason and c.exited.
+	}
+	if c.exited {
+		sec.cb.exited("Authorizer", "service", req.Service.String(), "ref", req.Reference)
+		runtime.Goexit()
+	}
+	return c.reason
+}
+
+// abandon records c as abandoned and returns the reason of the refusal,
+// or returns nil when c has returned meanwhile.
+func (sec *serverSecurity) abandon(dctx context.Context, req AuthorizationRequest, c *decisionCall) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.returned {
+		return nil
+	}
+	c.abandoned = true
+	sec.abandoned.Add(1)
+	sec.abandonedRunning.Add(1)
+	sec.setPending(req.Conn, c)
+	var reason error
+	// A deadline is this bound or go-mms's (MMS.AuthorizeTimeout), whichever
+	// came first; otherwise ctx ended with its association or the server.
+	if errors.Is(context.Cause(dctx), context.DeadlineExceeded) {
+		reason = &decisionTimeoutError{bound: sec.timeout}
+	} else {
+		reason = fmt.Errorf("%w: %w", ErrDecisionEnded, context.Cause(dctx))
+	}
+	sec.logger.Warn("iec61850: stopped waiting for the authorizer; operation refused", "service", req.Service.String(),
+		"ref", req.Reference, "authorize_timeout", sec.timeout, "error", reason)
+	return reason
+}
+
+// guarded runs the Authorizer under the guard: a panic refuses.
+func (sec *serverSecurity) guarded(ctx context.Context, req AuthorizationRequest) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = sec.cb.recovered("Authorizer", r, "service", req.Service.String(), "ref", req.Reference)
-			return
-		}
-		if !normal {
-			sec.cb.exited("Authorizer", "service", req.Service.String(), "ref", req.Reference)
 		}
 	}()
-	err = sec.authorize(ctx, req)
-	normal = true
-	return err
+	return sec.authorize(ctx, req)
+}
+
+// pendingFor reports whether an abandoned call for the association sc
+// still runs.
+func (sec *serverSecurity) pendingFor(sc *mms.ServerConn) bool {
+	if sc == nil {
+		return false
+	}
+	sec.pendingMu.Lock()
+	defer sec.pendingMu.Unlock()
+	return sec.pending[sc] != nil
+}
+
+func (sec *serverSecurity) setPending(sc *mms.ServerConn, c *decisionCall) {
+	if sc == nil {
+		return
+	}
+	sec.pendingMu.Lock()
+	defer sec.pendingMu.Unlock()
+	if sec.pending == nil {
+		sec.pending = make(map[*mms.ServerConn]*decisionCall)
+	}
+	sec.pending[sc] = c
+}
+
+func (sec *serverSecurity) clearPending(sc *mms.ServerConn, c *decisionCall) {
+	if sc == nil {
+		return
+	}
+	sec.pendingMu.Lock()
+	defer sec.pendingMu.Unlock()
+	if sec.pending[sc] == c {
+		delete(sec.pending, sc)
+	}
 }
 
 // observe reports e, keyed by the association of ctx, to the observer:

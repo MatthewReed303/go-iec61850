@@ -76,6 +76,13 @@ type Lane[T any] struct {
 
 	self oncall.Group // the delivering goroutine
 
+	// calling is set while a deliver call runs; callAbandoned when a Close
+	// stopped waiting for that call (counted in callsAbandoned and, until
+	// it returns, callsRunning).
+	calling, callAbandoned bool
+	callsAbandoned         atomic.Uint64
+	callsRunning           atomic.Int64
+
 	delivered, dropped, recovered, exited, abandoned atomic.Uint64
 }
 
@@ -146,6 +153,33 @@ func (q *Lane[T]) Idle() bool {
 // Drop counts one observation dropped before it reached the lane.
 func (q *Lane[T]) Drop() { q.dropped.Add(1) }
 
+// CallsAbandoned returns the number of deliver calls a Close stopped
+// waiting for (it only grows) and how many of them have not returned yet.
+// A call is counted once, however many Close calls stop waiting for it.
+func (q *Lane[T]) CallsAbandoned() (total uint64, running int) {
+	return q.callsAbandoned.Load(), int(q.callsRunning.Load())
+}
+
+// abandonCallLocked counts the deliver call in progress, if any, as
+// abandoned; q.mu is held.
+func (q *Lane[T]) abandonCallLocked() {
+	if q.calling && !q.callAbandoned {
+		q.callAbandoned = true
+		q.callsAbandoned.Add(1)
+		q.callsRunning.Add(1)
+	}
+}
+
+// callEndedLocked records that the deliver call in progress ended; q.mu
+// is held.
+func (q *Lane[T]) callEndedLocked() {
+	q.calling = false
+	if q.callAbandoned {
+		q.callAbandoned = false
+		q.callsRunning.Add(-1)
+	}
+}
+
 // Stats returns the counts of the lane.
 func (q *Lane[T]) Stats() Stats {
 	return Stats{
@@ -204,12 +238,13 @@ func (q *Lane[T]) skip() bool {
 // done and at most 5 s, for the goroutine to deliver those already
 // queued and end. When ctx or the 5 s end first, the goroutine drops what
 // is still queued (counted) and ends once the call in progress returns;
-// Close counts itself in Abandoned and returns ctx's error or
-// context.DeadlineExceeded. Called from the lane's goroutine it returns
-// nil at once: the goroutine delivers what is queued after the call
-// returns. Called from the goroutine of another lane while this one
-// delivers, it returns nil at once as well and counts itself in
-// Abandoned.
+// Close counts itself in Abandoned, counts the call in progress in
+// CallsAbandoned, and returns ctx's error or context.DeadlineExceeded.
+// Called from the lane's goroutine it returns nil at once: the goroutine
+// delivers what is queued after the call returns. Called from the
+// goroutine of another lane while this one delivers, it returns nil at
+// once as well and counts itself in Abandoned and the call in progress
+// in CallsAbandoned.
 func (q *Lane[T]) Close(ctx context.Context) error {
 	q.mu.Lock()
 	q.closed = true
@@ -222,12 +257,24 @@ func (q *Lane[T]) Close(ctx context.Context) error {
 	}
 	idle := q.idle
 	q.mu.Unlock()
-	if q.skip() {
+	switch oncall.Self(oncall.Lane, &q.self) {
+	case oncall.Own:
 		return nil
+	case oncall.Maybe:
+		// Possibly another lane's goroutine: not waited for, and the
+		// call in progress is counted as abandoned.
+		q.mu.Lock()
+		q.abandonCallLocked()
+		q.mu.Unlock()
+		q.abandoned.Add(1)
+		return nil
+	case oncall.Elsewhere:
+		// Not recognised as the lane's own goroutine: wait, bounded.
 	}
 	if err := oncall.Wait(ctx, idle); err != nil {
 		q.mu.Lock()
 		q.discard = true
+		q.abandonCallLocked()
 		q.mu.Unlock()
 		q.abandoned.Add(1)
 		return err
@@ -292,6 +339,7 @@ func (q *Lane[T]) loop() {
 			q.onExit()
 		}
 		q.mu.Lock()
+		q.callEndedLocked()
 		q.taken++
 		q.releaseLocked()
 		more := q.n > 0
@@ -320,6 +368,8 @@ func (q *Lane[T]) loop() {
 		if discard {
 			q.taken++
 			q.releaseLocked()
+		} else {
+			q.calling = true
 		}
 		q.mu.Unlock()
 		if discard {
@@ -330,6 +380,7 @@ func (q *Lane[T]) loop() {
 			q.delivered.Add(1)
 		}
 		q.mu.Lock()
+		q.callEndedLocked()
 		q.taken++
 		q.releaseLocked()
 		q.mu.Unlock()

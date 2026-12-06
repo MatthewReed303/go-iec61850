@@ -497,15 +497,26 @@ type SubscriberCounters struct {
 	// Events counts the events of the subscriptions (Metrics.Event);
 	// EventsDropped those dropped because the event queue was full.
 	Events, EventsDropped uint64
+
+	// ClockAbandoned counts the calls of SubscriberConfig.Now that a
+	// Close stopped waiting for at its bound; it only grows.
+	// ClockAbandonedRunning is how many of them have not returned yet.
+	// Since v1.36.0.
+	ClockAbandoned        uint64
+	ClockAbandonedRunning int
 }
 
 // Counters returns the subscriber's counters.
 func (s *Subscriber) Counters() SubscriberCounters {
-	return SubscriberCounters{
+	c := SubscriberCounters{
 		ASDUs: s.asdus.Load(), DroppedDecode: s.droppedDecode.Load(), DroppedSimulation: s.droppedSimulation.Load(),
 		DroppedFiltered: s.droppedFiltered.Load(), DroppedStreams: s.droppedStreams.Load(),
 		Events: s.events.Load(), EventsDropped: s.eventsDropped.Load(),
 	}
+	if s.clock != nil {
+		c.ClockAbandoned, c.ClockAbandonedRunning = s.clock.Abandoned()
+	}
+	return c
 }
 
 // ObservationStats returns the counts of the subscriber's Metrics calls
@@ -652,8 +663,11 @@ func (s *Subscriber) Subscribe(cfg SubscriptionConfig) (*Subscription, error) {
 // transport's Recv. Close does not wait for Run to return. It waits for
 // the OnASDU calls in progress as [Subscription.Close] does, and stops
 // the OnDecodeError calls and waits for those queued (see
-// [SubscriberConfig.DecodeErrorQueue]), at most [DefaultCloseTimeout] in
-// all, and then returns [context.DeadlineExceeded]. Close is safe to call
+// [SubscriberConfig.DecodeErrorQueue]), and waits for a call of
+// SubscriberConfig.Now in progress (since v1.36.0; one that has not
+// returned is counted in [SubscriberCounters].ClockAbandoned), at most
+// [DefaultCloseTimeout] in all, and then returns
+// [context.DeadlineExceeded]. Close is safe to call
 // more than once and from multiple goroutines, OnASDU and OnDecodeError
 // included.
 func (s *Subscriber) Close() error {
@@ -680,6 +694,11 @@ func (s *Subscriber) Close() error {
 	}
 	if e := s.decodeErrs.Wait(ctx); e != nil && err == nil {
 		err = e
+	}
+	if s.clock != nil {
+		if e := s.clock.Wait(ctx); e != nil && err == nil {
+			err = e
+		}
 	}
 	if e := s.obs.close(ctx); e != nil && err == nil {
 		err = e

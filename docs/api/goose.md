@@ -81,7 +81,7 @@ Default retransmission parameters (IEC 61850-8-1 Annex C leaves the values to co
 const DefaultCloseTimeout = 5 * time.Second
 ```
 
-DefaultCloseTimeout bounds how long [Subscription.Close](#func-subscription-close) and [Subscriber.Close](#func-subscriber-close) wait for a Handler's goroutine to hand on the events still queued and end. A Handler that ignores its subscription being closed is abandoned after it, and counted.
+DefaultCloseTimeout bounds how long [Subscription.Close](#func-subscription-close) and [Subscriber.Close](#func-subscriber-close) wait for a Handler's goroutine to hand on the events still queued and end. A Handler that ignores its subscription being closed is abandoned after it, and counted. It also bounds [Publisher.Close](#func-publisher-close) and [Publisher.CloseContext](#func-publisher-closecontext) (since v1.36.0).
 
 ```go
 const DefaultDecodeErrorQueue = 64
@@ -545,13 +545,26 @@ const (
 	EventDuplicate
 
 	// EventOutOfOrder reports a message older than the last accepted
-	// one. The message is not delivered.
+	// one. The message is not delivered, and it neither refreshes the
+	// stream's TimeAllowedToLive supervision nor sets its status (since
+	// v1.36.0; before, it did both and the status stayed
+	// [StatusOK]).
 	EventOutOfOrder
 
 	// EventRestart reports that the publisher restarted: stNum went
 	// back to 0 or 1, or stNum/sqNum did not advance, and T is after
 	// that of the last accepted state. The message is also delivered.
-	// With an older or equal T such a message is [EventOutOfOrder].
+	// With an older or equal T such a message is [EventOutOfOrder] while
+	// the TimeAllowedToLive of the last accepted message runs: a
+	// publisher's T must not go back across a restart (IEC 61850-7-2
+	// 18.2.3.5). One whose T does go back (a clock that restarts at the
+	// same or an earlier time) is taken for restarted once that
+	// TimeAllowedToLive has passed: its frames are out of order until
+	// then, the stream reaches [StatusTimeout] ([EventTimeout]), and its
+	// next message with a lower stNum, or a lower sqNum of the same
+	// stNum, is a restart (since v1.36.0; before, its frames were out of
+	// order until its stNum passed the last accepted one, and the status
+	// stayed [StatusOK]).
 	EventRestart
 
 	// EventInvalid reports a message that failed validation; Event.Err
@@ -933,7 +946,19 @@ NewPublisher validates cfg and returns a publisher bound to t. It sends nothing 
 func (p *Publisher) Close() error
 ```
 
-Close stops the publisher. Run returns and further calls fail with ErrClosed. The transport is not closed. Close does not wait for the Transport: the frames already queued are still sent, and a frame built after Close (by a Publish in progress) is dropped and counted. Nor does it wait for the Metrics calls and log records already queued: they are still delivered (use [Publisher.FlushObservations](#func-publisher-flushobservations) to wait for them), and those of a frame sent after Close are dropped and counted.
+Close stops the publisher: Run returns and further calls fail with ErrClosed. The transport is not closed. Close is CloseContext with a context of DefaultCloseTimeout.
+
+#### func (Publisher) CloseContext
+
+```go
+func (p *Publisher) CloseContext(ctx context.Context) error
+```
+
+CloseContext stops the publisher, as Close does, and drains it within a bound: it waits for the frames already queued to be sent, for a call of the Clock in progress and for the Metrics calls and log records already queued, until ctx is done and at most DefaultCloseTimeout in all, whatever ctx. It then returns nil, or ctx's error or context.DeadlineExceeded when it stopped waiting: the frames and observations still queued are dropped and counted ([PublisherState](#type-publisherstate).SendDropped, [ObservationStats](#type-observationstats).Dropped), and a call of the Transport's Send or of the Clock that has not returned is abandoned and counted ([PublisherState](#type-publisherstate).SendAbandoned and SendAbandonedRunning, ClockAbandoned and ClockAbandonedRunning) until it returns. A frame built after Close (by a Publish in progress) is dropped and counted.
+
+Called from the Transport's Send, a Metrics method or the Logger's handler, it does not wait for the call it is made from: what that goroutine still has queued is delivered after the call returns. CloseContext is safe to call more than once and from several goroutines; each call waits as above, and a call of application code is counted as abandoned once.
+
+Since v1.36.0. Before, Close did not wait: the frames and observations queued were delivered after it returned, and a Send or Clock call that did not return was counted nowhere.
 
 #### func (Publisher) Config
 
@@ -1143,6 +1168,20 @@ type PublisherState struct {
 	Sent         uint64        // frames sent
 	SendErrors   uint64        // frames the transport rejected (or panicked on)
 	SendDropped  uint64        // frames not sent: SendQueue was full, or Close
+
+	// SendAbandoned counts the calls of the Transport's Send that a
+	// [Publisher.CloseContext] (or Close) stopped waiting for at its bound;
+	// it only grows. SendAbandonedRunning is how many of them have not
+	// returned yet. Since v1.36.0.
+	SendAbandoned        uint64
+	SendAbandonedRunning int
+
+	// ClockAbandoned counts the calls of PublisherConfig.Clock (or Now)
+	// that a [Publisher.CloseContext] (or Close) stopped waiting for at
+	// its bound; it only grows. ClockAbandonedRunning is how many of them
+	// have not returned yet. Since v1.36.0.
+	ClockAbandoned        uint64
+	ClockAbandonedRunning int
 }
 ```
 
@@ -1255,7 +1294,7 @@ func (s *Subscriber) Close() error
 
 Close closes all subscriptions. The transport is not closed; Run returns when the transport is closed or its context is cancelled. Close may be called from a Handler: see [Subscription.Close](#func-subscription-close).
 
-Close waits for the Handlers' goroutines, the OnDecodeError calls and the Metrics calls and log records queued before it at most DefaultCloseTimeout in all, as [Subscriber.CloseContext](#func-subscriber-closecontext) does with a context of that timeout, and then returns [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded).
+Close waits for the Handlers' goroutines, the OnDecodeError calls, a call of SubscriberConfig.Now in progress (since v1.36.0) and the Metrics calls and log records queued before it at most DefaultCloseTimeout in all, as [Subscriber.CloseContext](#func-subscriber-closecontext) does with a context of that timeout, and then returns [context.DeadlineExceeded](https://pkg.go.dev/context#DeadlineExceeded).
 
 #### func (Subscriber) CloseContext
 
@@ -1263,7 +1302,7 @@ Close waits for the Handlers' goroutines, the OnDecodeError calls and the Metric
 func (s *Subscriber) CloseContext(ctx context.Context) error
 ```
 
-CloseContext is [Subscriber.Close](#func-subscriber-close) with a bound on the waits for the Handlers: it closes every subscription as [Subscription.CloseContext](#func-subscription-closecontext) does, stops the OnDecodeError calls (see [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue)) and the observations (see [ObservationStats](#type-observationstats)), waits for the Handlers' goroutines, the OnDecodeError calls and the observations queued only until ctx is done, and then returns ctx's error. Observations still queued then are dropped and counted in ObservationStats; those of frames handled after Close are dropped and counted too. Called from a Metrics method or the Logger's handler, it does not wait for that call's queue.
+CloseContext is [Subscriber.Close](#func-subscriber-close) with a bound on the waits for the Handlers: it closes every subscription as [Subscription.CloseContext](#func-subscription-closecontext) does, stops the OnDecodeError calls (see [SubscriberConfig.DecodeErrorQueue](#func-subscriberconfig-decodeerrorqueue)) and the observations (see [ObservationStats](#type-observationstats)), waits for the Handlers' goroutines, the OnDecodeError calls, a call of SubscriberConfig.Now in progress and the observations queued only until ctx is done, and then returns ctx's error. Observations still queued then are dropped and counted in ObservationStats; those of frames handled after Close are dropped and counted too; a call of Now that has not returned is counted in [SubscriberCounters](#type-subscribercounters).ClockAbandoned (since v1.36.0). Called from a Metrics method or the Logger's handler, it does not wait for that call's queue.
 
 #### func (Subscriber) Counters
 
@@ -1426,6 +1465,13 @@ type SubscriberCounters struct {
 	// Events counts the events of the subscriptions (Metrics.Event);
 	// EventsDropped those dropped because the event queue was full.
 	Events, EventsDropped uint64
+
+	// ClockAbandoned counts the calls of SubscriberConfig.Now that a
+	// Close stopped waiting for at its bound; it only grows.
+	// ClockAbandonedRunning is how many of them have not returned yet.
+	// Since v1.36.0.
+	ClockAbandoned        uint64
+	ClockAbandonedRunning int
 }
 ```
 

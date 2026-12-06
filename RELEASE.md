@@ -1,5 +1,57 @@
 # go-iec61850 Releases
 
+## v1.36.0
+
+**Date:** 2026-12-06
+**Previous release:** v1.35.0
+
+The `Authorizer` is bounded by the library at every decision point, and `Server.Close` and `Shutdown` count in `ServerStats` the application code they stop waiting for. GOOSE and SV publishers drain within a bound on `Close`, and a GOOSE stream of which only out-of-order frames arrive times out. A minor release under otfabric/engineering ADR-0021: three v1 behaviours change (see Breaking and [docs/upgrading.md](docs/upgrading.md#v1360-authorize-bounded-at-every-decision-close-counts-what-it-stops-waiting-for-publishers-drain-on-close)). Exported identifiers are only added (gorelease: compatible).
+
+### Breaking
+
+- **Every `Authorizer` decision is bounded by the library.** Before: a decision for a variable of a Read or Write, or for a control service, ran on the association's goroutine and was waited for as long as it took; the association's next requests waited with it. Now: every call of `ServerOptions.Authorize` runs on a goroutine of its own and is waited for at most `ServerOptions.AuthorizeTimeout` (5 s by default, at most `MaxAuthorizeTimeout`, 1 min). A call that has not returned then refuses its operation with a reason matching `ErrDecisionTimedOut` (in the `SecurityDecision` event, logged at Warn), and is counted in `ServerStats.AuthorizerAbandoned` and in `AuthorizerAbandonedRunning` until it returns. Until it returns, the next decisions of its association are refused without calling it (`AuthorizerNotCalled`), and the decision it returns late is discarded (`AuthorizerLate`). The other MMS requests stay decided in go-mms's Authorizer as in v1.35.0, now within both bounds, the earlier refusing; `ErrDecisionTimedOut` is `mms.ErrDecisionTimedOut`, so go-mms's refusals match it too. A panic refuses and a `runtime.Goexit` ends the association's goroutine, as before. `NewServer` refuses a negative `AuthorizeTimeout` or one above 1 min (`ErrInvalidArgument`); zero is the default. Who notices: servers whose `Authorizer` takes longer than 5 s for a Read, a Write or a control, such as one that asks a remote policy service: those operations are refused. No option restores the old behaviour: no value of `AuthorizeTimeout` removes the bound.
+- **`goose.Publisher.Close` and `sv.Publisher.Close` drain within a bound.** Before: `Close` stopped the publisher and returned at once; the frames and observations queued were sent after it returned, and a `Transport.Send`, SV `Source` or `Clock` call that did not return was counted nowhere. Now: `Close` is `CloseContext` with a context of `DefaultCloseTimeout` (5 s). It waits for the frames queued before it (GOOSE), for `Run` (SV), for a `Clock` call in progress and for the `Metrics` calls and log records queued, within its context and at most 5 s, and returns `context.DeadlineExceeded` when it stops waiting. The frames still queued are then dropped (`SendDropped`), and a call that has not returned is counted in `PublisherState.SendAbandoned` or `ClockAbandoned` (and `*Running` until it returns). Called from the publisher's own `Transport`, it does not wait for that call. Who notices: programs that close a publisher with frames queued on a slow `Transport`, or whose `Transport`, `Source` or `Clock` blocks: `Close` takes up to 5 s and returns an error. No option restores the old behaviour; a `CloseContext` with a context that has ended returns at once and drops what is queued.
+- **A GOOSE frame out of order no longer keeps its stream alive.** Before: a frame rejected as out of order (`EventOutOfOrder`) refreshed the stream's timeAllowedToLive supervision and set its status to `ok`, so a stream of which only such frames arrived, such as a publisher that restarted with a `T` that is not after its last one, stayed `ok` and its states were never delivered until stNum passed the last accepted one. Now: such a frame changes neither the supervision nor the status. The stream times out (`EventTimeout`, `StatusTimeout`) once the timeAllowedToLive of the last accepted frame has passed, and then a lower stNum, or a lower sqNum of the same stNum, is a restart (`EventRestart`) whatever its `T`. While that timeAllowedToLive runs, a lower stNum is a restart only with a later `T`, as in v1.34.1. Who notices: GOOSE subscribers of a publisher that restarts with a `T` that does not advance, which now see `timeout` and then `EventRestart` and its states, instead of `ok` and out-of-order frames; applications that count `EventOutOfOrder` frames as signs of life. A publisher's `T` must not go back across a restart (IEC 61850-7-2 18.2.3.5). No option restores the old behaviour.
+
+**Migration.** An `Authorizer` that needs longer sets `AuthorizeTimeout`, up to 1 min, and bounds its own remote calls within it. Read the new `ServerStats` and `PublisherState` fields with the others. See [docs/upgrading.md](docs/upgrading.md#v1360-authorize-bounded-at-every-decision-close-counts-what-it-stops-waiting-for-publishers-drain-on-close).
+
+### Fixed
+
+- **`Server.Close` and `Shutdown` counted nowhere the application code they stopped waiting for.** A control task that ignored its context, a `SettingGroupHandler` callback, a `ReportBuffer`, a GOOSE or SV `Transport`, `Source` or `Clock` that had not returned when the bound of `Close` (5 s) or the context of `Shutdown` ended was abandoned and, at most, logged; the report and publishing engines left a goroutine of the library waiting for it. Each is now counted once in `ServerStats` (`ControlTasksAbandoned`, `SettingGroupCallbacksAbandoned`, `ReportBufferCallsAbandoned`, `PublisherCallsAbandoned`) and in the matching `*Running` field until it returns, and logged once at Warn; no goroutine of the library waits for it. A call of `ServerOptions.Clock` in progress is waited for within the same bound and counted in `ClockCallsAbandoned` when it has not returned.
+- **The subscribers' `Close` did not wait for a call of `SubscriberConfig.Now`.** `goose.Subscriber.Close` and `sv.Subscriber.Close` now wait for it within their bound and count it in `SubscriberCounters.ClockAbandoned` (and `ClockAbandonedRunning`) when they stop waiting.
+
+### Added
+
+- `ServerOptions.AuthorizeTimeout`, `DefaultAuthorizeTimeout`, `MaxAuthorizeTimeout`, `ErrDecisionTimedOut`.
+- `ServerStats`: `AuthorizerAbandoned`, `AuthorizerAbandonedRunning`, `AuthorizerLate`, `AuthorizerNotCalled`; `ControlTasksAbandoned`, `SettingGroupCallbacksAbandoned`, `ReportBufferCallsAbandoned`, `PublisherCallsAbandoned`, `ClockCallsAbandoned`, each with `*Running`.
+- `goose.Publisher.CloseContext`, `sv.Publisher.CloseContext`; `PublisherState.SendAbandoned`, `SendAbandonedRunning`, `ClockAbandoned`, `ClockAbandonedRunning` (`goose`, `sv`); `SubscriberCounters.ClockAbandoned`, `ClockAbandonedRunning` (`goose`, `sv`).
+
+### Changed
+
+- internal/oncall recognises its trampolines by the entry address of the frame's function (`runtime.Frame.Entry`) instead of the function's name; two kinds are added for the clock readings and the SV publisher's `Run`.
+
+### Corrections to the v1.34.1 notes
+
+- v1.34.1 fixed [GHSA-m4g8-52pf-mmqp](https://github.com/otfabric/go-iec61850/security/advisories/GHSA-m4g8-52pf-mmqp) (published after the release); its notes did not name it. As a security fix it changed behaviour in a patch release, listed under Fixed only; this is its Breaking entry. **A lower stNum with an equal `T` is out of order.** Before (v1.34.0): a frame whose stNum went back to 0 or 1, with a `T` not older than that of the last accepted state, was a restart and was delivered as a new state. Now (v1.34.1): it is a restart only when its `T` is after that of the last accepted state, and otherwise out of order (`EventOutOfOrder`, not delivered); the `T` of a new state is at least the `T` before plus 2^-24 s. Who notices: subscribers of a publisher that restarts with an equal `T`, whose states are out of order (from v1.36.0 the stream times out first and its next frame is a restart, see Breaking), and readers of `T` who compare it with the clock to better than 2^-24 s.
+
+### Corrections to the v1.33.0 notes
+
+- The changes listed under Changed said before and now; who notices: (a) `goose.Subscription.CloseContext` waits for the `Handler` at most 5 s whatever its context: programs that passed a longer context to wait for a slow `Handler`; (b) a `Close`, `Flush` or `Shutdown` called from a callback of another instance of the same kind no longer waits: programs that close one subscription, lane or server from the callback of another and relied on the wait (they see `CloseAbandoned`, `ObservationsAbandoned` or `ConnectionsAbandoned` instead); (c) control results by report watches: programs whose report callback blocks while a control waits for its LastApplError or its CommandTermination, which now arrive (before, they waited behind the callback).
+
+### Documentation
+
+- `Authorizer`, `ServerOptions.AuthorizeTimeout`, `ServerStats`, `Server.Close`, `Server.Shutdown`, `goose.Publisher.Close`, `sv.Publisher.Close`, `EventOutOfOrder`, `EventRestart`; API.md, ERRORS.md (`ErrDecisionTimedOut`), OBSERVABILITY.md (counters), SECURITY.md (decision points, the Authorizer bound), GOOSE.md (supervision), KNOWN_LIMITATIONS.md (a publisher's `T` across a restart), TESTING.md (C1, C11; C12 no longer cites a test removed in v1.33.0), docs/upgrading.md: v1.36.0. docs/api regenerated.
+
+### Testing
+
+- `TestAuthorizer_BoundedAtEveryDecisionPoint` (synctest; an MMS service, a Read, an Operate): a decision that does not return refuses at 5 s; counted abandoned and running, the association's next Read refused without a call, then counted late and asked again once it returned. `TestAuthorizer_TimeoutOption`, `TestNewServer_AuthorizeTimeoutRange`, `TestAuthorizer_GoexitAndPanicOnItsGoroutine`, `TestAuthorizer_TimeoutReasons`.
+- `TestServerClose_CountsAbandonedPublisherSend` (GOOSE, SV), `TestServerClose_CountsAbandonedReportBuffer`, `TestServerClose_CountsAbandonedControlTask`, `TestServerClose_CountsAbandonedSettingGroupCallback`, `TestServerClose_CountsAbandonedClockCall` (synctest): counted once with a running count until the call returns, one Warn record, no goroutine of the library waiting.
+- `TestPublisherClose_CountsAbandonedCalls`, `TestPublisherClose_ObservationsBounded`, `TestSubscriberClose_CountsAbandonedNow` (`goose`, `sv`); `TestPublisherClose_SendsQueuedFrames`, `TestPublisherCloseContext_FromSend`, `TestPublisherCloseContext_Context` (`goose`); `TestPublisherCloseContext_FromOwnSend`, `TestPublisherCloseContext_FromAnotherSend` (`sv`).
+- `TestSupervision_RejectedFramesLetTheStreamTimeOut` (synctest): a publisher that restarts with an equal or an earlier `T` and retransmits: its frames are out of order while timeAllowedToLive runs, the stream times out at it, and the next frame is a restart. `TestSupervision_LowerNumbersWithinTimeAllowedToLive`, `TestSupervision_SameStNumAfterTimeout`. The `TestStateOrder_*` tests of v1.34.1 pass unchanged.
+- internal: `TestSamplerWait_*`, `TestLane_CloseCountsTheCallInProgress`, `TestLane_CloseFromAnotherLaneCountsTheCall`, `TestLane_AbandonedCallGoexit`, `TestGoroutineGroup_CountsOnce`, `TestBackgroundTasks_StopCountsOnce`.
+
+---
+
 ## v1.35.0
 
 **Date:** 2026-12-06

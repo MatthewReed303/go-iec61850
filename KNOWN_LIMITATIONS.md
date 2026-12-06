@@ -210,7 +210,14 @@ from a peer stack is listed in [INTEROP.md](INTEROP.md) and
   any station can send. The subscriber's checks (stNum, sqNum, confRev,
   timeAllowedToLive, simulation, the stream filters) are reported as
   events and counters (OBSERVABILITY.md); they detect inconsistency, not
-  a forged sender. A publisher whose `Clock` or transport calls
+  a forged sender. A publisher's `T` must not go back across a restart
+  (IEC 61850-7-2 18.2.3.5: T changes with each new state): while the
+  timeAllowedToLive of the last accepted frame runs, a lower stNum is a
+  restart only with a later `T`, so the states of a publisher whose clock
+  restarted at the same or an earlier time are out of order, not
+  delivered, until the stream times out (`EventTimeout`); its next frame
+  is then a restart (since v1.36.0; before, they stayed out of order
+  until stNum passed the last accepted one). A publisher whose `Clock` or transport calls
   `runtime.Goexit` stops and is closed; its control block's GoEna or
   SvEna stays as it was.
 - **No layer-2 IEC 62351-6 security (open, to do)** — layer-2 GOOSE and SV frames are

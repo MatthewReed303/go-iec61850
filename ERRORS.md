@@ -35,6 +35,7 @@ Use `errors.Is(err, iec61850.ErrXxx)` for category classification.
 | `ErrCancelFailed` | Cancel step of a control failed |
 | `ErrNotControllable` | Target data object has no controllable model |
 | `ErrDecisionEnded` | Server: the reason of an `Authorizer` decision that allowed after the association ended, `Server.Close` or `Server.Shutdown` started; the operation does not start. It is `mms.ErrDecisionEnded` (since v1.25.0) |
+| `ErrDecisionTimedOut` | Server: the reason of an operation refused because the `Authorizer` did not return within `ServerOptions.AuthorizeTimeout` (5 s by default), or refused without calling it while such a call of its association still runs; the operation does not start (since v1.36.0) |
 | `ErrGOOSE` | Server GOOSE engine: already enabled, no transport, engine stopped, GoCB without address |
 | `ErrSV` | Server SV engine: already enabled, no transport, engine stopped, MSVCB sample not encodable |
 | `ErrLimitExceeded` | A limit of the package was reached: `ReadFile` beyond `FileLimits.MaxSize`, `ReadFile` or `DownloadFile` beyond `FileLimits.SizeTolerance` over the announced size or after more than `FileLimits.MaxEmptyChunks` empty answers, `ReadJournalAll` or `ReadJournalAfterAll` beyond `JournalLimits.MaxEntries` or `JournalLimits.MaxBytes`, a server model beyond `ServerModelOptions.MaxExpandedNodes` or with type references nested deeper than `scl.DefaultMaxTypeDepth` (both also match `scl.ErrLimitExceeded`). See [SECURITY.md](SECURITY.md#limits) |
@@ -51,7 +52,9 @@ any non-nil error; the error chooses the answer (IEC 61850-8-1):
 | Another MMS request (directories, data sets, journals, files) | ServiceError class access, code object-access-denied | an `*mms.ServiceError` it wraps |
 
 A decision that panics refuses as above; `ErrDecisionEnded` is the
-reason of an allow that came too late. The error text stays local (logs,
+reason of an allow that came too late. A decision that has not returned
+within `ServerOptions.AuthorizeTimeout` refuses as above with a reason
+matching `ErrDecisionTimedOut` (since v1.36.0). The error text stays local (logs,
 `SecurityEvent.Err`); the peer receives only the code.
 
 ### Server write refusals

@@ -204,12 +204,12 @@ Supervision is per stream (source MAC, APPID, gocbRef):
 | Event | Condition |
 |---|---|
 | `EventMessage` | a valid frame (`NewState` when stNum advanced) |
-| `EventTimeout` | no frame within the last timeAllowedToLive |
+| `EventTimeout` | no frame accepted within the last timeAllowedToLive: a frame out of order does not refresh it (since v1.36.0) |
 | `EventStNumGap` | stNum skipped states |
 | `EventSqNumGap` | sqNum skipped retransmissions |
 | `EventDuplicate` | same stNum and sqNum again |
-| `EventOutOfOrder` | an older stNum/sqNum |
-| `EventRestart` | publisher restart: stNum went back to 0 or 1, or stNum/sqNum did not advance (or stNum went down), while `T` is after that of the last accepted state (7-2 18.2.3.5: T only changes with a new state); with an older or equal `T` the frame is out of order (`EventOutOfOrder`, not delivered as a new state) |
+| `EventOutOfOrder` | an older stNum/sqNum; neither the supervision nor the status changes (since v1.36.0; before, the status stayed `ok`) |
+| `EventRestart` | publisher restart: stNum went back to 0 or 1, or stNum/sqNum did not advance (or stNum went down), while `T` is after that of the last accepted state (7-2 18.2.3.5: T only changes with a new state); with an older or equal `T` the frame is out of order (`EventOutOfOrder`, not delivered as a new state) while the timeAllowedToLive of the last accepted frame runs. A publisher's `T` must not go back across a restart; one whose `T` does is taken for restarted once that timeAllowedToLive has passed: the stream times out, and its next lower stNum (or lower sqNum of the same stNum) is a restart (since v1.36.0) |
 | `EventInvalid` | validation failed |
 | `EventSupervision` | the stream status changed |
 

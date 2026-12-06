@@ -67,6 +67,10 @@ func (e *SettingGroupEngine) callReserved(ctx context.Context, rt *sgcbRuntime, 
 	rt.mu.Unlock()
 	defer func() {
 		rt.mu.Lock()
+		if rt.opAbandoned {
+			rt.opAbandoned = false
+			e.abandonedRunning.Add(-1)
+		}
 		rt.waitIdleLocked()
 		rt.op = ""
 		if err == nil && rt.stopped {
@@ -243,6 +247,10 @@ type sgcbRuntime struct {
 	op      string
 	expired bool
 	stopped bool
+	// opAbandoned is set when stop counted the running callback as
+	// abandoned; callReserved takes it back from the running count when
+	// the callback returns.
+	opAbandoned bool
 
 	// The setting group values (IEC 61850-7-2 §16.1, Figure 22): one
 	// bank per group with a value for every setting of the LD.
@@ -312,8 +320,10 @@ type SettingGroupEngine struct {
 	// clock stamps LActTm (the server's Clock); nil is SystemClock.
 	clock Clock
 
-	// abandoned counts the callbacks that were running when stop ran.
-	abandoned atomic.Uint64
+	// abandoned counts the callbacks that were running when stop ran,
+	// each once; abandonedRunning is how many of them have not returned.
+	abandoned        atomic.Uint64
+	abandonedRunning atomic.Int64
 }
 
 // newSettingGroupEngine creates a new engine backed by the given store.
@@ -795,8 +805,10 @@ func (e *SettingGroupEngine) checkEditAccess(ctx context.Context, storeKey strin
 
 // stop ends the ResvTms timers and the SGCB writes. It does not wait for
 // a SettingGroupHandler callback that runs (rt.mu is never held across
-// one): it counts it as abandoned and returns how many were, and the
-// write of such a callback changes nothing when it returns.
+// one; it runs on the goroutine of the association that wrote): it counts
+// it as abandoned, once, and as running until it returns, and returns how
+// many it counted; the write of such a callback changes nothing when it
+// returns.
 func (e *SettingGroupEngine) stop() int {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -809,7 +821,9 @@ func (e *SettingGroupEngine) stop() int {
 			rt.resvTime.Stop()
 			rt.resvTime = nil
 		}
-		if rt.op != "" {
+		if rt.op != "" && !rt.opAbandoned {
+			rt.opAbandoned = true
+			e.abandonedRunning.Add(1)
 			abandoned++
 		}
 		rt.mu.Unlock()

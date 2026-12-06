@@ -12,12 +12,20 @@
 // the host time with the fallback TimeQuality and ClockNotSynchronized
 // set, since the library cannot vouch for the application's
 // synchronisation.
+//
+// A wait for the Sampler ([Sampler.Wait], called by a Close) waits for a
+// call of the clock in progress within its context and the bound of
+// internal/oncall; a call it stops waiting for is counted as abandoned
+// until it returns ([Sampler.Abandoned]).
 package stamp
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/otfabric/go-iec61850/internal/oncall"
 )
 
 const (
@@ -52,6 +60,25 @@ type Sampler struct {
 
 	reads, failed atomic.Uint64
 	failedAt      atomic.Pointer[time.Time] // the host time of the last failed call
+
+	// call is the call of the clock in progress, nil between calls.
+	call atomic.Pointer[clockCall]
+	// self is the goroutine that calls the clock, so that a Wait called
+	// from the clock does not wait for itself.
+	self oncall.Group
+	// abandoned counts the calls a Wait stopped waiting for; running is
+	// how many of them have not returned yet.
+	abandoned atomic.Uint64
+	running   atomic.Int64
+}
+
+// clockCall is one call of the clock.
+type clockCall struct {
+	done chan struct{} // closed when the call has returned (or ended)
+
+	mu        sync.Mutex
+	returned  bool
+	abandoned bool
 }
 
 type reading struct {
@@ -151,8 +178,72 @@ func (s *Sampler) refresh() {
 		return // a clock that failed is called again Refresh later
 	}
 	if s.inflight.CompareAndSwap(false, true) {
-		go s.readFn()
+		c := &clockCall{done: make(chan struct{})}
+		s.call.Store(c)
+		go oncall.Run(oncall.Clock, &s.self, func() { s.readCall(c) })
 	}
+}
+
+// readCall runs readFn as the call c and records its end, also when the
+// clock ends the goroutine with runtime.Goexit.
+func (s *Sampler) readCall(c *clockCall) {
+	defer func() {
+		s.call.CompareAndSwap(c, nil)
+		c.mu.Lock()
+		c.returned = true
+		if c.abandoned {
+			s.running.Add(-1)
+		}
+		c.mu.Unlock()
+		close(c.done)
+	}()
+	s.readFn()
+}
+
+// Wait waits for the call of the clock in progress, if any, until it
+// returns, ctx is done or the bound of internal/oncall has passed; it
+// then returns nil, ctx's error or context.DeadlineExceeded. A call it
+// stops waiting for is counted in Abandoned, once, until it returns.
+// Called from the clock it returns nil at once: the call returns after
+// it; called from another Sampler's clock while this one's runs, it
+// cannot tell the two apart and counts the call as abandoned.
+func (s *Sampler) Wait(ctx context.Context) error {
+	c := s.call.Load()
+	if c == nil {
+		return nil
+	}
+	switch oncall.Self(oncall.Clock, &s.self) {
+	case oncall.Own:
+		return nil
+	case oncall.Maybe:
+		s.abandon(c)
+		return nil
+	case oncall.Elsewhere:
+		// Not recognised as the clock's goroutine: wait, bounded, below.
+	}
+	if err := oncall.Wait(ctx, c.done); err != nil {
+		s.abandon(c)
+		return err
+	}
+	return nil
+}
+
+// abandon counts c as abandoned, once, unless it has returned.
+func (s *Sampler) abandon(c *clockCall) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.returned || c.abandoned {
+		return
+	}
+	c.abandoned = true
+	s.abandoned.Add(1)
+	s.running.Add(1)
+}
+
+// Abandoned returns the number of calls of the clock a Wait stopped
+// waiting for (it only grows) and how many of them have not returned yet.
+func (s *Sampler) Abandoned() (total uint64, running int) {
+	return s.abandoned.Load(), int(s.running.Load())
 }
 
 // read calls the clock once. A call that panics or calls runtime.Goexit

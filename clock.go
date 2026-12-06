@@ -4,6 +4,7 @@ package iec61850
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-mms"
@@ -169,11 +170,23 @@ func decodeTimeQuality(qb uint8) TimeQuality {
 // lazySampledClock builds the sampledClock of a server on first use, from
 // the Clock it has then.
 type lazySampledClock struct {
-	once sync.Once
-	c    sampledClock
+	once  sync.Once
+	c     sampledClock
+	built atomic.Bool
 }
 
 func (l *lazySampledClock) get(c Clock) sampledClock {
-	l.once.Do(func() { l.c = newSampledClock(c) })
+	l.once.Do(func() {
+		l.c = newSampledClock(c)
+		l.built.Store(true)
+	})
 	return l.c
+}
+
+// loaded returns the sampledClock once it has been built.
+func (l *lazySampledClock) loaded() (sampledClock, bool) {
+	if !l.built.Load() {
+		return sampledClock{}, false
+	}
+	return l.c, true
 }

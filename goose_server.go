@@ -3,6 +3,7 @@
 package iec61850
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -91,7 +92,16 @@ type GOOSEEngine struct {
 
 	ctx    context.Context
 	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	// wg holds the publishers' Run goroutines, which close their
+	// publisher when Run returns, within closeCtx: stop ends closeCtx
+	// when its own context ends, so that none outlives stop's bound by
+	// more than the end of a wait.
+	wg          goroutineGroup
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	// abandoned sums the Transport calls the closes of the publishers
+	// stopped waiting for.
+	abandoned abandonCounts
 
 	mu    sync.RWMutex
 	gocbs map[string]*gocbRuntime // key: store-key prefix "LD/LLN0$GO$name"
@@ -138,6 +148,7 @@ func (s *Server) EnableGOOSE(opts GOOSEOptions) (*GOOSEEngine, error) {
 		s: s, t: opts.Transport, src: opts.Transport.HardwareAddr(), logger: logger, logs: logs, metrics: opts.Metrics, tq: opts.TimeQuality,
 		ctx: ctx, cancel: cancel, gocbs: map[string]*gocbRuntime{},
 	}
+	e.closeCtx, e.closeCancel = context.WithCancel(context.Background())
 	for i := range s.model.LogicalDevices {
 		ld := &s.model.LogicalDevices[i]
 		for j := range ld.LogicalNodes {
@@ -226,20 +237,57 @@ func (e *GOOSEEngine) SetEnabled(ref string, enabled bool) error {
 }
 
 // Stop stops all publishers. It is idempotent; [Server.Close] calls it.
-// It waits at most 5 seconds for the publishers' goroutines (see
-// [Server.Close]); their Transport, Metrics and Logger calls are not
-// waited for.
+// It closes the publishers ([goose.Publisher.CloseContext]) and waits for
+// their goroutines, at most 5 seconds in all (see [Server.Close]): the
+// frames, Metrics calls and log records still queued then are dropped and
+// counted, and a Transport call that has not returned is abandoned,
+// counted in [ServerStats].PublisherCallsAbandoned and, until it returns,
+// PublisherCallsAbandonedRunning, and logged at Warn (since v1.36.0;
+// before, Stop did not wait for the Transport, Metrics and Logger calls
+// and counted none).
 func (e *GOOSEEngine) Stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), closeTaskBudget)
 	defer cancel()
 	_ = e.stop(ctx)
 }
 
-// stop stops all publishers and waits for their goroutines until ctx
-// ends; it then returns ctx's error.
+// stop stops all publishers, closes them and waits for their goroutines
+// until ctx ends; it then returns ctx's error.
 func (e *GOOSEEngine) stop(ctx context.Context) error {
 	e.cancel()
-	return waitGroupContext(ctx, &e.wg)
+	var err error
+	for _, rt := range e.sorted() {
+		rt.mu.Lock()
+		pub := rt.pub
+		rt.mu.Unlock()
+		if pub != nil {
+			if cerr := e.retire(ctx, rt.ref(), pub); cerr != nil && err == nil {
+				err = cerr
+			}
+		}
+	}
+	// The goroutines close their publisher too, within closeCtx: it ends
+	// with ctx, and then they return without waiting.
+	stopClosing := context.AfterFunc(ctx, e.closeCancel)
+	defer stopClosing()
+	// Those still closing when the wait ends stop waiting then.
+	defer e.closeCancel()
+	_, werr := e.wg.wait(ctx, false)
+	return cmp.Or(err, werr)
+}
+
+// retire closes pub within ctx, keeps its counts of abandoned calls and
+// logs a Transport call it stopped waiting for.
+func (e *GOOSEEngine) retire(ctx context.Context, ref string, pub *goose.Publisher) error {
+	err := pub.CloseContext(ctx)
+	added := e.abandoned.record(pub, func() (uint64, int) {
+		st := pub.State()
+		return st.SendAbandoned + st.ClockAbandoned, st.SendAbandonedRunning + st.ClockAbandonedRunning
+	})
+	if added > 0 {
+		e.logger.Warn("iec61850: GOOSE publisher closed without waiting for its Transport", "gocbRef", ref, "abandoned", added, "error", err)
+	}
+	return err
 }
 
 func (rt *gocbRuntime) ref() string { return rt.prefix }
@@ -340,14 +388,13 @@ func (rt *gocbRuntime) enable(on bool, src goose.MAC) (members int, changed bool
 		return 0, false, nil
 	}
 	if !on {
+		// Run returns and its goroutine closes the publisher: the close
+		// waits for the Transport (bounded), never under mu.
 		if rt.stop != nil {
 			rt.stop()
 			rt.stop = nil
 		}
-		if rt.pub != nil {
-			_ = rt.pub.Close()
-			rt.pub = nil
-		}
+		rt.pub = nil
 		rt.e.s.store.Set(rt.key("GoEna"), mms.NewBoolean(false))
 		return 0, true, nil
 	}
@@ -401,11 +448,11 @@ func (rt *gocbRuntime) enable(on bool, src goose.MAC) (members int, changed bool
 	rt.pub, rt.stop, rt.last = pub, cancel, cfg.Values
 	rt.e.s.store.Set(rt.key("GoEna"), mms.NewBoolean(true))
 	rt.e.wg.Go(func() {
-		// The configuration's Clock or Transport may end the goroutine
-		// (runtime.Goexit): the publisher is closed by a deferred call.
+		// The publisher is closed by a deferred call, within closeCtx,
+		// also should Run end the goroutine (runtime.Goexit).
 		returned := false
 		defer func() {
-			_ = pub.Close()
+			_ = rt.e.retire(rt.e.closeCtx, rt.ref(), pub)
 			if !returned {
 				rt.e.s.cb.exited("GOOSE publisher", "gocbRef", rt.ref())
 			}
@@ -577,19 +624,3 @@ type addrTransport struct {
 }
 
 func (t addrTransport) HardwareAddr() goose.MAC { return t.mac }
-
-// waitGroupContext waits for wg until ctx ends; it then returns ctx's
-// error. The goroutines still running are not stopped.
-func waitGroupContext(ctx context.Context, wg *sync.WaitGroup) error {
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}

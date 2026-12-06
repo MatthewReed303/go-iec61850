@@ -28,8 +28,9 @@ func (t gatedSVTransport) Send(b []byte) error {
 
 // C11 (N1): an SV transport that does not return holds Close only within
 // its bound: close stops waiting for the SV publishers when its context
-// ends, logs it and returns the context's error (before v1.32.0 Close
-// waited for the publisher without a bound).
+// ends, counts and logs it once and returns the context's error (before
+// v1.32.0 Close waited for the publisher without a bound; before v1.36.0
+// it was logged only).
 func TestServerClose_BlockedSVTransportBounded(t *testing.T) {
 	g := newHookGate()
 	defer g.open()
@@ -54,8 +55,11 @@ func TestServerClose_BlockedSVTransportBounded(t *testing.T) {
 	mu.Lock()
 	out := logged.String()
 	mu.Unlock()
-	if !strings.Contains(out, "close stopped waiting for the publishers") || !strings.Contains(out, "engine=SV") {
-		t.Errorf("log lacks the abandoned SV publishers:\n%s", out)
+	if strings.Count(out, "SV publisher closed without waiting for its Transport or Source") != 1 {
+		t.Errorf("log lacks one record of the abandoned SV publisher:\n%s", out)
+	}
+	if st := h.srv.Stats(); st.PublisherCallsAbandoned != 1 || st.PublisherCallsAbandonedRunning != 1 {
+		t.Errorf("PublisherCallsAbandoned = %d, running %d; want 1 and 1", st.PublisherCallsAbandoned, st.PublisherCallsAbandonedRunning)
 	}
 }
 

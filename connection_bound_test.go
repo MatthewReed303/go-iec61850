@@ -14,30 +14,25 @@ import (
 )
 
 // A connection goroutine of ListenAndServe held by application code that
-// does not return (an Authorizer, a variable's Read) bounds neither
+// does not return (a variable's Read) bounds neither
 // Shutdown nor ListenAndServe (since v1.32.0): Shutdown returns its
 // context's error when the context ends, and context.DeadlineExceeded
 // after at most 5 s when its context has no deadline; ListenAndServe
 // returns at once after it, or 5 s after its own context ended when Close
 // was called instead, and the goroutine is counted in
 // ConnectionsAbandoned. Close returns within its 5 s. The times are the
-// fake time of the synctest bubble.
+// fake time of the synctest bubble. (An Authorizer that does not return
+// no longer holds the connection goroutine since v1.36.0: the request
+// stops waiting for it at ServerOptions.AuthorizeTimeout; see
+// authorize_bound_test.go.)
 func TestConnectionHeld_CloseAndShutdownBounded(t *testing.T) {
-	for _, held := range []string{"Authorizer", "variable Read"} {
+	for _, held := range []string{"variable Read"} {
 		for _, closer := range []string{"Shutdown", "Shutdown without a deadline", "Close"} {
 			t.Run(held+"/"+closer, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					h := newHoldCalls()
 					defer h.open()
 					opts := ServerOptions{}
-					if held == "Authorizer" {
-						opts.Authorize = func(_ context.Context, req AuthorizationRequest) error {
-							if req.Service == ACSIGetDataValues {
-								h.hold()
-							}
-							return nil
-						}
-					}
 					model, err := NewServerModelFromSCL(specControlSCL(t, specCF{}), "InteropIED", "")
 					if err != nil {
 						t.Fatal(err)

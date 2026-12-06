@@ -61,7 +61,10 @@ type ReportEngine struct {
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
-	wg       sync.WaitGroup
+	// wg holds the engine's goroutines; those a stop stopped waiting for
+	// (held by application code: a ReportBuffer) are counted in
+	// ServerStats.ReportBufferCallsAbandoned.
+	wg goroutineGroup
 
 	// life ends when Stop is called; every background report send
 	// derives its context from it (see sendContext).
@@ -248,19 +251,21 @@ func (s *Server) EnableReports() *ReportEngine {
 // Stop waits for the engine's goroutines at most 5 seconds (since
 // v1.29.0; [Server.Close] within its own bound of 5 seconds):
 // a goroutine held by application code that does not return (a
-// ReportBuffer, the Logger's handler) is left to end once that code
-// returns, and Stop logs that it stopped waiting.
+// ReportBuffer) is left to end once that code returns, counted in
+// [ServerStats].ReportBufferCallsAbandoned and, until it returns,
+// ReportBufferCallsAbandonedRunning (since v1.36.0; before, only
+// logged), and Stop logs that it stopped waiting. No goroutine of the
+// library waits for it (before v1.36.0 one did, until it returned).
 func (re *ReportEngine) Stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), closeTaskBudget)
 	defer cancel()
-	if err := re.stop(ctx); err != nil && re.logger != nil {
-		re.logger.Warn("iec61850: report engine stop did not wait for its goroutines", "error", err)
-	}
+	_ = re.stop(ctx)
 }
 
 // stop is Stop with the wait for the goroutines bounded by ctx; it
-// returns ctx's error when it stopped waiting. Only the first call
-// stops and waits.
+// returns ctx's error when it stopped waiting, and counts and logs (at
+// Warn) the goroutines it stopped waiting for. Only the first call stops
+// and waits.
 func (re *ReportEngine) stop(ctx context.Context) (err error) {
 	re.stopOnce.Do(func() {
 		if re.stopLife != nil {
@@ -272,18 +277,21 @@ func (re *ReportEngine) stop(ctx context.Context) (err error) {
 			rt.stopIntegrityLocked()
 			rt.stopAggLocked()
 		})
-		done := make(chan struct{})
-		go func() {
-			re.wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			err = ctx.Err()
+		var n int
+		if n, err = re.wg.wait(ctx, true); err != nil && re.logger != nil {
+			re.logger.Warn("iec61850: report engine stop stopped waiting for goroutines held by a ReportBuffer", "abandoned", n, "error", err)
 		}
 	})
 	return err
+}
+
+// abandonedCounts returns the engine's goroutines a stop stopped waiting
+// for, in all, and how many of them still run.
+func (re *ReportEngine) abandonedCounts() (total uint64, running int) {
+	if re == nil {
+		return 0, 0
+	}
+	return re.wg.counts()
 }
 
 // stopped reports whether Stop has been called.

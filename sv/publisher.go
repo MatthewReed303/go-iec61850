@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-iec61850/internal/oncall"
 	"github.com/otfabric/go-iec61850/internal/stamp"
 	"github.com/otfabric/go-mms"
 )
@@ -182,6 +183,20 @@ type PublisherState struct {
 
 	// Rate is the configured rate in samples per second.
 	Rate float64
+
+	// SendAbandoned counts the Runs that a [Publisher.CloseContext] (or
+	// Close) stopped waiting for at its bound, held by the Transport's
+	// Send or the Source; it only grows. SendAbandonedRunning is how many
+	// of them have not returned yet. Since v1.36.0.
+	SendAbandoned        uint64
+	SendAbandonedRunning int
+
+	// ClockAbandoned counts the calls of PublisherConfig.Clock (or Now)
+	// that a [Publisher.CloseContext] (or Close) stopped waiting for at
+	// its bound; it only grows. ClockAbandonedRunning is how many of them
+	// have not returned yet. Since v1.36.0.
+	ClockAbandoned        uint64
+	ClockAbandonedRunning int
 }
 
 // Publisher sends a Sampled Values stream at its configured rate.
@@ -216,6 +231,15 @@ type Publisher struct {
 	closed  chan struct{}
 	closeMu sync.Once
 	running atomic.Bool
+
+	// run is the Run in progress, nil when none runs; self is its
+	// goroutine, so that a Close called from the Transport or the Source
+	// does not wait for itself. A Run that a Close stopped waiting for is
+	// counted in abandoned and, until it returns, abandonedRunning.
+	run              atomic.Pointer[runCall]
+	self             oncall.Group
+	abandoned        atomic.Uint64
+	abandonedRunning atomic.Int64
 
 	samples, frames, skipped, late, sendErrs atomic.Uint64
 }
@@ -415,12 +439,19 @@ func (p *Publisher) SetSimulation(sim bool) {
 
 // State returns a snapshot of the publisher.
 func (p *Publisher) State() PublisherState {
+	var clockAbandoned uint64
+	var clockRunning int
+	if p.clock != nil {
+		clockAbandoned, clockRunning = p.clock.Abandoned()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return PublisherState{
 		Enabled: p.enabled, SmpSynch: p.smpSynch, NextSmpCnt: p.nextCnt,
 		Samples: p.samples.Load(), Frames: p.frames.Load(), Skipped: p.skipped.Load(),
 		Late: p.late.Load(), SendErrors: p.sendErrs.Load(), Rate: 1e9 / p.period,
+		SendAbandoned: p.abandoned.Load(), SendAbandonedRunning: int(p.abandonedRunning.Load()),
+		ClockAbandoned: clockAbandoned, ClockAbandonedRunning: clockRunning,
 	}
 }
 
@@ -431,17 +462,87 @@ func (p *Publisher) poke() {
 	}
 }
 
-// Close stops Run. It does not close the transport.
-//
-// Close does not wait for the Metrics calls and log records already
-// queued: they are still delivered (use [Publisher.FlushObservations] to
-// wait for them), and later ones are dropped and counted.
+// Close stops Run. It does not close the transport. Close is
+// CloseContext with a context of [DefaultCloseTimeout].
 func (p *Publisher) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultCloseTimeout)
+	defer cancel()
+	return p.CloseContext(ctx)
+}
+
+// CloseContext stops Run, as Close does, and drains the publisher within
+// a bound: it waits for a Run in progress to return (it returns at once
+// unless the Transport's Send or the Source holds it), for a call of the
+// Clock in progress and for the Metrics calls and log records already
+// queued, until ctx is done and at most [DefaultCloseTimeout] in all,
+// whatever ctx. It then returns nil, or ctx's error or
+// context.DeadlineExceeded when it stopped waiting: the observations
+// still queued are dropped and counted ([ObservationStats].Dropped), and
+// a Run held by the Transport or the Source, or a call of the Clock, that
+// has not returned is abandoned and counted ([PublisherState].
+// SendAbandoned and SendAbandonedRunning, ClockAbandoned and
+// ClockAbandonedRunning) until it returns.
+//
+// Called from the Transport's Send or the Source, it does not wait for
+// the Run it is called from; called from a Metrics method or the Logger's
+// handler, it does not wait for that call's queue. CloseContext is safe
+// to call more than once and from several goroutines; each call waits as
+// above, and a Run is counted as abandoned once.
+//
+// Since v1.36.0. Before, Close did not wait: the observations queued were
+// delivered after it returned, and a Send or Source call that did not
+// return was counted nowhere.
+func (p *Publisher) CloseContext(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, DefaultCloseTimeout)
+	defer cancel()
 	p.closeMu.Do(func() {
 		close(p.closed)
 		p.obs.shut()
 	})
-	return nil
+	var err error
+	if c := p.run.Load(); c != nil {
+		switch oncall.Self(oncall.Publish, &p.self) {
+		case oncall.Own:
+			// Called from the Transport or the Source: Run returns after.
+		case oncall.Maybe:
+			p.abandonRun(c)
+		case oncall.Elsewhere:
+			if e := oncall.Wait(ctx, c.done); e != nil {
+				p.abandonRun(c)
+				err = e
+			}
+		}
+	}
+	if p.clock != nil {
+		if e := p.clock.Wait(ctx); e != nil && err == nil {
+			err = e
+		}
+	}
+	if e := p.obs.close(ctx); e != nil && err == nil {
+		err = e
+	}
+	return err
+}
+
+// runCall is one call of Run.
+type runCall struct {
+	done chan struct{} // closed when Run has returned (or ended)
+
+	mu        sync.Mutex
+	returned  bool
+	abandoned bool
+}
+
+// abandonRun counts c as abandoned, once, unless it has returned.
+func (p *Publisher) abandonRun(c *runCall) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.returned || c.abandoned {
+		return
+	}
+	c.abandoned = true
+	p.abandoned.Add(1)
+	p.abandonedRunning.Add(1)
 }
 
 // ObservationStats returns the counts of the publisher's Metrics calls
@@ -458,11 +559,32 @@ func (p *Publisher) FlushObservations(ctx context.Context) error { return p.obs.
 // publisher is closed (returning nil). Transport errors are counted and
 // logged but do not stop Run, except [ErrClosed] from the transport,
 // which is returned. Run may be called only once at a time.
-func (p *Publisher) Run(ctx context.Context) error {
+func (p *Publisher) Run(ctx context.Context) (err error) {
 	if !p.running.CompareAndSwap(false, true) {
 		return configErr("Run", "already running")
 	}
 	defer p.running.Store(false)
+	c := &runCall{done: make(chan struct{})}
+	p.run.Store(c)
+	defer func() {
+		// Also when the Transport or the Source ends the goroutine
+		// (runtime.Goexit).
+		p.run.CompareAndSwap(c, nil)
+		c.mu.Lock()
+		c.returned = true
+		if c.abandoned {
+			p.abandonedRunning.Add(-1)
+		}
+		c.mu.Unlock()
+		close(c.done)
+	}()
+	oncall.Run(oncall.Publish, &p.self, func() { err = p.runLoop(ctx) })
+	return err
+}
+
+// runLoop is Run's loop, on Run's goroutine inside the trampoline of
+// internal/oncall.
+func (p *Publisher) runLoop(ctx context.Context) error {
 	select {
 	case <-p.closed:
 		return ErrClosed

@@ -613,8 +613,10 @@ type backgroundTasks struct {
 	closed  bool
 	running map[*backgroundTask]struct{}
 	// abandoned counts the tasks that a stop stopped waiting for while
-	// they still ran.
-	abandoned atomic.Uint64
+	// they still ran, each once; abandonedRunning is how many of them
+	// have not returned yet.
+	abandoned        atomic.Uint64
+	abandonedRunning atomic.Int64
 	// goroutines are the tasks' goroutines, so that a stop called on one
 	// of them does not wait for itself.
 	goroutines oncall.Group
@@ -622,7 +624,8 @@ type backgroundTasks struct {
 
 // backgroundTask is one tracked goroutine.
 type backgroundTask struct {
-	done chan struct{} // closed when the goroutine returns
+	done      chan struct{} // closed when the goroutine returns
+	abandoned bool          // counted as abandoned; under backgroundTasks.mu
 }
 
 // start runs f in a tracked goroutine with a context that ends on stop.
@@ -646,6 +649,9 @@ func (b *backgroundTasks) start(f func(life context.Context)) bool {
 		defer func() {
 			b.mu.Lock()
 			delete(b.running, t)
+			if t.abandoned {
+				b.abandonedRunning.Add(-1)
+			}
 			b.mu.Unlock()
 			close(t.done)
 		}()
@@ -658,11 +664,19 @@ func (b *backgroundTasks) start(f func(life context.Context)) bool {
 // within ctx and at most 5 s, except the goroutine it is called on, which
 // returns after its caller. When ctx or the 5 s end first it returns
 // ctx's error or context.DeadlineExceeded; the tasks still running stay
-// tracked and counted as abandoned. Called on a task's goroutine while
-// tasks of other servers run too, it cannot tell its own task from the
-// others: it waits until one task is left and counts that one as
-// abandoned. It is idempotent; a later stop waits again.
+// tracked and are counted as abandoned, each once, and in abandonedRunning
+// until they return. Called on a task's goroutine while tasks of other
+// servers run too, it cannot tell its own task from the others: it waits
+// until one task is left and counts that one as abandoned. It is
+// idempotent; a later stop waits again.
 func (b *backgroundTasks) stop(ctx context.Context) error {
+	_, err := b.stopCounting(ctx)
+	return err
+}
+
+// stopCounting is stop that also returns how many tasks it counted as
+// abandoned that no earlier stop had.
+func (b *backgroundTasks) stopCounting(ctx context.Context) (int, error) {
 	b.mu.Lock()
 	b.closed = true
 	if b.cancel != nil {
@@ -682,13 +696,34 @@ func (b *backgroundTasks) stop(ctx context.Context) error {
 	for i, t := range tasks {
 		dones[i] = t.done
 	}
-	open, err := oncall.WaitAllBut(ctx, dones, keep)
-	n := len(open)
+	_, err := oncall.WaitAllBut(ctx, dones, keep)
+	// The tasks still running are those still tracked: a task leaves
+	// b.running under b.mu when it returns.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(b.running)
 	if where == oncall.Own && n > 0 {
 		n-- // one left is the caller's
 	}
-	b.abandoned.Add(uint64(n))
-	return err
+	// The caller's own task (Own) is not counted: which of the running
+	// ones it is cannot be told, so n of them are, those not counted
+	// before.
+	counted, newly := 0, 0
+	for t := range b.running {
+		if counted == n {
+			break
+		}
+		if t.abandoned {
+			counted++ // counted by an earlier stop
+			continue
+		}
+		t.abandoned = true
+		b.abandoned.Add(1)
+		b.abandonedRunning.Add(1)
+		counted++
+		newly++
+	}
+	return newly, err
 }
 
 // --- state machine -------------------------------------------------------
