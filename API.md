@@ -1577,8 +1577,7 @@ without a remote address count as one source together) holds at most
 is smaller, when it is zero or less (go-mms v1.25.0, since v1.35.0; 8
 since v1.33.0). The next association of that source is refused with AARE
 rejected-transient. When the bound is above 1, `NewServer` refuses a share
-of the bound or more, so no source holds every association; a gateway
-with one upstream sets `MaxConnections` to 1 or lets it take its share.
+of the bound or more; a gateway with one upstream sets `MaxConnections` to 1 or lets it take its share.
 
 The server calls application code under a recover: `OnConnect`,
 `OnDisconnect`, the `FileProvider`, `Authenticate`, `Metrics` and a

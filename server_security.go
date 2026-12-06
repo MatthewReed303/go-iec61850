@@ -210,10 +210,9 @@ func (s ACSIService) String() string {
 // go-mms's Authorizer, which since go-mms v1.25.0 (go-iec61850 v1.35.0)
 // runs on a goroutine of its own and waits at most MMS.AuthorizeTimeout
 // (5 s by default): a decision that has not returned by then refuses the
-// request ([mms.ErrDecisionTimedOut]), is counted in
-// [mms.Server.AuthorizerStats], holds one place of the association bound
-// until it returns, and the association's next such requests are refused
-// without asking it meanwhile. Either way, while it runs, that
+// request ([mms.ErrDecisionTimedOut]) and is counted in
+// [mms.Server.AuthorizerStats], and the association's next such requests
+// are refused without asking it meanwhile. Either way, while it runs, that
 // association's next request waits and the other associations go on.
 //
 // A control service is decided on receipt, before the control leaves its

@@ -388,7 +388,7 @@ type ServerOptions struct {
 	// associations than the bound when it is above 1:
 	// MMS.MaxAssociationsPerSource, by default 8 or the bound less one
 	// when that is smaller (go-mms v1.25.0, since go-iec61850 v1.35.0; 8
-	// since v1.33.0; before, one source could hold all of them).
+	// since v1.33.0).
 	// [NewServer] refuses a share of the bound or more when the bound is
 	// above 1. A device that serves one upstream, such as a gateway, with
 	// every association sets MaxConnections (or MMS.MaxAssociations) to

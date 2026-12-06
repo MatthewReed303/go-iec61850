@@ -87,11 +87,9 @@ func TestServer_AssociationsPerSource(t *testing.T) {
 	}
 }
 
-// NewServer refuses a per-source share of the association bound or more
-// when the bound is above 1, whether the bound is MMS.MaxAssociations or
-// MaxConnections, and a bound above mms.MaxAssociationsLimit: no option
-// lets one source, or an unbounded number of associations, take every
-// place (go-mms v1.25.0). A bound of 1 takes any share.
+// NewServer refuses a share of the bound or more when the bound is above
+// 1, and a bound above mms.MaxAssociationsLimit, whether the bound is
+// MMS.MaxAssociations or MaxConnections. A bound of 1 takes any share.
 func TestNewServer_AssociationBounds(t *testing.T) {
 	for _, tc := range []struct {
 		name string
