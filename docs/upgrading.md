@@ -13,7 +13,7 @@ migrate. The release notes are in [RELEASE.md](../RELEASE.md).
 - The decisions made in go-mms's Authorizer (every request other than a Read or Write of variables and a control, and `MMS.Authorize`) wait at most `MMS.AuthorizeTimeout` (5 s by default, 1 minute at most): one that has not returned refuses its request and is counted in `mms.Server.AuthorizerStats`.
 - go-mms no longer waits in `Serve` for a transport `Send` that ignores cancellation, and a client whose association ends on its own does not wait for a transport `Close` that blocks.
 
-**Who notices.** Servers that set the share to the bound or more, or `MaxConnections` above 65535: `NewServer` fails. Servers with a bound from 2 to 8 and the default share: one source holds one association less than the bound. Programs that serve many associations at once over their own transports without a remote address. Authorizers that take longer than 5 s for the MMS-layer requests.
+**Who notices.** Servers that set the share to the bound or more, or `MaxConnections` above 65535: `NewServer` fails. Servers with a bound from 2 to 8 and the default share: the default share is the bound less one. Programs that serve many associations at once over their own transports without a remote address. Authorizers that take longer than 5 s for the MMS-layer requests.
 
 **Why.** The share must be below the bound, and the Authorizer has a library bound (go-mms v1.25.0).
 
