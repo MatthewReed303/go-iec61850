@@ -39,8 +39,8 @@ func dialFrom(t *testing.T, ln *scriptedListener, ip string) error {
 // source (go-mms ServerOptions.MaxAssociationsPerSource, 8 by default
 // since go-mms v1.22.0), or the association bound less one when that is
 // smaller (go-mms v1.25.0); the next one from that source is refused and
-// another source is still served. A share of one less than the bound
-// leaves one place for another source.
+// another source is still served. With a share of 19 of 20, the 20th
+// association of one source is refused and another source is served.
 func TestServer_AssociationsPerSource(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -52,7 +52,7 @@ func TestServer_AssociationsPerSource(t *testing.T) {
 		{"MMS.MaxAssociationsPerSource 3", ServerOptions{MMS: mms.ServerOptions{MaxAssociationsPerSource: 3}}, 3, true},
 		{"MaxConnections 5", ServerOptions{MaxConnections: 5}, 4, true},
 		{"MaxConnections 2", ServerOptions{MaxConnections: 2}, 1, true},
-		{"all places but one", ServerOptions{MaxConnections: 20, MMS: mms.ServerOptions{MaxAssociationsPerSource: 19}}, 19, true},
+		{"share 19 of 20", ServerOptions{MaxConnections: 20, MMS: mms.ServerOptions{MaxAssociationsPerSource: 19}}, 19, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
