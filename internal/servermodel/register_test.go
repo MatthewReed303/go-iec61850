@@ -1175,7 +1175,7 @@ func TestRegister_CompoundWriteSetsLeaves(t *testing.T) {
 	}
 
 	// The write guard sees every leaf before any is stored.
-	vs.SetWriteGuard(func(_ context.Context, key string) error {
+	vs.SetWriteGuard(func(_ context.Context, key string, _ *mms.Value) error {
 		if strings.HasSuffix(key, "$sub$f") {
 			return &mms.DataAccessError{Code: mms.DataAccessErrorObjectAccessDenied}
 		}

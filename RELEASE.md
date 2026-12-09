@@ -1,5 +1,20 @@
 # go-iec61850 Releases
 
+## v1.36.0
+
+**Date:** unreleased
+**Previous release:** v1.35.0
+
+### Added
+
+- **`ServerOptions.WriteCheck`**: asked with a `DataWrite` (association, store key, ACSI reference, FC, value) before a client's write of a data attribute is stored, after the server's own checks and once per leaf of a constructed attribute; its error refuses the write and the store keeps its value (a wrapped write sentinel or `*mms.DataAccessError` chooses the DataAccessError, IEC 61850-8-1 Table 23; any other error is object-access-denied). Control services and the attributes of report, log, setting group, GOOSE and SV control blocks are the server's own and are not asked. An application that keeps the value elsewhere (a gateway, a proxy) carries the write there and refuses it when it cannot; before, a client's write was stored before any application code saw its value.
+
+### Documentation
+
+- API.md (ServerOptions, DataWrite).
+
+---
+
 ## v1.35.0
 
 **Date:** 2026-12-06

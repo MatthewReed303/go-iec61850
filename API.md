@@ -1413,6 +1413,15 @@ type ServerOptions struct {
     MinIntegrityPeriod time.Duration
     Authorize      Authorizer            // since v1.25.0; nil: nothing is asked
     SecurityEvents func(SecurityEvent)   // since v1.25.0; nil: nothing is built
+    WriteCheck     func(context.Context, DataWrite) error // since v1.36.0; nil: nothing is asked
+}
+
+type DataWrite struct {
+    Conn      *mms.ServerConn
+    StoreKey  string               // "LD/LN$FC$DO$DA", as Server.SetValue takes it
+    Reference string               // "LD/LN.DO.DA"
+    FC        FunctionalConstraint
+    Value     *mms.Value           // checked against the attribute's type
 }
 
 type ConnectionEvent struct {
@@ -1592,6 +1601,17 @@ journal service, a rejected association for `Authenticate`, a refused
 control service), a connection hook or `Metrics` call loses that event,
 and the connection, the other associations and the process go on. Code
 registered directly on `Server.MMS()` is called by go-mms as it is.
+
+`WriteCheck` is asked before a client's write of a data attribute is
+stored, after the server's own checks (FC, type, enumeration range, edit
+setting group, `Authorize`), once per leaf of a constructed attribute
+before any leaf is stored. Its error refuses the write and the store keeps
+its value: a wrapped write sentinel (`ErrWriteAccessDenied`,
+`ErrWriteValueInvalid`, ...) or a `*mms.DataAccessError` chooses the
+DataAccessError (IEC 61850-8-1 Table 23), any other error is
+object-access-denied. Control services and the attributes of report, log,
+setting group, GOOSE and SV control blocks are not asked. It runs under the
+recover of a variable write.
 
 ### ServiceCapabilities
 

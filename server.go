@@ -440,6 +440,42 @@ type ServerOptions struct {
 	// runtime.Goexit is logged and counted in CallbacksRecovered; it
 	// cannot change an outcome, and the lane goes on.
 	SecurityEvents func(SecurityEvent)
+
+	// WriteCheck, when non-nil, is asked before a client's write of a
+	// data attribute is stored: an application that keeps the value
+	// elsewhere (a gateway, a proxy) carries the write there and refuses
+	// it when it cannot. It is asked after the server's own checks (the
+	// functional constraint, the type, the enumeration range, an edit
+	// setting group, Authorize), once per leaf of a constructed attribute
+	// before any leaf is stored, and not for the writes the server
+	// handles itself: a control service (Oper, SBOw, Cancel) and the
+	// attributes of a control block (report, log, setting group, GOOSE
+	// and SV control blocks). A non-nil error refuses the write and the
+	// store keeps its value: a wrapped write sentinel such as
+	// [ErrWriteAccessDenied] or [ErrWriteValueInvalid], or a
+	// [*mms.DataAccessError], chooses the DataAccessError (IEC 61850-8-1
+	// Table 23), any other error is object-access-denied. It runs on the
+	// association's goroutine, under the recover of a variable write. See
+	// [DataWrite]. Since v1.36.0.
+	WriteCheck func(ctx context.Context, w DataWrite) error
+}
+
+// DataWrite is a client's write of one data attribute, as
+// [ServerOptions].WriteCheck is asked about it.
+type DataWrite struct {
+	// Conn is the association that writes; nil for a connection the
+	// context does not name.
+	Conn *mms.ServerConn
+	// StoreKey is the attribute's key in [Server.ValueStore]
+	// ("LD/LN$FC$DO$DA"), as [Server.SetValue] takes it.
+	StoreKey string
+	// Reference is the attribute's ACSI reference ("LD/LN.DO.DA").
+	Reference string
+	// FC is its functional constraint.
+	FC FunctionalConstraint
+	// Value is the value written, already checked against the
+	// attribute's type; the check must not change it.
+	Value *mms.Value
 }
 
 // DefaultMaxConnections is the default [ServerOptions.MaxConnections].
@@ -709,7 +745,7 @@ func NewServer(model *servermodel.Model, opts ServerOptions) (*Server, error) {
 	}
 	s.HandleStatus()
 	s.installWriteInterceptor()
-	vs.SetWriteGuard(s.guardControlWrite)
+	vs.SetWriteGuard(s.guardWrite(opts.WriteCheck))
 
 	logger.Info("iec61850: server created",
 		"logical_devices", len(model.LogicalDevices))

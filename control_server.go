@@ -426,7 +426,7 @@ func (s *Server) operateMany(reg *controlRegistration) bool {
 // guardControlWrite is the store's write guard: the CF ctlModel of a
 // registered control is not writable (the registration is the model the
 // server enforces).
-func (s *Server) guardControlWrite(_ context.Context, storeKey string) error {
+func (s *Server) guardControlWrite(_ context.Context, storeKey string, _ *mms.Value) error {
 	if !strings.HasSuffix(storeKey, "$ctlModel") || !strings.Contains(storeKey, "$CF$") {
 		return nil
 	}

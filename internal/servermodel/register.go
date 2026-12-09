@@ -130,9 +130,11 @@ type ValueStore struct {
 	writeGuard    WriteGuard
 }
 
-// WriteGuard decides whether a client may write the data attribute under
-// storeKey; a non-nil error refuses the write before the store changes.
-type WriteGuard func(ctx context.Context, storeKey string) error
+// WriteGuard decides whether a client may write val to the data attribute
+// under storeKey; a non-nil error refuses the write before the store
+// changes. For a constructed attribute it is asked once per leaf, before
+// any leaf is stored.
+type WriteGuard func(ctx context.Context, storeKey string, val *mms.Value) error
 
 // EditGuard decides whether a client may read (write=false) or write the
 // FC=SE (edit setting group) attribute under storeKey; a non-nil error
@@ -261,14 +263,14 @@ func (vs *ValueStore) SetWriteGuard(fn WriteGuard) {
 }
 
 // checkWrite runs the write guard.
-func (vs *ValueStore) checkWrite(ctx context.Context, key string) error {
+func (vs *ValueStore) checkWrite(ctx context.Context, key string, val *mms.Value) error {
 	vs.interceptorMu.RLock()
 	fn := vs.writeGuard
 	vs.interceptorMu.RUnlock()
 	if fn == nil {
 		return nil
 	}
-	return fn(ctx, key)
+	return fn(ctx, key, val)
 }
 
 // checkEdit runs the edit guard for an FC=SE access.
@@ -1002,7 +1004,7 @@ func registerDA(srv Registrar, vs *ValueStore, ldName, lnName string, path []str
 			if err := checkEnumValue(val, attr); err != nil {
 				return fmt.Errorf("write %s: %w", storeKey, err)
 			}
-			if err := vs.checkWrite(ctx, storeKey); err != nil {
+			if err := vs.checkWrite(ctx, storeKey, val); err != nil {
 				return err
 			}
 			vs.Set(storeKey, val)
@@ -1042,7 +1044,7 @@ func (vs *ValueStore) compoundLeaves(ctx context.Context, out []leafWrite, key s
 		if err := checkEnumValue(val, attr); err != nil {
 			return nil, err
 		}
-		if err := vs.checkWrite(ctx, key); err != nil {
+		if err := vs.checkWrite(ctx, key, val); err != nil {
 			return nil, err
 		}
 		return append(out, leafWrite{key: key, val: val}), nil
