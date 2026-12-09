@@ -3,6 +3,20 @@
 Behaviour changes between minor releases of go-iec61850 v1, and how to
 migrate. The release notes are in [RELEASE.md](../RELEASE.md).
 
+## v1.36.0: the MMS part of Shutdown returns by its bound
+
+**What changed** (go-mms v1.26.0).
+
+- go-mms closes a transport once, on a goroutine of its own, and waits for its `Close` only within a bound. The MMS part of `Server.Shutdown` returns by its bound (the earlier of its context and `MMS.DrainTimeout`): each association's ABRT and the wait for its transport's `Close` take at most a second and end with the bound, so an association still handling a request when the bound ends is closed without an ABRT.
+- A failed or cut write, and `mms.ServerConn.Abort`, wait for the `Close` at most a second after it started. A `Close` that has not returned then is counted in `Server.MMS().Abandoned()`, and in `AbandonedRunning()` until it returns.
+- A transport `Send` that returns when its context ends is no longer counted in `Abandoned()`.
+
+**Who notices.** Servers whose `Shutdown` ends at its bound with a request still running: that client sees the connection close instead of an ABRT. Servers that `Serve` a transport of their own whose `Close` blocks: `Shutdown` now returns, and `Abandoned()` counts the `Close`. Monitoring of `Abandoned()`: write timeouts on `iso.Listener` connections no longer raise it.
+
+**Why.** A transport whose `Close` never returned held `Shutdown` past its context, uncounted (go-mms v1.26.0).
+
+**Migration.** None. Make a transport's `Close` return, and watch `Server.MMS().Abandoned()` and `AbandonedRunning()`.
+
 ## v1.35.0: the per-source share stays below the bound; the Authorizer is bounded
 
 **What changed** (go-mms v1.25.0).

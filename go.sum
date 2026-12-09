@@ -1,7 +1,7 @@
 github.com/otfabric/go-cotp v1.4.4 h1:vHTtdIME5vN66fllhWno25DiSLOLnHXxa4Q13DiioVA=
 github.com/otfabric/go-cotp v1.4.4/go.mod h1:i5HSjrovB4iUUYbsLag6H18vaJOdVu3YD9Z6E7FO/I0=
-github.com/otfabric/go-mms v1.25.0 h1:L52hZAK7DbXcbdH92cGbJK4Q7nQuyto2d81gfHx+hDA=
-github.com/otfabric/go-mms v1.25.0/go.mod h1:NdQpVKz60oNNUFi4Dl3DdzP/jFUzOEIsm85h3MXkaqo=
+github.com/otfabric/go-mms v1.26.0 h1:Yy5BlwuZJcobt5WOLAjIr8jU8bS+YZlS3WgXNDsBwNw=
+github.com/otfabric/go-mms v1.26.0/go.mod h1:NdQpVKz60oNNUFi4Dl3DdzP/jFUzOEIsm85h3MXkaqo=
 github.com/otfabric/go-tpkt v1.2.2 h1:E4n2M4t8wI92sspi7ZjgnwC43eb8paTRLOW8HlkKMRw=
 github.com/otfabric/go-tpkt v1.2.2/go.mod h1:qGkrTZ03mIwhCQZCL9S3OaOAVyw9TVdZXJf1lSYRLog=
 go.uber.org/goleak v1.3.0 h1:2K3zAYmnTNqV73imy9J1T3WC+gmCePx2hEGkimedGto=

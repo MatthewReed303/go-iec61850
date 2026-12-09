@@ -1,5 +1,28 @@
 # go-iec61850 Releases
 
+## v1.36.0
+
+**Date:** 2026-12-09
+**Previous release:** v1.35.0
+
+Bumps go-mms to v1.26.0, which bounds the server's wait for a transport's `Close`. A minor release under otfabric/engineering ADR-0021: `Server.Shutdown` passes its context to go-mms `Server.Shutdown`, so when it returns, and what `Server.MMS().Abandoned()` counts, change for go-iec61850 servers too. No exported identifier of go-iec61850 is added or changed.
+
+### Breaking
+
+- **The MMS part of `Server.Shutdown` returns by its bound** (go-mms v1.26.0). Before: go-mms gave each association's ABRT a second of its own, also after the bound (the earlier of the context and `MMS.DrainTimeout`), and then waited for the transport's `Close` without a bound, so a transport whose `Close` did not return held `Shutdown` until its own 5 s budget ended. Now: the ABRT and the wait for the `Close` take at most 1 s and end with the bound; an association still handling a request when the bound ends is closed without an ABRT, and a `Close` that has not returned is abandoned and counted in `Server.MMS().Abandoned()` (and `AbandonedRunning()` until it returns). Who notices: servers whose `Shutdown` ends at its bound with a request still running (that client sees the connection close instead of an ABRT), and servers that `Serve` a transport of their own whose `Close` blocks. Migration: none; watch `Server.MMS().Abandoned()` and `AbandonedRunning()`.
+- **A failed or cut write, and `mms.ServerConn.Abort`, wait for a transport's `Close` at most 1 s after it started** (go-mms v1.26.0); one that has not returned then is counted in `Server.MMS().Abandoned()`. Before: they waited for it without a bound. Who notices: servers on a transport of their own whose `Close` blocks. Migration: make `Close` return.
+- **A transport `Send` that returns when its context ends is no longer counted as abandoned** (go-mms v1.26.0): its context ends 20 ms (or half the time left) before the write's bound. Who notices: monitoring of `Server.MMS().Abandoned()`, which write timeouts on `iso.Listener` connections no longer raise. Migration: none.
+
+### Changed
+
+- **Dependency: go-mms v1.26.0** (from v1.25.0). See go-mms RELEASE.md v1.26.0 and its docs/upgrading.md (To v1.26.0).
+
+### Documentation
+
+- docs/upgrading.md: v1.36.0.
+
+---
+
 ## v1.35.0
 
 **Date:** 2026-12-06
